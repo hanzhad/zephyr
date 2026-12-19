@@ -429,7 +429,7 @@ async fn live_236_channel_epg_hydration_subscribe_merge_warmup_and_commands() {
     let err_secret = runtime
         .handle_command(ClientCommand::SendText {
             tx_id: 22,
-            text: "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345".to_owned(),
+            text: concat!("AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345").to_owned(),
             submit: true,
         })
         .await;

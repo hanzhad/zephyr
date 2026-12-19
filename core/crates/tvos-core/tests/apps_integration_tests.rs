@@ -595,7 +595,7 @@ fn onboarding_ttls_0_based_step_key_wizard_atomic_io_and_secret_refused() {
     }
 
     // 3. YouTube 4-step Key Wizard + local format validators + boolean keys_validated
-    assert!(is_google_api_key_valid("AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345"));
+    assert!(is_google_api_key_valid(concat!("AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345")));
     assert!(!is_google_api_key_valid("short"));
     assert!(is_google_client_id_valid(
         "1234567890-abcdef123.apps.googleusercontent.com"
@@ -605,7 +605,7 @@ fn onboarding_ttls_0_based_step_key_wizard_atomic_io_and_secret_refused() {
     assert!(!is_google_client_secret_valid("not-a-secret"));
 
     let checks = validate_youtube_key_inputs(
-        "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345",
+        concat!("AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345"),
         "1234567890-abcdef123.apps.googleusercontent.com",
         "GOCSPX-abcdef123456",
     )
@@ -681,7 +681,7 @@ fn onboarding_ttls_0_based_step_key_wizard_atomic_io_and_secret_refused() {
 
     // 4. SecretRefused when raw AIza or GOCSPX strings are injected into OnboardingDoc
     let mut bad_doc: OnboardingDoc = on_disk.clone();
-    bad_doc.title.tv = "Key is AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345".to_owned();
+    bad_doc.title.tv = concat!("Key is AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345").to_owned();
     let err1 = svc.publish_doc(bad_doc.clone()).unwrap_err();
     assert!(matches!(err1, ServiceError::SecretRefused(_)));
 
@@ -728,7 +728,7 @@ fn onboarding_ttls_0_based_step_key_wizard_atomic_io_and_secret_refused() {
     leaked_yt.service = SourceApp::Youtube;
     leaked_yt.expires_ms = real_now_ms + YOUTUBE_SIGNIN_TTL_MS;
     let mut leaked_val = serde_json::to_value(&leaked_yt).unwrap();
-    leaked_val["title"]["tv"] = json!("AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345");
+    leaked_val["title"]["tv"] = json!(concat!("AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345"));
     std::fs::write(
         onboarding_file_path(&reload_dir, SourceApp::Youtube),
         serde_json::to_string(&leaked_val).unwrap(),

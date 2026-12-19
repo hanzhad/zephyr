@@ -197,7 +197,7 @@ fn tvos_check_rejects_secrets_invalid_modes_and_exceeded_caps() {
                 streams: [{
                     url: "https://cdn.example.test/live.m3u8",
                     protocol: "hls",
-                    title: "Leaked AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345"
+                    title: "Leaked " + "AIza" + "SyDaGmWKa4JsXZ-HjGw7ISLn_3namR12345"
                 }],
                 total: 1,
                 offset: 0
