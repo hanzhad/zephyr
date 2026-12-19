@@ -1,0 +1,194 @@
+{
+  "browse:FEwhat_to_watch": {
+    "items": [
+      {
+        "id": "dQw4w9WgXcQ",
+        "kind": "youtube_video",
+        "title": "Rust Embedded Deep Dive",
+        "subtitle": "Systems Channel",
+        "posterUri": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+        "durationMs": 1840000,
+        "channelTitle": "Systems Channel",
+        "viewCount": 42000
+      },
+      {
+        "id": "9bZkp7q19f0",
+        "kind": "youtube_video",
+        "title": "Linux DRM/KMS Graphics",
+        "subtitle": "Kernel Craft",
+        "posterUri": "https://i.ytimg.com/vi/9bZkp7q19f0/hqdefault.jpg",
+        "durationMs": 960000,
+        "channelTitle": "Kernel Craft",
+        "viewCount": 18500
+      }
+    ],
+    "nextPageToken": "PAGE2"
+  },
+  "browse:FEwhat_to_watch:page:PAGE2": {
+    "items": [
+      {
+        "id": "3JZ_D3ELwOQ",
+        "kind": "youtube_video",
+        "title": "Wayland & PipeWire Architecture",
+        "subtitle": "Audio Lab",
+        "posterUri": "https://i.ytimg.com/vi/3JZ_D3ELwOQ/hqdefault.jpg",
+        "durationMs": 1200000,
+        "channelTitle": "Audio Lab",
+        "viewCount": 9500
+      }
+    ]
+  },
+  "browse:FEsubscriptions": {
+    "items": [
+      {
+        "id": "kJQP7kiw5Fk",
+        "kind": "youtube_video",
+        "title": "Weekly Tech Digest",
+        "subtitle": "Tech Weekly",
+        "posterUri": "https://i.ytimg.com/vi/kJQP7kiw5Fk/hqdefault.jpg",
+        "durationMs": 640000,
+        "channelTitle": "Tech Weekly"
+      }
+    ]
+  },
+  "playlist:WL": {
+    "items": [
+      {
+        "id": "RgKAFK5djSk",
+        "kind": "youtube_video",
+        "title": "Watch Later Video",
+        "subtitle": "Creator One",
+        "posterUri": "https://i.ytimg.com/vi/RgKAFK5djSk/hqdefault.jpg",
+        "durationMs": 420000,
+        "channelTitle": "Creator One"
+      }
+    ]
+  },
+  "browse:FEhistory": {
+    "items": [
+      {
+        "id": "OPf0YbXqDm0",
+        "kind": "youtube_video",
+        "title": "Watched Yesterday",
+        "subtitle": "Creator Two",
+        "posterUri": "https://i.ytimg.com/vi/OPf0YbXqDm0/hqdefault.jpg",
+        "durationMs": 305000,
+        "channelTitle": "Creator Two"
+      }
+    ]
+  },
+  "browse:FElibrary": {
+    "items": [
+      {
+        "id": "PL_TEST_123",
+        "kind": "youtube_playlist",
+        "title": "Saved Talks",
+        "posterUri": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+        "episodeCount": 2
+      }
+    ]
+  },
+  "playlist:PL_TEST_123": {
+    "items": [
+      {
+        "id": "M7lc1UVf-VE",
+        "kind": "youtube_video",
+        "title": "Folder Drilldown Video 1",
+        "subtitle": "Dev Talks",
+        "posterUri": "https://i.ytimg.com/vi/M7lc1UVf-VE/hqdefault.jpg",
+        "durationMs": 780000,
+        "channelTitle": "Dev Talks"
+      }
+    ]
+  },
+  "browse:FEtrending": {
+    "items": [
+      {
+        "id": "fJ9rUzIMcZQ",
+        "kind": "youtube_video",
+        "title": "Trending Live Concert",
+        "subtitle": "Live Stage",
+        "posterUri": "https://i.ytimg.com/vi/fJ9rUzIMcZQ/hqdefault.jpg",
+        "durationMs": 2400000,
+        "channelTitle": "Live Stage"
+      }
+    ]
+  },
+  "search:video": {
+    "items": [
+      {
+        "id": "hT_nvWreIhg",
+        "kind": "youtube_video",
+        "title": "Rust Search Video",
+        "subtitle": "Rustaceans",
+        "posterUri": "https://i.ytimg.com/vi/hT_nvWreIhg/hqdefault.jpg",
+        "durationMs": 500000,
+        "channelTitle": "Rustaceans"
+      }
+    ]
+  },
+  "search:channel": {
+    "items": [
+      {
+        "id": "UC123456789012",
+        "kind": "youtube_channel",
+        "title": "Rust Foundation",
+        "posterUri": "",
+        "channelTitle": "Rust Foundation",
+        "episodeCount": 120
+      }
+    ]
+  },
+  "search:playlist": {
+    "items": [
+      {
+        "id": "PL_RUST_42",
+        "kind": "youtube_playlist",
+        "title": "Rust Async Playlist",
+        "posterUri": "",
+        "episodeCount": 14
+      }
+    ]
+  },
+  "search:live": {
+    "items": [
+      {
+        "id": "5qap5aO4i9A",
+        "kind": "youtube_video",
+        "title": "24/7 Lofi Stream",
+        "subtitle": "Radio Live",
+        "posterUri": "https://i.ytimg.com/vi/5qap5aO4i9A/hqdefault.jpg",
+        "channelTitle": "Radio Live",
+        "isLive": true
+      }
+    ]
+  },
+  "search:ambient 4k": {
+    "items": [
+      {
+        "id": "lTRiuFIWV54",
+        "kind": "youtube_video",
+        "title": "Ambient 4K Scenic Study",
+        "subtitle": "Visual Calm",
+        "posterUri": "https://i.ytimg.com/vi/lTRiuFIWV54/hqdefault.jpg",
+        "durationMs": 3600000,
+        "channelTitle": "Visual Calm"
+      }
+    ]
+  },
+  "videos:dQw4w9WgXcQ": {
+    "items": [
+      {
+        "id": "dQw4w9WgXcQ",
+        "kind": "youtube_video",
+        "title": "Rust Embedded Deep Dive",
+        "subtitle": "Systems Channel",
+        "description": "Deep dive into embedded Rust systems.",
+        "posterUri": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+        "durationMs": 1840000,
+        "channelTitle": "Systems Channel",
+        "viewCount": 42000
+      }
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "name": "@tvos/tv-shell",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "module": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:lib": "esbuild src/index.ts --bundle --format=esm --platform=neutral --outfile=dist/index.js --external:react --external:@tvos/protocol --external:@tvos/reconciler --external:@tvos/ui-kit --external:@tvos/ui-kit/tokens",
+    "build:tv": "node --input-type=module -e \"import esbuild from 'esbuild'; await esbuild.build({ entryPoints: ['src/quickjs-entry.tsx'], bundle: true, format: 'iife', platform: 'neutral', mainFields: ['module', 'main'], target: 'es2020', define: { 'process.env.NODE_ENV': '\\\"production\\\"' }, banner: { js: 'globalThis.process = globalThis.process || { env: { NODE_ENV: \\\"production\\\" } };' }, outfile: 'dist/tv-shell.js' });\"",
+    "build": "npm run build:lib && npm run build:tv"
+  },
+  "dependencies": {
+    "@tvos/protocol": "*",
+    "@tvos/reconciler": "*",
+    "@tvos/ui-kit": "*",
+    "react": "18.3.1"
+  }
+}

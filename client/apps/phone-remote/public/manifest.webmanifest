@@ -1,0 +1,11 @@
+{
+  "name": "Media Stick Remote",
+  "short_name": "Media Stick",
+  "description": "Mobile remote control & local EPG guide for Media Stick",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0E1117",
+  "theme_color": "#0E1117",
+  "icons": []
+}

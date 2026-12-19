@@ -1,0 +1,19 @@
+[package]
+name = "tvos-app-sweettv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tvos-protocol = { workspace = true }
+tvos-store = { workspace = true }
+tvos-player = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rusqlite = { workspace = true }
+regex = { workspace = true }
+zstd = { workspace = true }
+
+[lints]
+workspace = true

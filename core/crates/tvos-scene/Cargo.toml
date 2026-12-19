@@ -1,0 +1,24 @@
+[package]
+name = "tvos-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tvos-protocol = { workspace = true }
+rquickjs = { workspace = true }
+taffy = { workspace = true }
+femtovg = { workspace = true }
+glow = { workspace = true }
+fontdue = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }
+pkg-config = { workspace = true }
+
+[lints]
+workspace = true

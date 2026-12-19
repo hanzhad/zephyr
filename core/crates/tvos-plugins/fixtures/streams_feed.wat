@@ -1,0 +1,10 @@
+(module
+  (import "tvos" "read_query" (func $read_query (param i32 i32) (result i32)))
+  (import "tvos" "emit_result" (func $emit_result (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 1024) "{\"mode\":\"streams_feed\",\"streams\":[{\"url\":\"https://cdn.example.test/live/master.m3u8\",\"protocol\":\"hls\",\"title\":\"Demo Stream\",\"qualityLabel\":\"1080p\"}],\"total\":1,\"offset\":0}")
+  (func (export "tvos_run") (result i32)
+    (drop (call $read_query (i32.const 0) (i32.const 512)))
+    (call $emit_result (i32.const 1024) (i32.const 170))
+  )
+)

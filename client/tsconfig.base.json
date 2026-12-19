@@ -1,0 +1,28 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2020", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "baseUrl": ".",
+    "paths": {
+      "@tvos/protocol": ["packages/protocol/src/index.ts"],
+      "@tvos/reconciler": ["packages/reconciler/src/index.ts"],
+      "@tvos/reconciler/quickjs": ["packages/reconciler/src/quickjs.ts"],
+      "@tvos/reconciler/canvas": ["packages/reconciler/src/canvas.ts"],
+      "@tvos/reconciler/*": ["packages/reconciler/src/*"],
+      "@tvos/ui-kit/tokens": ["packages/ui-kit/src/tokens.ts"],
+      "@tvos/ui-kit": ["packages/ui-kit/src/index.ts"],
+      "@tvos/mock-core": ["packages/mock-core/src/index.ts"],
+      "@tvos/tv-shell": ["apps/tv-shell/src/index.ts"],
+      "@tvos/phone-remote": ["apps/phone-remote/src/index.ts"]
+    }
+  }
+}

@@ -1,0 +1,277 @@
+{
+  "TvService/GetChannels.json": {
+    "status": "OK",
+    "categories": [
+      { "id": 1, "caption": "Основные", "order": 1 },
+      { "id": 2, "caption": "Кино и сериалы", "order": 2 },
+      { "id": 5, "caption": "Спорт", "order": 3 },
+      { "id": 24, "caption": "4K Ultra HD", "order": 4 }
+    ],
+    "list": [
+      {
+        "id": 101,
+        "name": "1+1",
+        "number": 1,
+        "slug": "1plus1-sd",
+        "icon_url": "https://cdn.sweet.tv/cdn-cgi/image/width=120/images/ch/101.png",
+        "icon_v2_url": "https://cdn.sweet.tv/cdn-cgi/image/width=160/images/ch/101v2.png",
+        "banner_url": "https://cdn.sweet.tv/cdn-cgi/image/width=640/images/banner/101.jpg",
+        "category": [1],
+        "catchup": true,
+        "catchup_duration": 7,
+        "epg_days_future": 3,
+        "available": true,
+        "is_fast_channel": false,
+        "epg": []
+      },
+      {
+        "id": 102,
+        "name": "1+1 HD",
+        "number": 2,
+        "slug": "1plus1-hd",
+        "icon_url": "https://cdn.sweet.tv/images/ch/102.png",
+        "icon_v2_url": "https://cdn.sweet.tv/cdn-cgi/image/width=160/images/ch/102v2.png",
+        "banner_url": "https://cdn.sweet.tv/cdn-cgi/image/width=640,format=auto/images/banner/102.jpg",
+        "category": [1, 2],
+        "catchup": true,
+        "catchup_duration": 7,
+        "epg_days_future": 3,
+        "available": true,
+        "is_fast_channel": false,
+        "epg": [
+          {
+            "id": 9001,
+            "text": "Прем'єра. Вечірні новини",
+            "time_start": 1700000000,
+            "time_stop": 1700003600,
+            "available": true,
+            "image_url": "https://cdn.sweet.tv/cdn-cgi/image/width=600/images/epg/9001.jpg"
+          }
+        ]
+      },
+      {
+        "id": 103,
+        "name": "Eurosport 4K UHD",
+        "number": 3,
+        "slug": "eurosport-4k",
+        "icon_url": "https://cdn.sweet.tv/images/ch/103.png",
+        "banner_url": "https://cdn.sweet.tv/images/banner/103.jpg",
+        "category": [5, 24],
+        "catchup": false,
+        "catchup_duration": 0,
+        "epg_days_future": 3,
+        "available": true,
+        "is_fast_channel": false,
+        "epg": []
+      },
+      {
+        "id": 104,
+        "name": "Comedy 24/7",
+        "number": 4,
+        "slug": "comedy-fast",
+        "icon_url": "https://cdn.sweet.tv/images/ch/104.png",
+        "banner_url": "https://cdn.sweet.tv/images/banner/104.jpg",
+        "category": [2],
+        "catchup": false,
+        "catchup_duration": 0,
+        "epg_days_future": 3,
+        "available": true,
+        "is_fast_channel": true,
+        "epg": []
+      }
+    ]
+  },
+  "MovieService/GetConfiguration.json": {
+    "status": "OK",
+    "genres": [
+      { "id": 1, "title": "Серіали" },
+      { "id": 3, "title": "Шоу" },
+      { "id": 10, "title": "Фантастика" },
+      { "id": 11, "name": "Драма" },
+      { "id": 12, "title": "" },
+      { "id": 57, "title": "Ultra HD" },
+      { "id": 61, "title": "Усі фільми" }
+    ],
+    "sort_modes": [
+      { "id": 1, "title": "За популярністю" },
+      { "id": 2, "title": "Новинки" },
+      { "id": 3, "name": "Рейтинг IMDb" },
+      { "id": 5, "title": "А-Я" }
+    ],
+    "countries": [
+      { "id": 1, "title": "США" },
+      { "id": 2, "name": "Україна" }
+    ]
+  },
+  "MovieService/GetGenreMovies.json:61": {
+    "status": "OK",
+    "movies": [501, 502, 503]
+  },
+  "MovieService/GetGenreMovies.json:1": {
+    "status": "OK",
+    "movies": [503]
+  },
+  "MovieService/GetGenreMovies.json:3": {
+    "status": "OK",
+    "movies": []
+  },
+  "MovieService/GetCollections.json:3": {
+    "status": "OK",
+    "collection": [
+      { "id": 10, "type": "Movie", "title": "Top Series", "id_list": [503] }
+    ]
+  },
+  "MovieService/GetCollections.json:7": {
+    "status": "OK",
+    "collection": [
+      { "id": 20, "type": "Movie", "title": "Featured Shows", "id_list": [501] },
+      { "id": 30, "type": "Epg", "title": "Promo", "id_list": [] }
+    ]
+  },
+  "MovieService/GetCollectionInfo.json": {
+    "status": "OK",
+    "collections": [
+      {
+        "id": 30,
+        "title": "МастерШеф",
+        "description": "Кулінарне шоу",
+        "poster_url": "https://cdn.sweet.tv/images/col/30.jpg",
+        "banner_url": "https://cdn.sweet.tv/cdn-cgi/image/width=900/images/col/30_hero.jpg",
+        "secondary_id_list": [9001]
+      }
+    ]
+  },
+  "TvService/GetEpgRecords.json": {
+    "status": "OK",
+    "epg_records": [
+      {
+        "id": 9001,
+        "channel_id": 102,
+        "text": "МастерШеф. Випуск 1",
+        "time_start": 1700000000,
+        "time_stop": 1700003600,
+        "available": true,
+        "tv_show_id": 77,
+        "image_url": "https://cdn.sweet.tv/cdn-cgi/image/width=800/images/epg/9001.jpg"
+      }
+    ]
+  },
+  "MovieService/GetMovieInfo.json": {
+    "status": "OK",
+    "movies": [
+      {
+        "id": 501,
+        "title": "Dune: Part Two",
+        "description": "Sci-fi epic",
+        "year": 2024,
+        "duration": 9960,
+        "rating_imdb": 8.6,
+        "genres": [10],
+        "countries": [1],
+        "poster_url": "https://cdn.sweet.tv/images/vod/501_p.jpg",
+        "banner_url": "https://cdn.sweet.tv/cdn-cgi/image/width=1280/images/vod/501_b.jpg",
+        "horizontal_poster_url": "https://cdn.sweet.tv/images/vod/501_h.jpg",
+        "external_id_pairs": [{ "owner_id": 42, "preferred": true }],
+        "available": true,
+        "watch_info": { "position": 999 }
+      },
+      {
+        "id": 502,
+        "title": "Planet Earth 4K",
+        "description": "Ultra HD doc",
+        "year": 2023,
+        "duration": 3600,
+        "rating_imdb": 9.1,
+        "genres": [57],
+        "countries": [1],
+        "poster_url": "https://cdn.sweet.tv/images/vod/502_p.jpg",
+        "banner_url": "https://cdn.sweet.tv/images/vod/502_b.jpg",
+        "external_id_pairs": [{ "owner_id": 42, "preferred": true }],
+        "available": true
+      },
+      {
+        "id": 503,
+        "title": "Silo",
+        "description": "Dystopian series",
+        "year": 2023,
+        "duration": 3000,
+        "rating_imdb": 8.1,
+        "genres": [1, 10],
+        "countries": [1, 2],
+        "poster_url": "https://cdn.sweet.tv/images/vod/503_p.jpg",
+        "banner_url": "https://cdn.sweet.tv/cdn-cgi/image/width=1280/images/vod/503_b.jpg",
+        "external_id_pairs": [{ "owner_id": 88, "preferred": true }],
+        "available": true,
+        "playable_episode_ids": [1001, 1003],
+        "seasons": [
+          {
+            "id": 10,
+            "number": 1,
+            "title": "Season 1",
+            "owner_id": 88,
+            "episodes": [
+              { "id": 1001, "number": 1, "title": "Freedom Day", "duration": 3000, "available": true },
+              { "id": 1002, "number": 2, "title": "Hanna", "duration": 2940, "available": true },
+              { "id": 1003, "number": 3, "title": "Future Ep 3", "duration": 0, "available": true },
+              { "id": 1004, "number": 4, "title": "Future Ep 4", "duration": 0, "available": true }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "MovieService/GetLink.json": {
+    "status": "OK",
+    "url": "https://edge.sweet.tv/vod/503/master.m3u8?sig=transient",
+    "link_type": "HLS",
+    "http_stream": {
+      "host": { "address": "fallback.sweet.tv" },
+      "url": "/vod/503/fallback.mpd"
+    },
+    "scheme": "HTTP_DASH"
+  },
+  "SearchService/Search.json": {
+    "status": "OK",
+    "result": [
+      {
+        "type": "Channel",
+        "id": 102,
+        "text": "1+1 HD",
+        "category": [1, 2],
+        "image_url": "https://cdn.sweet.tv/images/ch/102.png"
+      },
+      {
+        "type": "Movie",
+        "id": 501,
+        "text": "Dune: Part Two",
+        "subtext": "2024, Фантастика",
+        "genres": [10],
+        "image_url": "https://cdn.sweet.tv/images/vod/501_p.jpg",
+        "availability_info": { "available": true }
+      },
+      {
+        "type": "EpgRecord",
+        "id": 9001,
+        "sub_id": 102,
+        "text": "Вечірні новини",
+        "time_start": 1700000000,
+        "time_stop": 1700003600,
+        "image_url": "https://cdn.sweet.tv/cdn-cgi/image/width=600/images/epg/9001.jpg"
+      }
+    ]
+  },
+  "SearchService/GetTop.json": {
+    "status": "OK",
+    "result": [
+      {
+        "type": "Movie",
+        "id": 501,
+        "text": "Dune: Part Two",
+        "year": 2024,
+        "genres": [10],
+        "image_url": "https://cdn.sweet.tv/images/vod/501_p.jpg",
+        "availability_info": { "available": true }
+      }
+    ]
+  }
+}

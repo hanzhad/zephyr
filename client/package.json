@@ -1,0 +1,30 @@
+{
+  "name": "tvos-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces",
+    "test": "vitest run",
+    "build:tv": "npm run build:tv -w @tvos/tv-shell",
+    "build": "npm run build -w @tvos/protocol && npm run build -w @tvos/reconciler && npm run build -w @tvos/ui-kit && npm run build -w @tvos/mock-core && npm run build -w @tvos/tv-shell && npm run build -w @tvos/phone-remote && npm run build -w @tvos/simulator",
+    "dev": "npm run dev -w @tvos/simulator",
+    "preview": "npm run preview -w @tvos/simulator"
+  },
+  "devDependencies": {
+    "@types/node": "~22.10.1",
+    "@types/react": "~18.3.12",
+    "@types/react-dom": "~18.3.0",
+    "@vitejs/plugin-react": "~4.3.4",
+    "esbuild": "~0.24.2",
+    "jsdom": "~25.0.1",
+    "playwright-core": "~1.49.1",
+    "typescript": "~5.7.2",
+    "vite": "~6.0.7",
+    "vitest": "~2.1.8"
+  }
+}

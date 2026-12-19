@@ -1,0 +1,3 @@
+# Cargo workspace build configuration for WSL2 / Linux targets.
+[net]
+retry = 3

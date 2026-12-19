@@ -1,0 +1,28 @@
+# Build outputs
+target/
+dist/
+coverage/
+.vite/
+.turbo/
+.cache/
+
+# Dependencies
+node_modules/
+
+# Local databases, logs & secrets
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.pem
+*.key
+settings.xml
+*.local
+
+# Editor & OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

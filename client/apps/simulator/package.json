@@ -1,0 +1,21 @@
+{
+  "name": "@tvos/simulator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "dev": "vite --port 5173",
+    "build": "vite build",
+    "preview": "vite preview --port 4173"
+  },
+  "dependencies": {
+    "@tvos/mock-core": "*",
+    "@tvos/phone-remote": "*",
+    "@tvos/protocol": "*",
+    "@tvos/reconciler": "*",
+    "@tvos/tv-shell": "*",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  }
+}

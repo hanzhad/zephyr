@@ -1,0 +1,15 @@
+[package]
+name = "tvos-app-miracast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tvos-protocol = { workspace = true }
+tvos-cast = { workspace = true }
+tvos-arbiter = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

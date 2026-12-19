@@ -1,0 +1,32 @@
+[package]
+name = "tvos-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+clap = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tvos-arbiter = { workspace = true }
+tvos-cast = { workspace = true }
+tvos-player = { workspace = true }
+tvos-plugins = { workspace = true }
+tvos-protocol = { workspace = true }
+tvos-scene = { workspace = true }
+tvos-app-miracast = { workspace = true }
+tvos-app-onboarding = { workspace = true }
+tvos-app-sweettv = { workspace = true }
+tvos-app-youtube = { workspace = true }
+tvos-server = { workspace = true }
+tvos-store = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,81 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/tvos-protocol",
+  "crates/tvos-store",
+  "crates/tvos-player",
+  "crates/tvos-scene",
+  "crates/tvos-cast",
+  "crates/tvos-arbiter",
+  "crates/tvos-plugins",
+  "crates/tvos-server",
+  "crates/tvos-core",
+  "apps/sweettv",
+  "apps/youtube",
+  "apps/onboarding",
+  "apps/miracast",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+[workspace.dependencies]
+# Internal workspace crates
+tvos-protocol = { path = "crates/tvos-protocol" }
+tvos-store = { path = "crates/tvos-store" }
+tvos-player = { path = "crates/tvos-player" }
+tvos-scene = { path = "crates/tvos-scene" }
+tvos-cast = { path = "crates/tvos-cast" }
+tvos-arbiter = { path = "crates/tvos-arbiter" }
+tvos-plugins = { path = "crates/tvos-plugins" }
+tvos-server = { path = "crates/tvos-server" }
+tvos-app-sweettv = { path = "apps/sweettv" }
+tvos-app-youtube = { path = "apps/youtube" }
+tvos-app-onboarding = { path = "apps/onboarding" }
+tvos-app-miracast = { path = "apps/miracast" }
+
+# Serialization & errors
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+
+# Async runtime & logging
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+# Storage & media (M1)
+zstd = { version = "0.14.5", features = ["pkg-config"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["modern_sqlite", "wal"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+
+# Scenegraph, JS, Layout, Rendering (M3)
+rquickjs = "0.15.0"
+taffy = "0.17.0"
+glow = "0.18.0"
+femtovg = "0.29.1"
+fontdue = "0.9.5"
+
+# Plugins (M5)
+wasmi = "2.0.6"
+
+# HTTP / WebSocket Server & CLI (M7)
+axum = { version = "0.8.9", features = ["ws"] }
+tower-http = { version = "0.7.1", features = ["fs", "cors", "set-header"] }
+tokio-tungstenite = "0.30.0"
+bytes = "1.12.2"
+futures-util = "0.3.34"
+clap = { version = "4.6.10", features = ["derive"] }
+
+# Utilities & build scripts
+cc = "1.15.0"
+pkg-config = "0.3.34"
+sha2 = "0.11.3"
+rand = "0.10.5"
+url = "2.5.9"
+regex = "1.13.2"
