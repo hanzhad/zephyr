@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+/// Default inactivity timeout (30 minutes) before automatic TV + stick standby.
+pub const DEFAULT_IDLE_STANDBY_SECS: u64 = 1800;
+
 #[derive(Debug, Clone, Parser)]
 #[command(name = "tvos-core", about = "tvOS Core daemon and runtime")]
 pub struct Cli {
@@ -49,6 +52,10 @@ pub struct Cli {
     /// Total RamStore memory budget in megabytes (40..=50 MB in production)
     #[arg(long, default_value_t = 45)]
     pub ram_cap_mb: usize,
+
+    /// Auto-standby timeout in seconds after inactivity (0 disables auto-standby)
+    #[arg(long, default_value_t = DEFAULT_IDLE_STANDBY_SECS)]
+    pub idle_standby_secs: u64,
 
     /// Run full live HTTP/WS + QuickJS/EGL E2E self-check and exit 0
     #[arg(long, default_value_t = false)]

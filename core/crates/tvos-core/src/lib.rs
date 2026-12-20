@@ -34,6 +34,7 @@ pub async fn run_daemon(cli: Cli) -> Result<(), String> {
         sweettv_live: cli.sweettv_live || cli.sweettv_settings.is_some(),
         sweettv_settings: cli.sweettv_settings.clone(),
         youtube_live: cli.youtube_live,
+        idle_standby_secs: cli.idle_standby_secs,
     })
     .await?;
 
@@ -129,6 +130,7 @@ pub async fn run_smoke_e2e(cli: Cli) -> Result<(), String> {
         sweettv_live: cli.sweettv_live || cli.sweettv_settings.is_some(),
         sweettv_settings: cli.sweettv_settings.clone(),
         youtube_live: cli.youtube_live,
+        idle_standby_secs: 0,
     })
     .await?;
 
