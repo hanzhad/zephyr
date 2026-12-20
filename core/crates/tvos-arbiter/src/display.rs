@@ -632,22 +632,20 @@ impl LinuxDisplayOsExecutor {
         if let Some(ref hook) = self.drm_hook {
             return hook(acquire);
         }
+        let action = if acquire { "AcquireDrmMaster" } else { "ReleaseDrmMaster" };
+        let Some(fd) = self.drm_fd else {
+            return Err(action_err(
+                action,
+                "no persistent DRM fd or drm_master_hook configured",
+            ));
+        };
         #[cfg(target_os = "linux")]
         {
-            use std::os::fd::AsRawFd;
-            if let Some(fd) = self.drm_fd {
-                return call_drm_master_ioctl(fd, acquire);
-            }
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.drm_device)
-                .map_err(|e| DisplayOsError::DrmMaster(format!("open {}: {e}", self.drm_device.display())))?;
-            call_drm_master_ioctl(file.as_raw_fd(), acquire)
+            call_drm_master_ioctl(fd, acquire)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = acquire;
+            let _ = (fd, acquire);
             Err(DisplayOsError::DrmMaster("DRM master ioctl requires Linux".into()))
         }
     }
@@ -723,9 +721,8 @@ impl LinuxDisplayOsExecutor {
         if let Some(mut child) = existing {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(());
         }
-        Self::run_cmd(&label, &["pkill".to_owned(), "-f".to_owned(), slug.to_owned()])
+        Ok(())
     }
 
     fn reject_shell_unit(unit: &str) -> Result<(), DisplayOsError> {

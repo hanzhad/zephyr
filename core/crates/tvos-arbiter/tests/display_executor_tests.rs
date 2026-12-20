@@ -329,3 +329,66 @@ fn recording_executor_handles_reboot_and_poweroff_actions() {
     );
 }
 
+#[test]
+fn linux_executor_drm_master_requires_persistent_fd_or_hook() {
+    let executor = LinuxDisplayOsExecutor::new();
+
+    let release_err = executor
+        .execute(&TransitionAction::ReleaseDrmMaster)
+        .unwrap_err();
+    assert!(
+        matches!(
+            release_err,
+            DisplayOsError::ActionFailed { ref action, .. } if action == "ReleaseDrmMaster"
+        ),
+        "expected ActionFailed for ReleaseDrmMaster without persistent fd/hook, got {release_err:?}"
+    );
+
+    let acquire_err = executor
+        .execute(&TransitionAction::AcquireDrmMaster)
+        .unwrap_err();
+    assert!(
+        matches!(
+            acquire_err,
+            DisplayOsError::ActionFailed { ref action, .. } if action == "AcquireDrmMaster"
+        ),
+        "expected ActionFailed for AcquireDrmMaster without persistent fd/hook, got {acquire_err:?}"
+    );
+
+    // Even when drm_device points to an existing path, never open a transient fd.
+    let with_device_only = LinuxDisplayOsExecutor::new().with_drm_device("/dev/null");
+    assert!(matches!(
+        with_device_only.execute(&TransitionAction::ReleaseDrmMaster),
+        Err(DisplayOsError::ActionFailed { .. })
+    ));
+}
+
+#[test]
+fn linux_executor_stop_webapp_is_idempotent_after_child_exits() {
+    let executor = LinuxDisplayOsExecutor::new()
+        .with_webapp_launcher(|_slug| vec!["true".into()]);
+
+    executor
+        .execute(&TransitionAction::StartUnit(
+            "web-app@netflix.service".into(),
+        ))
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut exited = false;
+    while std::time::Instant::now() < deadline {
+        if !executor.has_running_webapp("netflix") {
+            exited = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(exited, "short-lived webapp child should exit and be pruned");
+
+    executor
+        .execute(&TransitionAction::StopUnit(
+            "web-app@netflix.service".into(),
+        ))
+        .unwrap();
+}
+
