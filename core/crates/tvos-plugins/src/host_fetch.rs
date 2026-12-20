@@ -155,7 +155,7 @@ impl HostFetchBridge for MockHostFetchBridge {
 }
 
 pub(crate) fn validate_allowed_host_pattern(pattern: &str) -> Result<(), PluginError> {
-    let p = pattern.trim().to_ascii_lowercase();
+    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
     let host = p.strip_prefix("*.").unwrap_or(&p);
     if p.is_empty() || p.contains(['/', ':']) || p.chars().any(char::is_whitespace)
         || host.is_empty() || host.contains('*')

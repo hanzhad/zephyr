@@ -5,7 +5,7 @@ use tvos_plugins::{
     HostFetchPolicy, HostFetchRequest, HostFetchResponse, MockHostFetchBridge, PluginError,
     PluginManifest, PluginQuery, PluginRegistry, PluginRuntimeKind, SdNotifyState,
     WasmPluginSandbox, WasmSandboxConfig, ZeroUiMode, execute_guarded_fetch, parse_vcgencmd_clock,
-    parse_vcgencmd_temp, parse_vcgencmd_throttled, send_sd_notify,
+    parse_vcgencmd_temp, parse_vcgencmd_throttled, send_sd_notify, validate_manifest_struct,
 };
 
 fn get_req(url: &str) -> HostFetchRequest {
@@ -378,4 +378,38 @@ fn pi_telemetry_helpers_parse_vcgencmd_and_format_sd_notify() {
     let hz = parse_vcgencmd_clock("frequency(48)=1400000000\n").expect("valid arm clock");
     assert_eq!(hz, 1_400_000_000);
     assert!(parse_vcgencmd_clock("invalid").is_err());
+}
+
+#[test]
+fn manifest_and_registry_reject_trailing_dot_ssrf_and_empty_allowed_hosts() {
+    let mut registry = PluginRegistry::new(None);
+    for bad_host in ["localhost.", "nas.local.", ".", "*."] {
+        let manifest = PluginManifest {
+            id: "trailing-dot-plugin".to_owned(),
+            name: "Trailing Dot Plugin".to_owned(),
+            version: "0.1.0".to_owned(),
+            runtime: PluginRuntimeKind::Wasm,
+            modes: vec![ZeroUiMode::StreamsFeed],
+            entry: None,
+            max_memory_bytes: None,
+            max_stack_bytes: None,
+            timeout_ms: None,
+            max_fuel: None,
+            allowed_hosts: vec![bad_host.to_owned()],
+        };
+        assert!(
+            matches!(
+                validate_manifest_struct(&manifest),
+                Err(PluginError::InvalidManifest(_))
+            ),
+            "expected validate_manifest_struct to reject `{bad_host}`"
+        );
+        assert!(
+            matches!(
+                registry.register(manifest, Vec::new()),
+                Err(PluginError::InvalidManifest(_))
+            ),
+            "expected PluginRegistry::register to reject `{bad_host}`"
+        );
+    }
 }
