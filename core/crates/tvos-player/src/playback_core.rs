@@ -4,7 +4,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 use tvos_protocol::{
-    AbrCap, CommandErrorCode, LIVE_EDGE_SNAP_THRESHOLD_MS, PlaybackMode, PlayerControlError,
+    AbrCap, CommandErrorCode, EpgProgram, LIVE_ARCHIVE_HYSTERESIS_MS,
+    LIVE_EDGE_SNAP_THRESHOLD_MS, PlaybackMode, PlayerControlError,
 };
 use url::Url;
 
@@ -897,4 +898,90 @@ pub fn evaluate_live_edge_reset(
             abr_cap: current_abr_cap,
         }
     }
+}
+
+pub trait StreamResolver: Send + Sync {
+    fn resolve_channel_stream(&self, ch_id: &str, prog_id: Option<&str>, excl: &[String]) -> Result<ResolvedStream, PlayerControlError>;
+    fn resolve_vod_stream(&self, cid: &str, ep_id: Option<&str>, cap: AbrCap, excl: &[String]) -> Result<ResolvedStream, PlayerControlError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamTimeline {
+    pub origin_wall_ms: i64,
+    pub slot_start_wall_ms: Option<i64>,
+    pub slot_end_wall_ms: Option<i64>,
+}
+
+impl StreamTimeline {
+    pub const fn vod() -> Self { Self { origin_wall_ms: 0, slot_start_wall_ms: None, slot_end_wall_ms: None } }
+    pub const fn live(origin: i64) -> Self { Self { origin_wall_ms: origin, slot_start_wall_ms: None, slot_end_wall_ms: None } }
+    pub const fn archive(origin: i64, start: Option<i64>, end: Option<i64>) -> Self { Self { origin_wall_ms: origin, slot_start_wall_ms: start, slot_end_wall_ms: end } }
+    pub fn wall_to_stream_ms(&self, wall_ms: i64) -> i64 { (wall_ms - self.origin_wall_ms).max(0) }
+    pub fn wall_to_stream_secs(&self, wall_ms: i64) -> f64 { self.wall_to_stream_ms(wall_ms) as f64 / 1000.0 }
+    pub fn stream_to_wall_ms(&self, stream_ms: i64) -> i64 { self.origin_wall_ms.saturating_add(stream_ms.max(0)) }
+    pub fn stream_secs_to_wall_ms(&self, s: f64) -> i64 {
+        self.stream_to_wall_ms(if s.is_finite() && s >= 0.0 { (s * 1000.0).round() as i64 } else { 0 })
+    }
+    pub fn slot_duration_ms(&self) -> Option<i64> {
+        self.slot_start_wall_ms.zip(self.slot_end_wall_ms).filter(|(s, e)| e > s).map(|(s, e)| e - s)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeekPlan {
+    InStream { target_wall_ms: i64, stream_offset_ms: i64 },
+    OpenArchiveSlot { program_id: Option<String>, slot_start_ms: i64, slot_end_ms: Option<i64>, target_wall_ms: i64, stream_offset_ms: i64 },
+    SwitchToLive { live_edge_ms: i64 },
+}
+
+pub fn plan_seek(
+    mode: PlaybackMode, cur_prog: Option<&str>, tl: &StreamTimeline, target_wall_ms: i64, live_edge_ms: i64, prog: Option<&EpgProgram>,
+) -> SeekPlan {
+    if (mode == PlaybackMode::Live && target_wall_ms > live_edge_ms - LIVE_ARCHIVE_HYSTERESIS_MS)
+        || (mode != PlaybackMode::Live && live_edge_ms - target_wall_ms <= LIVE_EDGE_SNAP_THRESHOLD_MS)
+    {
+        return SeekPlan::SwitchToLive { live_edge_ms };
+    }
+    if let Some(p) = prog {
+        let off = (target_wall_ms - p.start_ms).max(0);
+        if mode == PlaybackMode::Archive && cur_prog == Some(p.id.as_str()) && tl.slot_start_wall_ms == Some(p.start_ms) {
+            SeekPlan::InStream { target_wall_ms, stream_offset_ms: off }
+        } else {
+            SeekPlan::OpenArchiveSlot { program_id: Some(p.id.clone()), slot_start_ms: p.start_ms, slot_end_ms: Some(p.end_ms), target_wall_ms, stream_offset_ms: off }
+        }
+    } else if mode == PlaybackMode::Archive && tl.slot_start_wall_ms.is_none() && target_wall_ms >= tl.origin_wall_ms {
+        SeekPlan::InStream { target_wall_ms, stream_offset_ms: tl.wall_to_stream_ms(target_wall_ms) }
+    } else {
+        SeekPlan::OpenArchiveSlot { program_id: None, slot_start_ms: target_wall_ms, slot_end_ms: None, target_wall_ms, stream_offset_ms: 0 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotEndPlan {
+    RolloverToArchive { program_id: String, slot_start_ms: i64, slot_end_ms: i64 },
+    RolloverToLive { live_edge_ms: i64 },
+    None,
+}
+
+pub fn plan_slot_end(
+    mode: PlaybackMode, pos_ms: i64, live_edge_ms: i64, tl: &StreamTimeline, next_prog: Option<&EpgProgram>, eof: bool,
+) -> SlotEndPlan {
+    if mode != PlaybackMode::Archive { return SlotEndPlan::None; }
+    let at_end = match tl.slot_end_wall_ms {
+        Some(end) => pos_ms >= end || (eof && pos_ms >= end - SLOT_END_MARGIN_MS),
+        None => eof && (live_edge_ms - pos_ms) <= SLOT_END_MARGIN_MS,
+    };
+    if !at_end { return SlotEndPlan::None; }
+    if let Some(n) = next_prog {
+        if n.start_ms >= live_edge_ms || (live_edge_ms - n.start_ms) <= LIVE_EDGE_SNAP_THRESHOLD_MS {
+            return SlotEndPlan::RolloverToLive { live_edge_ms };
+        }
+        return SlotEndPlan::RolloverToArchive { program_id: n.id.clone(), slot_start_ms: n.start_ms, slot_end_ms: n.end_ms };
+    }
+    if (live_edge_ms - pos_ms) <= SLOT_END_MARGIN_MS { SlotEndPlan::RolloverToLive { live_edge_ms } } else { SlotEndPlan::None }
+}
+
+pub fn pick_next_mirror(candidates: &[StreamCandidate], excl: &[String]) -> Option<StreamCandidate> {
+    let set: HashSet<String> = excl.iter().map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+    candidates.iter().find(|c| !set.contains(&c.host.to_ascii_lowercase())).cloned()
 }

@@ -3,18 +3,23 @@ use std::sync::{Arc, Mutex};
 
 use tvos_protocol::{
     AbrCap, ChannelSummary, ClientCommand, CommandErrorCode, ContentSource, EpgProgram,
-    LIVE_ARCHIVE_HYSTERESIS_MS, LIVE_EDGE_SNAP_THRESHOLD_MS, PlaybackMode, PlayerControlError,
-    PlayerController, PlayerSnapshot, SourceApp, StepDirection, TimelineWindow, VodCatalogItem,
+    LIVE_EDGE_SNAP_THRESHOLD_MS, PlaybackMode, PlayerControlError, PlayerController,
+    PlayerSnapshot, SourceApp, StepDirection, TimelineWindow, VodCatalogItem,
     compute_live_edge_ms, find_programs_at_position,
 };
 
 use crate::drm::WvDecrypter;
-use crate::mpv::{MpvConfig, MpvEngine, MpvError};
+use crate::mpv::{MpvConfig, MpvEngine, MpvError, MpvEventKind};
 use crate::plane::{DrmVideoPlane, HeadlessPlaneBackend, PipGeometry, PlaneMode};
 use crate::playback_core::{
-    SeekCoalescer, SeekDirection, WatchdogAction, WatchdogDecision, WatchdogState,
-    evaluate_live_edge_reset,
+    ResolvedStream, SeekCoalescer, SeekDirection, SeekPlan, SlotEndPlan, StreamResolver,
+    StreamTimeline, WatchdogAction, WatchdogDecision, WatchdogState, evaluate_live_edge_reset,
+    pick_next_mirror, plan_seek, plan_slot_end,
 };
+
+const MPV_END_FILE_REASON_EOF: i32 = 0;
+const MPV_END_FILE_REASON_ERROR: i32 = 4;
+const MAX_MPV_EVENTS_PER_TICK: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TickOutcome {
@@ -22,6 +27,8 @@ pub struct TickOutcome {
     pub coalesced_seek_delta_sec: Option<i64>,
     pub transitioned_to_live: bool,
     pub watchdog: WatchdogDecision,
+    pub rolled_over_program_id: Option<String>,
+    pub failover_url: Option<String>,
 }
 
 struct ControllerInner {
@@ -36,6 +43,10 @@ struct ControllerInner {
     drm: Option<WvDecrypter>,
     excluded_hosts: Vec<String>,
     last_mono_ms: i64,
+    resolver: Option<Arc<dyn StreamResolver>>,
+    stream_headers: Vec<(String, String)>,
+    timeline: StreamTimeline,
+    active_stream: Option<ResolvedStream>,
 }
 
 pub struct DvrPlayerController {
@@ -51,6 +62,7 @@ impl DvrPlayerController {
     ) -> Result<Self, MpvError> {
         let base_cap = mpv_config.base_quality_cap;
         let mpv = MpvEngine::new(mpv_config)?;
+        mpv.set_property_string("keep-open", "yes")?;
         let mut snapshot = PlayerSnapshot::idle(now_ms);
         snapshot.volume = Some(100);
         snapshot.muted = Some(false);
@@ -70,6 +82,10 @@ impl DvrPlayerController {
                 drm: None,
                 excluded_hosts: Vec::new(),
                 last_mono_ms: 0,
+                resolver: None,
+                stream_headers: Vec::new(),
+                timeline: StreamTimeline::vod(),
+                active_stream: None,
             }),
             plane,
         })
@@ -212,17 +228,28 @@ impl DvrPlayerController {
 
     pub fn record_failed_host(&self, host: &str) {
         let mut inner = self.inner.lock().expect("controller mutex poisoned");
-        if !host.is_empty() && !inner.excluded_hosts.iter().any(|h| h == host) {
-            inner.excluded_hosts.push(host.to_owned());
-        }
+        record_failed_host_inner(&mut inner, host);
     }
 
-    pub fn tick(
+    pub fn set_stream_resolver(&self, r: Arc<dyn StreamResolver>) { self.inner.lock().unwrap().resolver = Some(r); }
+    pub fn set_stream_headers(&self, h: Vec<(String, String)>) { self.inner.lock().unwrap().stream_headers = h; }
+    pub fn active_stream(&self) -> Option<ResolvedStream> { self.inner.lock().unwrap().active_stream.clone() }
+    pub fn stream_timeline(&self) -> StreamTimeline { self.inner.lock().unwrap().timeline }
+    pub fn mpv_stream_position_ms(&self) -> Option<i64> { self.inner.lock().unwrap().mpv.position_ms() }
+    pub fn mpv_keep_open(&self) -> Result<String, PlayerControlError> { self.inner.lock().unwrap().mpv.get_string_property("keep-open").map_err(mpv_to_control_err) }
+    pub fn is_media_loaded(&self) -> bool { self.inner.lock().unwrap().mpv.is_media_loaded() }
+
+    pub fn tick(&self, wall_now_ms: i64, mono_now_ms: i64, reported_pos_ms: Option<i64>, ended: bool) -> TickOutcome {
+        self.tick_with_events(wall_now_ms, mono_now_ms, reported_pos_ms, ended, &[])
+    }
+
+    pub fn tick_with_events(
         &self,
         wall_now_ms: i64,
         mono_now_ms: i64,
         reported_pos_ms: Option<i64>,
         ended: bool,
+        injected_events: &[MpvEventKind],
     ) -> TickOutcome {
         let mut inner = self.inner.lock().expect("controller mutex poisoned");
         inner.last_mono_ms = mono_now_ms;
@@ -237,7 +264,19 @@ impl DvrPlayerController {
                     resume_pos_ms: 0,
                     failover_count: 0,
                 },
+                rolled_over_program_id: None,
+                failover_url: None,
             };
+        }
+
+        let (mut mpv_eof, mut mpv_error) = (false, false);
+        for _ in 0..MAX_MPV_EVENTS_PER_TICK {
+            let ev = inner.mpv.poll_event();
+            if ev == MpvEventKind::None { break; }
+            handle_mpv_event(&mut inner, ev, mono_now_ms, &mut mpv_eof, &mut mpv_error);
+        }
+        for &ev in injected_events {
+            handle_mpv_event(&mut inner, ev, mono_now_ms, &mut mpv_eof, &mut mpv_error);
         }
 
         let delta_sec = inner.coalescer.flush(mono_now_ms, false);
@@ -247,8 +286,10 @@ impl DvrPlayerController {
         {
             let target_ms = inner.snapshot.position_ms + sec * 1000;
             let _ = apply_seek_internal(&mut inner, target_ms, wall_now_ms, mono_now_ms);
-        } else if let Some(pos) = reported_pos_ms.or_else(|| inner.mpv.position_ms()) {
-            inner.snapshot.position_ms = pos.max(0);
+        } else if let Some(pos) = reported_pos_ms {
+            inner.snapshot.position_ms = if inner.snapshot.mode == PlaybackMode::Vod { pos.max(0) } else if pos >= inner.snapshot.window.min_seek_ms { pos } else { inner.timeline.stream_to_wall_ms(pos) };
+        } else if let Some(mpv_pos_ms) = inner.mpv.position_ms() {
+            inner.snapshot.position_ms = inner.timeline.stream_to_wall_ms(mpv_pos_ms);
         }
 
         if matches!(
@@ -277,25 +318,49 @@ impl DvrPlayerController {
             inner.system_quality_cap,
         );
 
+        let mut transitioned_to_live = reset.transitioned_to_live;
         if reset.transitioned_to_live {
-            inner.snapshot.mode = reset.mode;
-            inner.snapshot.speed = reset.speed;
-            inner.snapshot.abr_cap = Some(reset.abr_cap);
-            inner.snapshot.position_ms = live_edge_ms;
-            inner.mpv.clear_seek_position();
-            let _ = inner.mpv.set_speed(reset.speed);
+            switch_to_live_inner(&mut inner, live_edge_ms);
+        }
+
+        let mut rolled_over_program_id: Option<String> = None;
+        if inner.snapshot.mode == PlaybackMode::Archive {
+            let next_prog = find_programs_at_position(&inner.epg_programs, inner.snapshot.channel_id.as_deref(), inner.snapshot.position_ms).next_program;
+            match plan_slot_end(inner.snapshot.mode, inner.snapshot.position_ms, live_edge_ms, &inner.timeline, next_prog.as_ref(), ended || mpv_eof) {
+                SlotEndPlan::RolloverToArchive { program_id, slot_start_ms, slot_end_ms } => {
+                    inner.timeline = StreamTimeline::archive(slot_start_ms, Some(slot_start_ms), Some(slot_end_ms));
+                    inner.snapshot.position_ms = slot_start_ms;
+                    inner.snapshot.program_id = Some(program_id.clone());
+                    if let Some(next) = next_prog {
+                        inner.snapshot.title = Some(next.title);
+                        if next.poster_uri.is_some() { inner.snapshot.poster_uri = next.poster_uri; }
+                    }
+                    if let Some(ch_id) = inner.snapshot.channel_id.clone() { let _ = load_channel_stream(&mut inner, &ch_id, Some(&program_id), Some(0)); }
+                    inner.watchdog.notify_seek(0, mono_now_ms);
+                    rolled_over_program_id = Some(program_id);
+                }
+                SlotEndPlan::RolloverToLive { live_edge_ms } => {
+                    switch_to_live_inner(&mut inner, live_edge_ms);
+                    transitioned_to_live = true;
+                    rolled_over_program_id = inner.snapshot.program_id.clone();
+                }
+                SlotEndPlan::None => {}
+            }
         }
 
         let expected_dur_ms = match inner.snapshot.mode {
             PlaybackMode::Vod => inner.snapshot.window.max_seek_ms.max(0),
-            PlaybackMode::Archive => {
-                (inner.snapshot.window.max_seek_ms - inner.snapshot.window.min_seek_ms).max(0)
-            }
+            PlaybackMode::Archive => inner.timeline.slot_duration_ms().unwrap_or(0),
             _ => 0,
         };
 
-        let pos_ms = inner.snapshot.position_ms;
+        let pos_ms = if inner.snapshot.mode == PlaybackMode::Archive {
+            inner.timeline.wall_to_stream_ms(inner.snapshot.position_ms)
+        } else {
+            inner.snapshot.position_ms
+        };
         let paused = inner.snapshot.paused;
+        let ended = !(rolled_over_program_id.is_some() || transitioned_to_live) && (ended || mpv_eof || mpv_error);
         let wd = inner.watchdog.evaluate(
             pos_ms,
             mono_now_ms,
@@ -303,12 +368,15 @@ impl DvrPlayerController {
             ended,
             expected_dur_ms,
         );
+        let failover_url = (wd.action == WatchdogAction::Failover).then(|| perform_mirror_failover(&mut inner)).flatten();
 
         TickOutcome {
             snapshot: inner.snapshot.clone(),
             coalesced_seek_delta_sec: delta_sec,
-            transitioned_to_live: reset.transitioned_to_live,
+            transitioned_to_live,
             watchdog: wd,
+            rolled_over_program_id,
+            failover_url,
         }
     }
 }
@@ -408,6 +476,21 @@ impl PlayerController for DvrPlayerController {
                 let prog = find_programs_at_position(&inner.epg_programs, Some(channel_id), target_pos)
                     .current_program;
 
+                inner.timeline = match mode {
+                    PlaybackMode::Live => StreamTimeline::live(live_edge_ms),
+                    PlaybackMode::Archive => match &prog {
+                        Some(p) => StreamTimeline::archive(p.start_ms, Some(p.start_ms), Some(p.end_ms)),
+                        None => StreamTimeline::archive(target_pos, None, None),
+                    },
+                    _ => StreamTimeline::vod(),
+                };
+                inner.active_stream = None;
+                inner.excluded_hosts.clear();
+
+                let start_stream_ms = (mode == PlaybackMode::Archive).then(|| inner.timeline.wall_to_stream_ms(target_pos));
+                let archive_prog_id = (mode == PlaybackMode::Archive).then(|| prog.as_ref().map(|p| p.id.as_str())).flatten();
+                let drm_flag = load_channel_stream(&mut inner, channel_id, archive_prog_id, start_stream_ms)?.unwrap_or(true);
+
                 inner.snapshot.mode = mode;
                 inner.snapshot.channel_id = Some(channel_id.clone());
                 inner.snapshot.content_id = None;
@@ -432,12 +515,14 @@ impl PlayerController for DvrPlayerController {
                     seekable,
                 };
                 inner.snapshot.abr_cap = Some(inner.mpv.abr_cap());
-                inner.snapshot.drm_protected = Some(true);
+                inner.snapshot.drm_protected = Some(drm_flag);
                 inner.snapshot.ack_tx(*tx_id, now_ms);
 
                 inner.coalescer.reset();
                 inner.watchdog = WatchdogState::new(inner.last_mono_ms);
-                inner.excluded_hosts.clear();
+                if start_stream_ms.is_some_and(|ms| ms > 0) {
+                    inner.watchdog.set_initial_seek_pending(true);
+                }
 
                 Ok(inner.snapshot.clone())
             }
@@ -537,6 +622,12 @@ impl PlayerController for DvrPlayerController {
                 inner.mpv.set_speed(1.0).map_err(mpv_to_control_err)?;
                 inner.mpv.set_paused(false).map_err(mpv_to_control_err)?;
 
+                inner.timeline = StreamTimeline::vod();
+                inner.active_stream = None;
+                inner.excluded_hosts.clear();
+
+                let vod_drm = load_vod_stream(&mut inner, content_id, resolved_ep.as_deref(), (start_pos > 0).then_some(start_pos))?.unwrap_or(*source == ContentSource::Vod);
+
                 inner.snapshot.mode = PlaybackMode::Vod;
                 inner.snapshot.channel_id = None;
                 inner.snapshot.content_id = Some(content_id.clone());
@@ -555,12 +646,14 @@ impl PlayerController for DvrPlayerController {
                     seekable,
                 };
                 inner.snapshot.abr_cap = Some(inner.mpv.abr_cap());
-                inner.snapshot.drm_protected = Some(*source == ContentSource::Vod);
+                inner.snapshot.drm_protected = Some(vod_drm);
                 inner.snapshot.ack_tx(*tx_id, now_ms);
 
                 inner.coalescer.reset();
                 inner.watchdog = WatchdogState::new(inner.last_mono_ms);
-                inner.excluded_hosts.clear();
+                if start_pos > 0 {
+                    inner.watchdog.set_initial_seek_pending(true);
+                }
 
                 Ok(inner.snapshot.clone())
             }
@@ -635,7 +728,8 @@ impl PlayerController for DvrPlayerController {
                             && prev.start_ms >= min_seek_ms
                         {
                             inner.mpv.set_speed(1.0).map_err(mpv_to_control_err)?;
-                            inner.mpv.seek_ms(prev.start_ms).map_err(mpv_to_control_err)?;
+                            if inner.resolver.is_some() { load_channel_stream(&mut inner, &ch_id, Some(&prev.id), Some(0))?; } else { inner.mpv.seek_ms(0).map_err(mpv_to_control_err)?; }
+                            inner.timeline = StreamTimeline::archive(prev.start_ms, Some(prev.start_ms), Some(prev.end_ms));
                             inner.snapshot.mode = PlaybackMode::Archive;
                             inner.snapshot.speed = 1.0;
                             inner.snapshot.abr_cap = Some(inner.mpv.abr_cap());
@@ -645,7 +739,7 @@ impl PlayerController for DvrPlayerController {
                             inner.snapshot.poster_uri = prev.poster_uri;
                             inner.snapshot.window.max_seek_ms = live_edge_ms;
                             let mono = inner.last_mono_ms;
-                            inner.watchdog.notify_seek(prev.start_ms, mono);
+                            inner.watchdog.notify_seek(0, mono);
                             inner.snapshot.ack_tx(*tx_id, now_ms);
                             return Ok(inner.snapshot.clone());
                         }
@@ -659,7 +753,8 @@ impl PlayerController for DvrPlayerController {
                             if let Some(next) = window.next_program {
                                 if next.start_ms < live_edge_ms - LIVE_EDGE_SNAP_THRESHOLD_MS {
                                     inner.mpv.set_speed(1.0).map_err(mpv_to_control_err)?;
-                                    inner.mpv.seek_ms(next.start_ms).map_err(mpv_to_control_err)?;
+                                    if inner.resolver.is_some() { load_channel_stream(&mut inner, &ch_id, Some(&next.id), Some(0))?; } else { inner.mpv.seek_ms(0).map_err(mpv_to_control_err)?; }
+                                    inner.timeline = StreamTimeline::archive(next.start_ms, Some(next.start_ms), Some(next.end_ms));
                                     inner.snapshot.mode = PlaybackMode::Archive;
                                     inner.snapshot.speed = 1.0;
                                     inner.snapshot.abr_cap = Some(inner.mpv.abr_cap());
@@ -669,12 +764,14 @@ impl PlayerController for DvrPlayerController {
                                     inner.snapshot.poster_uri = next.poster_uri;
                                     inner.snapshot.window.max_seek_ms = live_edge_ms;
                                     let mono = inner.last_mono_ms;
-                                    inner.watchdog.notify_seek(next.start_ms, mono);
+                                    inner.watchdog.notify_seek(0, mono);
                                     inner.snapshot.ack_tx(*tx_id, now_ms);
                                     return Ok(inner.snapshot.clone());
                                 }
                                 inner.mpv.set_speed(1.0).map_err(mpv_to_control_err)?;
+                                inner.timeline = StreamTimeline::live(live_edge_ms);
                                 inner.mpv.clear_seek_position();
+                                let _ = load_channel_stream(&mut inner, &ch_id, None, None);
                                 inner.snapshot.mode = PlaybackMode::Live;
                                 inner.snapshot.speed = 1.0;
                                 inner.snapshot.abr_cap = Some(inner.mpv.abr_cap());
@@ -687,11 +784,8 @@ impl PlayerController for DvrPlayerController {
                                 return Ok(inner.snapshot.clone());
                             }
                             inner.mpv.set_speed(1.0).map_err(mpv_to_control_err)?;
-                            inner.mpv.clear_seek_position();
-                            inner.snapshot.mode = PlaybackMode::Live;
-                            inner.snapshot.speed = 1.0;
+                            switch_to_live_inner(&mut inner, live_edge_ms);
                             inner.snapshot.abr_cap = Some(inner.mpv.abr_cap());
-                            inner.snapshot.position_ms = live_edge_ms;
                             inner.snapshot.window.max_seek_ms = live_edge_ms;
                             inner.snapshot.ack_tx(*tx_id, now_ms);
                             return Ok(inner.snapshot.clone());
@@ -726,6 +820,8 @@ impl PlayerController for DvrPlayerController {
 
                 inner.coalescer.reset();
                 inner.watchdog = WatchdogState::new(inner.last_mono_ms);
+                inner.active_stream = None;
+                inner.timeline = StreamTimeline::vod();
 
                 Ok(inner.snapshot.clone())
             }
@@ -817,7 +913,7 @@ fn apply_seek_internal(
                 message: "seek target is outside VOD duration".to_owned(),
             });
         }
-        inner.mpv.seek_ms(target_ms).map_err(mpv_to_control_err)?;
+        seek_stream_ms(inner, target_ms)?;
         inner.snapshot.position_ms = target_ms;
         inner.watchdog.notify_seek(target_ms, mono_now_ms);
         return Ok(());
@@ -834,49 +930,37 @@ fn apply_seek_internal(
         });
     }
 
-    let next_mode;
-    let mut next_pos = target_ms;
-    let mut next_speed = inner.snapshot.speed;
-    let mut next_abr = inner.snapshot.abr_cap.unwrap_or(inner.system_quality_cap);
-
-    if inner.snapshot.mode == PlaybackMode::Live {
-        if target_ms <= live_edge_ms - LIVE_ARCHIVE_HYSTERESIS_MS {
-            next_mode = PlaybackMode::Archive;
-        } else {
-            next_mode = PlaybackMode::Live;
-            next_pos = live_edge_ms;
-            next_speed = 1.0;
-            next_abr = inner.system_quality_cap;
+    let prog = find_programs_at_position(&inner.epg_programs, inner.snapshot.channel_id.as_deref(), target_ms).current_program;
+    let plan = plan_seek(inner.snapshot.mode, inner.snapshot.program_id.as_deref(), &inner.timeline, target_ms, live_edge_ms, prog.as_ref());
+    let (next_mode, next_pos, mut next_speed, mut next_abr, seek_watchdog_ms) = match plan {
+        SeekPlan::SwitchToLive { live_edge_ms } => (PlaybackMode::Live, live_edge_ms, 1.0, inner.system_quality_cap, 0),
+        SeekPlan::InStream { target_wall_ms, stream_offset_ms } => {
+            seek_stream_ms(inner, stream_offset_ms)?;
+            (PlaybackMode::Archive, target_wall_ms, inner.snapshot.speed, inner.snapshot.abr_cap.unwrap_or(inner.system_quality_cap), stream_offset_ms)
         }
-    } else if live_edge_ms - target_ms <= LIVE_EDGE_SNAP_THRESHOLD_MS {
-        next_mode = PlaybackMode::Live;
-        next_pos = live_edge_ms;
-        next_speed = 1.0;
-        next_abr = inner.system_quality_cap;
-    } else {
-        next_mode = PlaybackMode::Archive;
-    }
-
+        SeekPlan::OpenArchiveSlot { program_id, slot_start_ms, slot_end_ms, target_wall_ms, stream_offset_ms } => {
+            if let Some(ch_id) = inner.snapshot.channel_id.clone() && inner.resolver.is_some() {
+                load_channel_stream(inner, &ch_id, program_id.as_deref(), Some(stream_offset_ms))?;
+            } else {
+                seek_stream_ms(inner, stream_offset_ms)?;
+            }
+            inner.timeline = StreamTimeline::archive(slot_start_ms, program_id.as_ref().map(|_| slot_start_ms), slot_end_ms);
+            (PlaybackMode::Archive, target_wall_ms, inner.snapshot.speed, inner.snapshot.abr_cap.unwrap_or(inner.system_quality_cap), stream_offset_ms)
+        }
+    };
     if (next_speed - inner.snapshot.speed).abs() > 1e-9 {
-        inner
-            .mpv
-            .set_speed(next_speed)
-            .map_err(mpv_to_control_err)?;
+        inner.mpv.set_speed(next_speed).map_err(mpv_to_control_err)?;
         next_abr = inner.mpv.abr_cap();
+        next_speed = inner.mpv.speed();
     }
     if next_mode == PlaybackMode::Live {
+        let was_archive = inner.snapshot.mode == PlaybackMode::Archive;
+        inner.timeline = StreamTimeline::live(live_edge_ms);
         inner.mpv.clear_seek_position();
-    } else {
-        inner.mpv.seek_ms(next_pos).map_err(mpv_to_control_err)?;
+        if was_archive && let Some(ch_id) = inner.snapshot.channel_id.clone() && inner.resolver.is_some() {
+            load_channel_stream(inner, &ch_id, None, None)?;
+        }
     }
-
-    let prog = find_programs_at_position(
-        &inner.epg_programs,
-        inner.snapshot.channel_id.as_deref(),
-        next_pos,
-    )
-    .current_program;
-
     inner.snapshot.mode = next_mode;
     inner.snapshot.speed = next_speed;
     inner.snapshot.abr_cap = Some(next_abr);
@@ -885,12 +969,101 @@ fn apply_seek_internal(
     if let Some(p) = prog {
         inner.snapshot.program_id = Some(p.id);
         inner.snapshot.title = Some(p.title);
-        if p.poster_uri.is_some() {
-            inner.snapshot.poster_uri = p.poster_uri;
+        if p.poster_uri.is_some() { inner.snapshot.poster_uri = p.poster_uri; }
+    }
+    inner.watchdog.notify_seek(seek_watchdog_ms, mono_now_ms);
+    Ok(())
+}
+
+fn switch_to_live_inner(inner: &mut ControllerInner, live_edge_ms: i64) {
+    inner.snapshot.mode = PlaybackMode::Live;
+    inner.snapshot.speed = 1.0;
+    inner.snapshot.abr_cap = Some(inner.system_quality_cap);
+    inner.snapshot.position_ms = live_edge_ms;
+    inner.timeline = StreamTimeline::live(live_edge_ms);
+    inner.mpv.clear_seek_position();
+    let _ = inner.mpv.set_speed(1.0);
+    if let Some(ch_id) = inner.snapshot.channel_id.clone() {
+        let _ = load_channel_stream(inner, &ch_id, None, None);
+    }
+}
+
+fn seek_stream_ms(inner: &mut ControllerInner, stream_offset_ms: i64) -> Result<(), PlayerControlError> {
+    let clamped = stream_offset_ms.max(0);
+    match inner.mpv.seek_ms(clamped) {
+        Ok(()) => Ok(()),
+        Err(MpvError::MpvCode { code: -12, .. }) if !inner.watchdog.is_av_started() => {
+            inner.mpv.set_property_string("start", &format!("+{:.3}", clamped as f64 / 1000.0)).map_err(mpv_to_control_err)
+        }
+        Err(err) => Err(mpv_to_control_err(err)),
+    }
+}
+
+fn record_failed_host_inner(inner: &mut ControllerInner, host: &str) {
+    if !host.is_empty() && !inner.excluded_hosts.iter().any(|h| h == host) { inner.excluded_hosts.push(host.to_owned()); }
+}
+
+fn handle_mpv_event(inner: &mut ControllerInner, ev: MpvEventKind, mono_now_ms: i64, mpv_eof: &mut bool, mpv_error: &mut bool) {
+    match ev {
+        MpvEventKind::FileLoaded | MpvEventKind::PlaybackRestart => {
+            inner.watchdog.notify_av_started(mono_now_ms);
+            inner.watchdog.notify_initial_seek_done();
+        }
+        MpvEventKind::EndFile { reason, error } => {
+            if reason == MPV_END_FILE_REASON_ERROR || error < 0 { *mpv_error = true; } else if reason == MPV_END_FILE_REASON_EOF { *mpv_eof = true; }
+        }
+        _ => {}
+    }
+}
+
+fn apply_resolved_stream(inner: &mut ControllerInner, resolved: ResolvedStream, start_stream_ms: Option<i64>) -> Result<bool, PlayerControlError> {
+    let hdr_refs: Vec<(&str, &str)> = inner.stream_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    inner.mpv.load_url(&resolved.stream_url, &hdr_refs, start_stream_ms).map_err(mpv_to_control_err)?;
+    let drm = resolved.drm_widevine;
+    inner.active_stream = Some(resolved);
+    Ok(drm)
+}
+
+fn load_channel_stream(inner: &mut ControllerInner, channel_id: &str, program_id: Option<&str>, start_stream_ms: Option<i64>) -> Result<Option<bool>, PlayerControlError> {
+    let Some(resolver) = inner.resolver.clone() else { return Ok(None); };
+    let resolved = resolver.resolve_channel_stream(channel_id, program_id, &inner.excluded_hosts)?;
+    Ok(Some(apply_resolved_stream(inner, resolved, start_stream_ms)?))
+}
+
+fn load_vod_stream(inner: &mut ControllerInner, content_id: &str, episode_id: Option<&str>, start_stream_ms: Option<i64>) -> Result<Option<bool>, PlayerControlError> {
+    let Some(resolver) = inner.resolver.clone() else { return Ok(None); };
+    let resolved = resolver.resolve_vod_stream(content_id, episode_id, inner.mpv.abr_cap(), &inner.excluded_hosts)?;
+    Ok(Some(apply_resolved_stream(inner, resolved, start_stream_ms)?))
+}
+
+fn perform_mirror_failover(inner: &mut ControllerInner) -> Option<String> {
+    if let Some(host) = inner.active_stream.as_ref().map(|s| s.host.clone()) { record_failed_host_inner(inner, &host); }
+    let resume_ms = match inner.snapshot.mode {
+        PlaybackMode::Vod => Some(inner.snapshot.position_ms.max(0)),
+        PlaybackMode::Archive => Some(inner.timeline.wall_to_stream_ms(inner.snapshot.position_ms)),
+        _ => None,
+    };
+    if let Some(mirror) = inner.active_stream.as_ref().and_then(|s| pick_next_mirror(&s.candidates, &inner.excluded_hosts)) {
+        let hdr_refs: Vec<(&str, &str)> = inner.stream_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if inner.mpv.load_url(&mirror.url, &hdr_refs, resume_ms).is_ok() {
+            if let Some(active) = inner.active_stream.as_mut() { active.host = mirror.host; active.stream_url = mirror.url.clone(); }
+            return Some(mirror.url);
         }
     }
-    inner.watchdog.notify_seek(next_pos, mono_now_ms);
-    Ok(())
+    let loaded = match inner.snapshot.mode {
+        PlaybackMode::Live | PlaybackMode::Archive => {
+            let ch_id = inner.snapshot.channel_id.clone()?;
+            let prog = (inner.snapshot.mode == PlaybackMode::Archive).then(|| inner.snapshot.program_id.clone()).flatten();
+            load_channel_stream(inner, &ch_id, prog.as_deref(), resume_ms).is_ok()
+        }
+        PlaybackMode::Vod => {
+            let cid = inner.snapshot.content_id.clone()?;
+            let ep = inner.snapshot.episode_id.clone();
+            load_vod_stream(inner, &cid, ep.as_deref(), resume_ms).is_ok()
+        }
+        PlaybackMode::Idle => false,
+    };
+    loaded.then(|| inner.active_stream.as_ref().map(|s| s.stream_url.clone())).flatten()
 }
 
 fn mpv_to_control_err(err: MpvError) -> PlayerControlError {
