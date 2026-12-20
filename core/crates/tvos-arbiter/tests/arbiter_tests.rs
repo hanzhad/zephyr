@@ -82,7 +82,11 @@ fn display_state_machine_p2p_truth_table_and_transitions() {
     let rel_plan = sm.last_plan().unwrap();
     assert!(rel_plan
         .actions
-        .contains(&TransitionAction::StartUnit("tvos-shell.service".into())));
+        .contains(&TransitionAction::AcquireDrmMaster));
+    assert!(!rel_plan
+        .actions
+        .iter()
+        .any(|a| matches!(a, TransitionAction::StartUnit(u) if u == "tvos-shell.service")));
     assert!(rel_plan.actions.contains(&TransitionAction::P2pResume));
 
     // Standby -> Wake exact action sequence
@@ -93,7 +97,7 @@ fn display_state_machine_p2p_truth_table_and_transitions() {
         sb.actions,
         vec![
             TransitionAction::Flush,
-            TransitionAction::StopUnit("tvos-shell.service".into()),
+            TransitionAction::ReleaseDrmMaster,
             TransitionAction::CecStandby,
             TransitionAction::KmsDpms(false),
             TransitionAction::SetGovernor("powersave".into()),
@@ -109,7 +113,7 @@ fn display_state_machine_p2p_truth_table_and_transitions() {
             TransitionAction::SetGovernor("ondemand".into()),
             TransitionAction::KmsDpms(true),
             TransitionAction::CecWake,
-            TransitionAction::StartUnit("tvos-shell.service".into()),
+            TransitionAction::AcquireDrmMaster,
             TransitionAction::P2pResume,
         ]
     );
