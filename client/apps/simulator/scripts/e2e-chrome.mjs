@@ -1,111 +1,29 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import {
+  findFreePort,
+  parseBrowserArgs,
+  resolveChromeExecutable,
+  sampleCanvasSignature,
+  startPreviewServer,
+  waitForHttpReady,
+} from './browser-utils.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const simulatorDir = path.resolve(__dirname, '..');
 const rootDir = path.resolve(simulatorDir, '../..');
 const viteBin = path.resolve(rootDir, 'node_modules/vite/bin/vite.js');
-const defaultChromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-
-function parseArgs(argv) {
-  let screenshotsDir = null;
-  let chromePath = process.env.CHROME_PATH || defaultChromePath;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--screenshots-dir' && argv[i + 1]) {
-      screenshotsDir = path.resolve(argv[i + 1]);
-      i += 1;
-    } else if (arg === '--save-screenshots') {
-      screenshotsDir = path.resolve(simulatorDir, 'test-results');
-    } else if (arg === '--chrome-path' && argv[i + 1]) {
-      chromePath = argv[i + 1];
-      i += 1;
-    }
-  }
-  return { screenshotsDir, chromePath };
-}
-
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 4173;
-      srv.close((err) => {
-        if (err) reject(err);
-        else resolve(port);
-      });
-    });
-  });
-}
-
-async function waitForHttpReady(url, timeoutMs = 15000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return;
-    } catch {
-      // retry until server listens
-    }
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  throw new Error(`Timed out waiting for Vite preview server at ${url}`);
-}
-
-async function sampleCanvasSignature(page) {
-  return page.evaluate(() => {
-    const canvas = document.querySelector('[data-testid="tv-canvas"]');
-    if (!(canvas instanceof HTMLCanvasElement)) {
-      throw new Error('tv-canvas element not found');
-    }
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('tv-canvas 2d context unavailable');
-    }
-    const { width, height } = canvas;
-    const data = ctx.getImageData(0, 0, width, height).data;
-    let nonZero = 0;
-    let hash = 2166136261;
-    // Sample every 16th pixel for fast, deterministic signature across the 1920x1080 frame
-    for (let i = 0; i < data.length; i += 64) {
-      const r = data[i];
-      const g = data[i + 1];
-      const b = data[i + 2];
-      const a = data[i + 3];
-      if (a > 0 && (r > 0 || g > 0 || b > 0)) {
-        nonZero += 1;
-      }
-      hash ^= r;
-      hash = Math.imul(hash, 16777619);
-      hash ^= g;
-      hash = Math.imul(hash, 16777619);
-      hash ^= b;
-      hash = Math.imul(hash, 16777619);
-      hash ^= a;
-      hash = Math.imul(hash, 16777619);
-    }
-    return {
-      width,
-      height,
-      nonZeroSamples: nonZero,
-      hash: hash >>> 0,
-    };
-  });
-}
 
 async function main() {
-  const { screenshotsDir, chromePath } = parseArgs(process.argv.slice(2));
-  if (!fs.existsSync(chromePath)) {
-    throw new Error(`Chrome executable not found at: ${chromePath}`);
-  }
+  const { screenshotsDir, explicitChromePath } = parseBrowserArgs(
+    process.argv.slice(2),
+    simulatorDir,
+    'test-results'
+  );
+  const chromePath = resolveChromeExecutable(explicitChromePath);
   if (!fs.existsSync(path.resolve(simulatorDir, 'dist/index.html'))) {
     throw new Error('apps/simulator/dist/index.html missing — run build before e2e-chrome.mjs');
   }
@@ -115,19 +33,7 @@ async function main() {
 
   const port = await findFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const serverProc = spawn(
-    process.execPath,
-    [viteBin, 'preview', '--port', String(port), '--host', '127.0.0.1', '--strictPort'],
-    {
-      cwd: simulatorDir,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }
-  );
-
-  let serverStderr = '';
-  serverProc.stderr.on('data', (chunk) => {
-    serverStderr += chunk.toString();
-  });
+  const { proc: serverProc, getStderr } = startPreviewServer(simulatorDir, viteBin, port);
 
   let browser = null;
   try {
@@ -334,7 +240,7 @@ async function main() {
       await browser.close();
     }
     serverProc.kill('SIGTERM');
-    if (serverStderr.trim().length > 0) {
+    if (getStderr().trim().length > 0) {
       // Only surface unexpected server stderr if exit fails; normal shutdown can be quiet
     }
   }

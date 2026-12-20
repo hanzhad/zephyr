@@ -10,6 +10,7 @@
   "scripts": {
     "typecheck": "npm run typecheck --workspaces",
     "test": "vitest run",
+    "lint:ui": "node scripts/lint-ui-zones.mjs packages/ui-kit apps/tv-shell",
     "build:tv": "npm run build:tv -w @tvos/tv-shell",
     "build": "npm run build -w @tvos/protocol && npm run build -w @tvos/reconciler && npm run build -w @tvos/ui-kit && npm run build -w @tvos/mock-core && npm run build -w @tvos/tv-shell && npm run build -w @tvos/phone-remote && npm run build -w @tvos/simulator",
     "dev": "npm run dev -w @tvos/simulator",

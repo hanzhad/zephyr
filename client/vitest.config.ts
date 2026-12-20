@@ -25,6 +25,7 @@ export default defineConfig({
       'apps/*/src/**/*.test.{ts,tsx}',
       'apps/*/tests/**/*.test.{ts,tsx}'
     ],
-    environment: 'node'
+    environment: 'node',
+    pool: 'threads'
   }
 });

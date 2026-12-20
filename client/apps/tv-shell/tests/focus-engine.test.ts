@@ -421,4 +421,139 @@ describe('focus-engine', () => {
     );
     expect(ytOff.gridScrollRow).toBe(0);
   });
+
+  describe('BVA matrix: grid edges, modal stack, cast/onboarding blocking, and idle wake', () => {
+    it.each([
+      {
+        id: '0-item grid clamps safely to header',
+        count: 0,
+        index: 0,
+        expectedZone: 'sweettv_header',
+        expectedIndex: 0,
+      },
+      {
+        id: '1-item grid (L=1) keeps index 0 in grid',
+        count: 1,
+        index: 0,
+        expectedZone: 'sweettv_grid',
+        expectedIndex: 0,
+      },
+      {
+        id: 'index == count (L+1) clamps to count - 1',
+        count: 5,
+        index: 5,
+        expectedZone: 'sweettv_grid',
+        expectedIndex: 4,
+      },
+      {
+        id: 'negative index clamps to 0',
+        count: 5,
+        index: -2,
+        expectedZone: 'sweettv_grid',
+        expectedIndex: 0,
+      },
+    ])('ensureValidGridFocus: $id', ({ count, index, expectedZone, expectedIndex }) => {
+      const next = ensureValidGridFocus(
+        {
+          ...createInitialFocusState(),
+          screen: 'sweettv',
+          zone: 'sweettv_grid',
+          sweettvSection: 'movies',
+          index,
+        },
+        count,
+        'sweettv',
+        5,
+        1
+      );
+      expect(next.zone).toBe(expectedZone);
+      expect(next.index).toBe(expectedIndex);
+    });
+
+    it.each([
+      {
+        id: 'castBlocking blocks RIGHT without moving focus',
+        ctxOverrides: { castBlocking: true },
+        key: 'RIGHT' as const,
+        expectedEffect: undefined,
+      },
+      {
+        id: 'castBlocking blocks BACK in focus-engine (handled by store overlay)',
+        ctxOverrides: { castBlocking: true },
+        key: 'BACK' as const,
+        expectedEffect: undefined,
+      },
+      {
+        id: 'castBlocking allows HOME to return to Home shell',
+        ctxOverrides: { castBlocking: true },
+        key: 'HOME' as const,
+        expectedEffect: { type: 'NAVIGATE_HOME' },
+      },
+    ])('$id', ({ ctxOverrides, key, expectedEffect }) => {
+      const start: FocusState = {
+        ...createInitialFocusState(),
+        screen: 'home',
+        zone: 'home_apps',
+        index: 0,
+      };
+      const outcome = stepFocus(start, key, makeCtx(ctxOverrides));
+      expect(outcome.state.index).toBe(0);
+      expect(outcome.effect).toEqual(expectedEffect);
+    });
+
+    it('blocks background grid navigation while onboardingActive is true', () => {
+      const start: FocusState = {
+        ...createInitialFocusState(),
+        screen: 'sweettv',
+        zone: 'sweettv_grid',
+        index: 2,
+        modalIndex: 0,
+      };
+      const ctx = makeCtx({ onboardingActive: true });
+      const right = stepFocus(start, 'RIGHT', ctx);
+      expect(right.state.zone).toBe('sweettv_grid');
+      expect(right.state.index).toBe(2);
+      expect(right.effect).toBeUndefined();
+
+      const home = stepFocus(right.state, 'HOME', ctx);
+      expect(home.effect).toEqual({ type: 'NAVIGATE_HOME' });
+    });
+
+    it('supports nested modal stack push/pop restoring prior modal then underlying grid', () => {
+      const base: FocusState = {
+        ...createInitialFocusState(),
+        screen: 'sweettv',
+        zone: 'sweettv_grid',
+        index: 4,
+      };
+      const m1 = openModalFocus(base, 'series_detail', 'actions', 1);
+      const m2 = openModalFocus(m1, 'guide', 'list', 3);
+      expect(getActiveModal(m2)).toBe('guide');
+
+      const afterFirstBack = stepFocus(m2, 'BACK', makeCtx()).state;
+      expect(getActiveModal(afterFirstBack)).toBe('series_detail');
+      expect(afterFirstBack.modalZone).toBe('list');
+      expect(afterFirstBack.modalIndex).toBe(0);
+
+      const afterSecondBack = stepFocus(afterFirstBack, 'BACK', makeCtx()).state;
+      expect(getActiveModal(afterSecondBack)).toBeNull();
+      expect(afterSecondBack.zone).toBe('sweettv_grid');
+      expect(afterSecondBack.index).toBe(4);
+    });
+
+    it('consumes first key on Home idleDimmed purely as wake without moving focus or activating app', () => {
+      const idleHome: FocusState = {
+        ...createInitialFocusState(),
+        screen: 'home',
+        zone: 'home_apps',
+        index: 0,
+        idleDimmed: true,
+      };
+      const woken = stepFocus(idleHome, 'OK', makeCtx());
+      expect(woken.state.idleDimmed).toBe(false);
+      expect(woken.state.screen).toBe('home');
+      expect(woken.state.index).toBe(0);
+      expect(woken.effect).toBeUndefined();
+    });
+  });
 });

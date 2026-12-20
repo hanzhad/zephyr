@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  OPCODE_UI_PREVIEW_JPEG,
   encodePreviewFrame,
   decodeTouchDelta,
+  type ClientCommand,
   type CoreEvent,
   type PreviewFrame,
   type TransportConnectionState,
@@ -262,5 +264,269 @@ describe('WebSocketTransport', () => {
 
     transport.disconnect();
     expect(listeners.get('visibilitychange')?.size ?? 0).toBe(0);
+  });
+
+  const HOSTILE_JSON_CASES = [
+    { id: 'empty string', payload: '' },
+    { id: 'truncated JSON object', payload: '{"type":"CAST_STATE","cast":{' },
+    { id: 'UTF-8 BOM prefixed JSON', payload: '\uFEFF{"type":"CAST_STATE","cast":{"owner":"shell","sinceMs":0}}' },
+    { id: 'JSON null primitive', payload: 'null' },
+    { id: 'JSON number primitive', payload: '42' },
+    { id: 'JSON string primitive', payload: '"CAST_STATE"' },
+    { id: 'JSON array', payload: '[{"type":"CAST_STATE"}]' },
+    { id: 'JSON object missing type', payload: '{"cast":{"owner":"shell"}}' },
+    { id: 'JSON object with numeric type', payload: '{"type":123}' },
+    { id: 'JSON object with null type', payload: '{"type":null}' },
+  ] as const;
+
+  it.each(HOSTILE_JSON_CASES)('ignores hostile JSON frame ($id) without dropping connection or blocking later events', (tc) => {
+    const transport = new WebSocketTransport({
+      host: '127.0.0.1:8080',
+      WebSocketImpl: MockWebSocket,
+    });
+    const events: CoreEvent[] = [];
+    transport.onEvent((e) => events.push(e));
+
+    transport.connect();
+    const ws = MockWebSocket.instances[0];
+    ws.simulateOpen();
+
+    expect(() => ws.simulateMessage(tc.payload)).not.toThrow();
+    expect(events).toHaveLength(0);
+    expect(transport.getConnectionState()).toBe('connected');
+
+    // Subsequent valid frame still delivers cleanly
+    ws.simulateMessage(
+      JSON.stringify({
+        type: 'CAST_STATE',
+        cast: { owner: 'shell', sinceMs: 55 },
+      })
+    );
+    expect(events).toEqual([
+      { type: 'CAST_STATE', cast: { owner: 'shell', sinceMs: 55 } },
+    ]);
+
+    transport.disconnect();
+  });
+
+  const HOSTILE_BINARY_CASES = [
+    { id: '0-byte ArrayBuffer', bytes: new Uint8Array(0) },
+    { id: '1-byte truncated 0x02 header', bytes: new Uint8Array([OPCODE_UI_PREVIEW_JPEG]) },
+    { id: '2-byte truncated 0x02 header', bytes: new Uint8Array([OPCODE_UI_PREVIEW_JPEG, 0]) },
+    { id: '3-byte truncated 0x02 header', bytes: new Uint8Array([OPCODE_UI_PREVIEW_JPEG, 1, 0]) },
+    { id: '4-byte truncated 0x02 header', bytes: new Uint8Array([OPCODE_UI_PREVIEW_JPEG, 1, 0, 0]) },
+    { id: '5-byte truncated 0x02 header (L-1)', bytes: new Uint8Array([OPCODE_UI_PREVIEW_JPEG, 1, 0, 0, 0]) },
+    { id: '6-byte header with empty JPEG payload (L)', bytes: new Uint8Array([OPCODE_UI_PREVIEW_JPEG, 1, 0, 0, 0, 1]) },
+    { id: 'unknown opcode 0x00', bytes: new Uint8Array([0x00, 0, 0, 0, 0, 1, 0xff]) },
+    { id: 'client-only opcode 0x01', bytes: new Uint8Array([0x01, 0, 0, 0, 0, 0]) },
+    { id: 'unknown opcode 0x03', bytes: new Uint8Array([0x03, 0, 0, 0, 0, 1, 0xff]) },
+    { id: 'unknown opcode 0xff', bytes: new Uint8Array([0xff, 1, 2, 3, 4, 5, 6]) },
+  ] as const;
+
+  it.each(HOSTILE_BINARY_CASES)('ignores hostile/truncated binary frame ($id) and preserves stream integrity', (tc) => {
+    const transport = new WebSocketTransport({
+      host: '127.0.0.1:8080',
+      WebSocketImpl: MockWebSocket,
+    });
+    const frames: PreviewFrame[] = [];
+    transport.onPreviewFrame((f) => frames.push(f));
+
+    transport.connect();
+    const ws = MockWebSocket.instances[0];
+    ws.simulateOpen();
+
+    expect(() => ws.simulateMessage(tc.bytes.buffer.slice(0))).not.toThrow();
+    expect(() => ws.simulateMessage(tc.bytes)).not.toThrow();
+    expect(frames).toHaveLength(0);
+    expect(transport.getConnectionState()).toBe('connected');
+
+    // Valid L=6 header + 2-byte JPEG still decodes after hostile input
+    const valid = encodePreviewFrame({
+      drmMasked: false,
+      timestampMs: 777,
+      jpeg: new Uint8Array([0xff, 0xd8]),
+    });
+    ws.simulateMessage(valid);
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toEqual({
+      drmMasked: false,
+      timestampMs: 777,
+      jpeg: new Uint8Array([0xff, 0xd8]),
+    });
+
+    transport.disconnect();
+  });
+
+  it('decodes Uint8Array view with non-zero byteOffset at exact 7-byte (L+1) minimum valid preview frame', () => {
+    const transport = new WebSocketTransport({
+      host: '127.0.0.1:8080',
+      WebSocketImpl: MockWebSocket,
+    });
+    const frames: PreviewFrame[] = [];
+    transport.onPreviewFrame((f) => frames.push(f));
+
+    transport.connect();
+    const ws = MockWebSocket.instances[0];
+    ws.simulateOpen();
+
+    // Minimum valid 7-byte frame (6-byte header + 1-byte jpeg) embedded inside a larger buffer at offset 4
+    const encoded = encodePreviewFrame({
+      drmMasked: true,
+      timestampMs: 1024,
+      jpeg: new Uint8Array([0xff]),
+    });
+    expect(encoded.byteLength).toBe(7);
+    const padded = new Uint8Array(16);
+    padded.fill(0xaa);
+    padded.set(encoded, 4);
+    const view = padded.subarray(4, 4 + encoded.byteLength);
+
+    ws.simulateMessage(view);
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toEqual({
+      drmMasked: true,
+      timestampMs: 1024,
+      jpeg: new Uint8Array([0xff]),
+    });
+
+    transport.disconnect();
+  });
+
+  const QUEUE_CASES = [
+    { id: 'L-1 (31 queued commands)', count: 31, wantLength: 31, wantFirstTxId: 1, wantLastTxId: 31 },
+    { id: 'L (32 queued commands exact cap)', count: 32, wantLength: 32, wantFirstTxId: 1, wantLastTxId: 32 },
+    { id: 'L+1 (33 queued commands evicts oldest)', count: 33, wantLength: 32, wantFirstTxId: 2, wantLastTxId: 33 },
+    { id: 'burst (40 queued commands keeps newest 32 FIFO)', count: 40, wantLength: 32, wantFirstTxId: 9, wantLastTxId: 40 },
+  ] as const;
+
+  it.each(QUEUE_CASES)('backpressure command queue boundary: $id', (tc) => {
+    const transport = new WebSocketTransport({
+      host: '127.0.0.1:8080',
+      WebSocketImpl: MockWebSocket,
+    });
+
+    transport.connect();
+    const ws = MockWebSocket.instances[0];
+    // Socket is still CONNECTING (readyState = 0)
+    for (let i = 1; i <= tc.count; i += 1) {
+      transport.sendCommand({ type: 'SET_PAUSED', txId: i, paused: i % 2 === 0 });
+    }
+    // Touch deltas while disconnected/connecting are dropped, not queued
+    transport.sendTouchDelta({
+      tap: true,
+      phaseEnd: true,
+      rightClick: false,
+      scroll: false,
+      dx: 10,
+      dy: -5,
+    });
+    expect(ws.sent).toHaveLength(0);
+
+    ws.simulateOpen();
+    expect(ws.sent).toHaveLength(tc.wantLength);
+    const decoded = ws.sent.map((raw) => JSON.parse(raw as string) as Extract<ClientCommand, { type: 'SET_PAUSED' }>);
+    expect(decoded[0].txId).toBe(tc.wantFirstTxId);
+    expect(decoded[decoded.length - 1].txId).toBe(tc.wantLastTxId);
+    // Strict FIFO monotonicity
+    for (let i = 1; i < decoded.length; i += 1) {
+      expect(decoded[i].txId).toBe(decoded[i - 1].txId + 1);
+    }
+
+    transport.disconnect();
+  });
+
+  it('handles multi-tick disconnect/reconnect transitions, timer cancellation, backoff reset, and stale socket isolation', () => {
+    const transport = new WebSocketTransport({
+      host: '127.0.0.1:8080',
+      reconnectMinMs: 10, // clamped to 50ms floor
+      reconnectMaxMs: 20, // clamped to reconnectMinMs (50ms)
+      WebSocketImpl: MockWebSocket,
+    });
+
+    const states: TransportConnectionState[] = [];
+    const events: CoreEvent[] = [];
+    transport.onConnectionState((s) => states.push(s));
+    transport.onEvent((e) => events.push(e));
+
+    // Commands sent before connect (manuallyDisconnected = true) are ignored
+    transport.sendCommand({ type: 'SET_PAUSED', txId: 99, paused: true });
+
+    transport.connect();
+    // Idempotent connect() while CONNECTING does not open a second socket
+    transport.connect();
+    expect(MockWebSocket.instances).toHaveLength(1);
+
+    const ws1 = MockWebSocket.instances[0];
+    ws1.simulateOpen();
+    expect(ws1.sent).toHaveLength(0); // pre-connect command was not queued
+    // Idempotent connect() while OPEN does not open a second socket
+    transport.connect();
+    expect(MockWebSocket.instances).toHaveLength(1);
+
+    // Tick 1: error + drop -> reconnecting, clamped 50ms backoff
+    ws1.onerror?.(new Error('reset'));
+    ws1.simulateDrop(1006);
+    expect(transport.getConnectionState()).toBe('reconnecting');
+    // Queue a command while reconnecting
+    transport.sendCommand({ type: 'SET_VOLUME', txId: 10, volume: 55 });
+
+    vi.advanceTimersByTime(49);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    // Stale events on ws1 are ignored
+    ws1.simulateMessage(JSON.stringify({ type: 'CAST_STATE', cast: { owner: 'airplay', sinceMs: 1 } }));
+    expect(events).toHaveLength(0);
+
+    // Tick 2: ws2 opens -> flushes queued command & resets backoff
+    const ws2 = MockWebSocket.instances[1];
+    ws2.simulateOpen();
+    expect(ws2.sent).toHaveLength(1);
+    expect(JSON.parse(ws2.sent[0] as string)).toEqual({ type: 'SET_VOLUME', txId: 10, volume: 55 });
+
+    // Tick 3: drop again -> disconnect during pending reconnect cancels timer and clears queue
+    ws2.simulateDrop(1006);
+    transport.sendCommand({ type: 'SET_VOLUME', txId: 11, volume: 80 });
+    expect(transport.getConnectionState()).toBe('reconnecting');
+
+    transport.disconnect();
+    expect(transport.getConnectionState()).toBe('disconnected');
+
+    // Advancing fake timers well past max backoff spawns 0 new sockets
+    vi.advanceTimersByTime(60_000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    // Reconnecting manually starts clean with empty queue
+    transport.connect();
+    expect(MockWebSocket.instances).toHaveLength(3);
+    const ws3 = MockWebSocket.instances[2];
+    ws3.simulateOpen();
+    expect(ws3.sent).toHaveLength(0);
+
+    // Swallows socket.close() exceptions during teardown
+    ws3.close = () => {
+      throw new Error('already closed');
+    };
+    expect(() => transport.disconnect()).not.toThrow();
+    expect(transport.getConnectionState()).toBe('disconnected');
+    expect(states).toEqual([
+      'connecting',
+      'connected',
+      'reconnecting',
+      'connected',
+      'reconnecting',
+      'disconnected',
+      'connecting',
+      'connected',
+      'disconnected',
+    ]);
+  });
+
+  it('throws cleanly when no WebSocket implementation is available', () => {
+    vi.stubGlobal('WebSocket', undefined);
+    const transport = new WebSocketTransport({ host: '127.0.0.1:8080' });
+    expect(() => transport.connect()).toThrow('WebSocket implementation is unavailable');
+    expect(transport.getConnectionState()).toBe('disconnected');
   });
 });
