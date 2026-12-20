@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::{CStr, c_void};
 
 use femtovg::imgref::ImgRef;
 use femtovg::rgb::RGBA8;
@@ -9,6 +10,7 @@ use tvos_protocol::{ImageProvider, PreviewFrame, encode_preview_frame};
 
 use crate::egl::HeadlessEglContext;
 use crate::error::SceneError;
+use crate::gbm_kms::GbmKmsDisplaySurface;
 use crate::jpeg::build_preview_frame_from_rgba;
 use crate::scene::{
     CursorOverlayState, LayoutBox, NodeType, SceneGraph, SceneNode, TV_VIEWPORT_HEIGHT,
@@ -231,7 +233,47 @@ impl GpuImageCache {
     }
 }
 
-/// Headless OpenGL ES 3.0 + `FemtoVG` renderer targeting an isolated `1920x1080` UI FBO.
+enum RenderGlContext {
+    Headless(HeadlessEglContext),
+    GbmKms(GbmKmsDisplaySurface),
+}
+
+impl RenderGlContext {
+    fn make_current(&self) -> Result<(), SceneError> {
+        match self {
+            Self::Headless(egl) => egl.make_current(),
+            Self::GbmKms(surf) => surf.make_current(),
+        }
+    }
+
+    fn get_proc_address(&self, name: &CStr) -> *const c_void {
+        match self {
+            Self::Headless(egl) => egl.get_proc_address(name),
+            Self::GbmKms(surf) => surf.get_proc_address(name),
+        }
+    }
+
+    fn is_surfaceless(&self) -> bool {
+        match self {
+            Self::Headless(egl) => egl.is_surfaceless(),
+            Self::GbmKms(_) => false,
+        }
+    }
+
+    fn is_drm(&self) -> bool {
+        matches!(self, Self::GbmKms(_))
+    }
+
+    fn present(&self) -> Result<(), SceneError> {
+        match self {
+            Self::Headless(_) => Ok(()),
+            Self::GbmKms(surf) => surf.present(),
+        }
+    }
+}
+
+/// OpenGL ES 3.0 + `FemtoVG` renderer targeting an isolated `1920x1080` UI FBO,
+/// backed by either a headless EGL context or a unified DRM/KMS GBM scanout surface.
 ///
 /// Field drop order is significant: `canvas` and `ui_fbo` drop before `egl` so GL resources
 /// are destroyed while the EGL context is still valid.
@@ -243,7 +285,7 @@ pub struct HeadlessRenderer {
     image_cache: GpuImageCache,
     fallback_image_id: Option<ImageId>,
     readback_buf: Vec<u8>,
-    egl: HeadlessEglContext,
+    egl: RenderGlContext,
 }
 
 impl HeadlessRenderer {
@@ -253,10 +295,32 @@ impl HeadlessRenderer {
     }
 
     pub fn new(width: u32, height: u32, scene: &SceneGraph) -> Result<Self, SceneError> {
-        let egl = HeadlessEglContext::new()?;
+        let egl = RenderGlContext::Headless(HeadlessEglContext::new()?);
+        Self::with_context(egl, width, height, scene)
+    }
+
+    /// Initializes a live DRM/KMS GBM + EGL 1.5 + GLES 3.0 `FemtoVG` renderer owning DRM master.
+    pub fn new_drm(
+        drm_device: impl AsRef<std::path::Path>,
+        scene: &SceneGraph,
+    ) -> Result<Self, SceneError> {
+        let surface = GbmKmsDisplaySurface::open(drm_device)?;
+        let width = surface.width().max(1);
+        let height = surface.height().max(1);
+        let egl = RenderGlContext::GbmKms(surface);
+        Self::with_context(egl, width, height, scene)
+    }
+
+    fn with_context(
+        egl: RenderGlContext,
+        width: u32,
+        height: u32,
+        scene: &SceneGraph,
+    ) -> Result<Self, SceneError> {
         egl.make_current()?;
 
-        let gl = unsafe { glow::Context::from_loader_function_cstr(|name| egl.get_proc_address(name)) };
+        let gl =
+            unsafe { glow::Context::from_loader_function_cstr(|name| egl.get_proc_address(name)) };
         let ui_fbo = UiFbo::new(gl, width, height)?;
 
         let mut renderer = unsafe {
@@ -296,6 +360,36 @@ impl HeadlessRenderer {
 
     pub fn is_surfaceless(&self) -> bool {
         self.egl.is_surfaceless()
+    }
+
+    pub fn is_drm(&self) -> bool {
+        self.egl.is_drm()
+    }
+
+    pub fn make_current(&self) -> Result<(), SceneError> {
+        self.egl.make_current()
+    }
+
+    pub fn get_proc_address(&self, name: &CStr) -> *const c_void {
+        self.egl.get_proc_address(name)
+    }
+
+    /// Blits the UI FBO onto the default DRM/KMS GBM scanout framebuffer and flips the page.
+    pub fn present_drm_frame(&mut self) -> Result<(), SceneError> {
+        if !self.egl.is_drm() {
+            return Ok(());
+        }
+        self.egl.make_current()?;
+        let w = self.ui_fbo.width as i32;
+        let h = self.ui_fbo.height as i32;
+        unsafe {
+            let gl = &self.ui_fbo.gl;
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.ui_fbo.fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, glow::COLOR_BUFFER_BIT, glow::LINEAR);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        self.egl.present()
     }
 
     pub fn width(&self) -> u32 {

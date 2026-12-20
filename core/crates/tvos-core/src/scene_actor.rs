@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tvos_protocol::{ClientCommand, ImageProvider, PreviewFrame, TouchDeltaFrame, TvOsHostEvent};
-use tvos_scene::{SceneEngine, SceneError};
+use tvos_scene::{HeadlessRenderer, QuickJsHost, SceneEngine, SceneError, SceneGraph};
 
 pub enum SceneActorMsg {
     LoadBundle {
@@ -47,13 +47,34 @@ impl SceneActorHandle {
         image_provider: Arc<dyn ImageProvider>,
         async_cmd_tx: tokio_mpsc::UnboundedSender<ClientCommand>,
     ) -> Result<(Self, JoinHandle<()>), SceneError> {
+        Self::spawn_with_drm(image_provider, async_cmd_tx, None)
+    }
+
+    pub fn spawn_with_drm(
+        image_provider: Arc<dyn ImageProvider>,
+        async_cmd_tx: tokio_mpsc::UnboundedSender<ClientCommand>,
+        drm_device: Option<PathBuf>,
+    ) -> Result<(Self, JoinHandle<()>), SceneError> {
         let (init_tx, init_rx) = std_mpsc::channel::<Result<std_mpsc::Sender<SceneActorMsg>, SceneError>>();
 
         let thread_handle = thread::Builder::new()
             .name("tvos-scene-actor".to_owned())
             .spawn(move || {
                 let (js_cmd_tx, js_cmd_rx) = std_mpsc::channel::<ClientCommand>();
-                let mut engine = match SceneEngine::new(Some(js_cmd_tx)) {
+                let engine_res = match drm_device {
+                    Some(ref drm_path) => (|| -> Result<SceneEngine, SceneError> {
+                        let js = QuickJsHost::new(Some(js_cmd_tx))?;
+                        let scene = SceneGraph::default();
+                        let renderer = HeadlessRenderer::new_drm(drm_path, &scene)?;
+                        Ok(SceneEngine {
+                            js,
+                            scene,
+                            renderer,
+                        })
+                    })(),
+                    None => SceneEngine::new(Some(js_cmd_tx)),
+                };
+                let mut engine = match engine_res {
                     Ok(eng) => eng,
                     Err(err) => {
                         let _ = init_tx.send(Err(err));
@@ -142,6 +163,17 @@ impl SceneActorHandle {
                             let now_ms = current_unix_ms();
                             if let Err(err) = engine.tick(now_ms) {
                                 tracing::debug!(error = %err, "scene actor timer tick error");
+                            }
+                            if engine.renderer.is_drm() {
+                                if let Err(err) = engine.render_1080p(
+                                    Some(image_provider.as_ref()),
+                                    now_ms,
+                                    true,
+                                ) {
+                                    tracing::warn!(error = %err, "DRM scene render failed");
+                                } else if let Err(err) = engine.renderer.present_drm_frame() {
+                                    tracing::warn!(error = %err, "DRM scene present failed");
+                                }
                             }
                             drain_js_commands(&js_cmd_rx);
                         }

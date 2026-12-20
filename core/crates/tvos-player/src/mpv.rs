@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString, c_char, c_double, c_int};
+use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 use std::ptr;
 
 use thiserror::Error;
@@ -14,6 +14,14 @@ pub const HIGH_SPEED_THRESHOLD: f64 = 1.25;
 struct MpvHandle {
     _private: [u8; 0],
 }
+
+#[repr(C)]
+struct MpvRenderContext {
+    _private: [u8; 0],
+}
+
+pub type MpvGetProcAddressFn =
+    unsafe extern "C" fn(ctx: *mut c_void, name: *const c_char) -> *mut c_void;
 
 unsafe extern "C" {
     fn tvos_mpv_create() -> *mut MpvHandle;
@@ -46,6 +54,22 @@ unsafe extern "C" {
     ) -> c_int;
     fn tvos_mpv_error_string(error: c_int) -> *const c_char;
     fn tvos_mpv_destroy(ctx: *mut MpvHandle);
+    fn tvos_mpv_render_context_create(
+        ctx: *mut MpvHandle,
+        get_proc_address: MpvGetProcAddressFn,
+        get_proc_address_ctx: *mut c_void,
+        out_render_ctx: *mut *mut MpvRenderContext,
+    ) -> c_int;
+    fn tvos_mpv_render_context_render(
+        render_ctx: *mut MpvRenderContext,
+        fbo: c_int,
+        width: c_int,
+        height: c_int,
+        flip_y: c_int,
+    ) -> c_int;
+    fn tvos_mpv_render_context_update(render_ctx: *mut MpvRenderContext) -> u64;
+    fn tvos_mpv_render_context_report_swap(render_ctx: *mut MpvRenderContext);
+    fn tvos_mpv_render_context_free(render_ctx: *mut MpvRenderContext);
 }
 
 #[derive(Debug, Error)]
@@ -56,6 +80,8 @@ pub enum MpvError {
     MpvCode { code: i32, message: String },
     #[error("invalid string argument containing NUL byte")]
     InvalidString,
+    #[error("libmpv OpenGL render context is not initialized")]
+    RenderContextNotInitialized,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +170,7 @@ fn hls_bitrate_for_cap(cap: AbrCap) -> &'static str {
 
 pub struct MpvEngine {
     handle: *mut MpvHandle,
+    render_ctx: *mut MpvRenderContext,
     config: MpvConfig,
     active_audio_filter: String,
     speed: f64,
@@ -169,6 +196,7 @@ impl MpvEngine {
 
         let mut engine = Self {
             handle,
+            render_ctx: ptr::null_mut(),
             config: config.clone(),
             active_audio_filter: "scaletempo2".to_owned(),
             speed: 1.0,
@@ -214,7 +242,7 @@ impl MpvEngine {
             self.set_option_string("vo", "null")?;
             self.set_option_string("ao", "null")?;
         } else {
-            self.set_option_string("vo", "drm")?;
+            self.set_option_string("vo", "libmpv")?;
         }
 
         self.set_option_string("hwdec", &self.config.hwdec.clone())?;
@@ -453,6 +481,84 @@ impl MpvEngine {
         self.media_loaded
     }
 
+    pub fn has_render_context(&self) -> bool {
+        !self.render_ctx.is_null()
+    }
+
+    /// Initializes the `libmpv` OpenGL render context inside the caller's current EGL context.
+    ///
+    /// # Safety
+    /// The caller must ensure an OpenGL / OpenGL ES context is current on this thread and
+    /// `get_proc_address` remains valid for the lifetime of the render context.
+    pub unsafe fn init_opengl_render_context(
+        &mut self,
+        get_proc_address: MpvGetProcAddressFn,
+        get_proc_address_ctx: *mut c_void,
+    ) -> Result<(), MpvError> {
+        self.destroy_render_context();
+        let mut render_ctx: *mut MpvRenderContext = ptr::null_mut();
+        let rc = unsafe {
+            tvos_mpv_render_context_create(
+                self.handle,
+                get_proc_address,
+                get_proc_address_ctx,
+                &mut render_ctx,
+            )
+        };
+        check_rc(rc)?;
+        if render_ctx.is_null() {
+            return Err(MpvError::RenderContextNotInitialized);
+        }
+        self.render_ctx = render_ctx;
+        Ok(())
+    }
+
+    /// Renders the current video frame into the target OpenGL framebuffer object (`fbo`).
+    pub fn render_to_fbo(
+        &self,
+        fbo: i32,
+        width: i32,
+        height: i32,
+        flip_y: bool,
+    ) -> Result<(), MpvError> {
+        if self.render_ctx.is_null() {
+            return Err(MpvError::RenderContextNotInitialized);
+        }
+        let rc = unsafe {
+            tvos_mpv_render_context_render(
+                self.render_ctx,
+                fbo,
+                width,
+                height,
+                i32::from(flip_y),
+            )
+        };
+        check_rc(rc)
+    }
+
+    /// Queries `mpv_render_context_update` bitflags (non-zero `MPV_RENDER_UPDATE_FRAME` means redraw).
+    pub fn render_context_update(&self) -> u64 {
+        if self.render_ctx.is_null() {
+            return 0;
+        }
+        unsafe { tvos_mpv_render_context_update(self.render_ctx) }
+    }
+
+    /// Reports buffer swap completion to `libmpv` for frame timing.
+    pub fn report_render_swap(&self) {
+        if !self.render_ctx.is_null() {
+            unsafe { tvos_mpv_render_context_report_swap(self.render_ctx) };
+        }
+    }
+
+    /// Frees the `libmpv` OpenGL render context safely before tearing down the `mpv_handle`.
+    pub fn destroy_render_context(&mut self) {
+        if !self.render_ctx.is_null() {
+            unsafe { tvos_mpv_render_context_free(self.render_ctx) };
+            self.render_ctx = ptr::null_mut();
+        }
+    }
+
     pub fn poll_event(&self) -> MpvEventKind {
         let mut reason: c_int = 0;
         let mut error: c_int = 0;
@@ -472,6 +578,7 @@ impl MpvEngine {
 
 impl Drop for MpvEngine {
     fn drop(&mut self) {
+        self.destroy_render_context();
         if !self.handle.is_null() {
             unsafe { tvos_mpv_destroy(self.handle) };
             self.handle = ptr::null_mut();
