@@ -350,11 +350,11 @@ impl DvrPlayerController {
 
         let expected_dur_ms = match inner.snapshot.mode {
             PlaybackMode::Vod => inner.snapshot.window.max_seek_ms.max(0),
-            PlaybackMode::Archive => inner.timeline.slot_duration_ms().unwrap_or_else(|| (inner.snapshot.window.max_seek_ms - inner.snapshot.window.min_seek_ms).max(0)),
+            PlaybackMode::Archive => inner.timeline.slot_duration_ms().unwrap_or(0),
             _ => 0,
         };
 
-        let pos_ms = if inner.snapshot.mode == PlaybackMode::Archive && inner.timeline.slot_duration_ms().is_some() {
+        let pos_ms = if inner.snapshot.mode == PlaybackMode::Archive {
             inner.timeline.wall_to_stream_ms(inner.snapshot.position_ms)
         } else {
             inner.snapshot.position_ms
@@ -728,8 +728,8 @@ impl PlayerController for DvrPlayerController {
                             && prev.start_ms >= min_seek_ms
                         {
                             inner.mpv.set_speed(1.0).map_err(mpv_to_control_err)?;
-                            inner.timeline = StreamTimeline::archive(prev.start_ms, Some(prev.start_ms), Some(prev.end_ms));
                             if inner.resolver.is_some() { load_channel_stream(&mut inner, &ch_id, Some(&prev.id), Some(0))?; } else { inner.mpv.seek_ms(0).map_err(mpv_to_control_err)?; }
+                            inner.timeline = StreamTimeline::archive(prev.start_ms, Some(prev.start_ms), Some(prev.end_ms));
                             inner.snapshot.mode = PlaybackMode::Archive;
                             inner.snapshot.speed = 1.0;
                             inner.snapshot.abr_cap = Some(inner.mpv.abr_cap());
@@ -753,8 +753,8 @@ impl PlayerController for DvrPlayerController {
                             if let Some(next) = window.next_program {
                                 if next.start_ms < live_edge_ms - LIVE_EDGE_SNAP_THRESHOLD_MS {
                                     inner.mpv.set_speed(1.0).map_err(mpv_to_control_err)?;
-                                    inner.timeline = StreamTimeline::archive(next.start_ms, Some(next.start_ms), Some(next.end_ms));
                                     if inner.resolver.is_some() { load_channel_stream(&mut inner, &ch_id, Some(&next.id), Some(0))?; } else { inner.mpv.seek_ms(0).map_err(mpv_to_control_err)?; }
+                                    inner.timeline = StreamTimeline::archive(next.start_ms, Some(next.start_ms), Some(next.end_ms));
                                     inner.snapshot.mode = PlaybackMode::Archive;
                                     inner.snapshot.speed = 1.0;
                                     inner.snapshot.abr_cap = Some(inner.mpv.abr_cap());
@@ -784,11 +784,8 @@ impl PlayerController for DvrPlayerController {
                                 return Ok(inner.snapshot.clone());
                             }
                             inner.mpv.set_speed(1.0).map_err(mpv_to_control_err)?;
-                            inner.mpv.clear_seek_position();
-                            inner.snapshot.mode = PlaybackMode::Live;
-                            inner.snapshot.speed = 1.0;
+                            switch_to_live_inner(&mut inner, live_edge_ms);
                             inner.snapshot.abr_cap = Some(inner.mpv.abr_cap());
-                            inner.snapshot.position_ms = live_edge_ms;
                             inner.snapshot.window.max_seek_ms = live_edge_ms;
                             inner.snapshot.ack_tx(*tx_id, now_ms);
                             return Ok(inner.snapshot.clone());
@@ -942,12 +939,12 @@ fn apply_seek_internal(
             (PlaybackMode::Archive, target_wall_ms, inner.snapshot.speed, inner.snapshot.abr_cap.unwrap_or(inner.system_quality_cap), stream_offset_ms)
         }
         SeekPlan::OpenArchiveSlot { program_id, slot_start_ms, slot_end_ms, target_wall_ms, stream_offset_ms } => {
-            inner.timeline = StreamTimeline::archive(slot_start_ms, program_id.as_ref().map(|_| slot_start_ms), slot_end_ms);
             if let Some(ch_id) = inner.snapshot.channel_id.clone() && inner.resolver.is_some() {
                 load_channel_stream(inner, &ch_id, program_id.as_deref(), Some(stream_offset_ms))?;
             } else {
                 seek_stream_ms(inner, stream_offset_ms)?;
             }
+            inner.timeline = StreamTimeline::archive(slot_start_ms, program_id.as_ref().map(|_| slot_start_ms), slot_end_ms);
             (PlaybackMode::Archive, target_wall_ms, inner.snapshot.speed, inner.snapshot.abr_cap.unwrap_or(inner.system_quality_cap), stream_offset_ms)
         }
     };

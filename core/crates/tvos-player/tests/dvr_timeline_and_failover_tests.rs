@@ -10,7 +10,7 @@ use tvos_player::{
 };
 use tvos_protocol::{
     AbrCap, ChannelSummary, ClientCommand, CommandErrorCode, ContentSource, EpgProgram,
-    PlaybackMode, PlayerControlError,
+    PlaybackMode, PlayerControlError, StepDirection,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +31,7 @@ enum ResolveCall {
 struct FakeStreamResolver {
     calls: Mutex<Vec<ResolveCall>>,
     candidates: Vec<StreamCandidate>,
+    fail_program_id: Option<String>,
 }
 
 impl FakeStreamResolver {
@@ -38,7 +39,13 @@ impl FakeStreamResolver {
         Self {
             calls: Mutex::new(Vec::new()),
             candidates,
+            fail_program_id: None,
         }
+    }
+
+    fn fail_on_program(mut self, program_id: &str) -> Self {
+        self.fail_program_id = Some(program_id.to_owned());
+        self
     }
 
     fn calls(&self) -> Vec<ResolveCall> {
@@ -61,6 +68,14 @@ impl StreamResolver for FakeStreamResolver {
                 program_id: program_id.map(str::to_owned),
                 exclude_hosts: exclude_hosts.to_vec(),
             });
+        if self.fail_program_id.as_deref().is_some()
+            && self.fail_program_id.as_deref() == program_id
+        {
+            return Err(PlayerControlError {
+                code: CommandErrorCode::StreamUnavailable,
+                message: "simulated slot open failure".to_owned(),
+            });
+        }
         let picked = pick_next_mirror(&self.candidates, exclude_hosts)
             .or_else(|| self.candidates.first().cloned())
             .ok_or_else(|| PlayerControlError {
@@ -513,4 +528,157 @@ fn play_content_resolves_vod_stream_and_calls_load_url() {
             exclude_hosts: vec![],
         }]
     );
+}
+
+#[test]
+fn step_program_next_from_archive_without_next_program_switches_to_live_stream_and_timeline() {
+    let base_ms: i64 = 1_700_000_000_000;
+    let ctrl = DvrPlayerController::new_headless(base_ms).expect("create headless controller");
+    let resolver = Arc::new(FakeStreamResolver::new(sample_mirrors()));
+    ctrl.set_stream_resolver(resolver.clone());
+
+    let p1 = EpgProgram {
+        id: "8001".to_owned(),
+        channel_id: "101".to_owned(),
+        title: "Last Archived Show".to_owned(),
+        subtitle: None,
+        start_ms: base_ms - 600_000,
+        end_ms: base_ms - 60_000,
+        poster_uri: None,
+        can_archive: Some(true),
+    };
+    ctrl.register_epg(vec![p1.clone()]);
+
+    ctrl.execute_command(
+        &ClientCommand::PlayChannel {
+            tx_id: 1,
+            channel_id: "101".to_owned(),
+            start_timestamp_ms: Some(p1.start_ms + 30_000),
+        },
+        base_ms,
+    )
+    .expect("play archive");
+
+    let live_edge_ms = base_ms + 1_000;
+    let snap = ctrl
+        .execute_command(
+            &ClientCommand::StepProgram {
+                tx_id: 2,
+                direction: StepDirection::Next,
+            },
+            live_edge_ms,
+        )
+        .expect("step next to live");
+
+    assert_eq!(snap.mode, PlaybackMode::Live);
+    assert_eq!(ctrl.stream_timeline(), StreamTimeline::live(live_edge_ms));
+    assert_eq!(
+        resolver.calls().last(),
+        Some(&ResolveCall::Channel {
+            channel_id: "101".to_owned(),
+            program_id: None,
+            exclude_hosts: vec![],
+        })
+    );
+}
+
+#[test]
+fn epgless_archive_triggers_mirror_failover_on_end_file_error() {
+    let base_ms: i64 = 1_700_000_000_000;
+    let ctrl = DvrPlayerController::new_headless(base_ms).expect("create headless controller");
+    let resolver = Arc::new(FakeStreamResolver::new(sample_mirrors()));
+    ctrl.set_stream_resolver(resolver);
+
+    let archive_pos = base_ms - 300_000;
+    let snap = ctrl
+        .execute_command(
+            &ClientCommand::PlayChannel {
+                tx_id: 1,
+                channel_id: "101".to_owned(),
+                start_timestamp_ms: Some(archive_pos),
+            },
+            base_ms,
+        )
+        .expect("play epgless archive");
+    assert_eq!(snap.mode, PlaybackMode::Archive);
+    assert_eq!(ctrl.stream_timeline().slot_duration_ms(), None);
+
+    let start_tick = ctrl.tick_with_events(
+        base_ms + 1_000,
+        1_000,
+        Some(archive_pos + 1_000),
+        false,
+        &[MpvEventKind::PlaybackRestart],
+    );
+    assert_eq!(start_tick.watchdog.action, WatchdogAction::Ok);
+
+    let err_tick = ctrl.tick_with_events(
+        base_ms + 2_000,
+        2_000,
+        Some(archive_pos + 1_000),
+        false,
+        &[MpvEventKind::EndFile {
+            reason: 4,
+            error: -13,
+        }],
+    );
+    assert_eq!(err_tick.watchdog.action, WatchdogAction::Failover);
+    assert!(err_tick.failover_url.is_some());
+    assert_eq!(
+        err_tick.failover_url.as_deref(),
+        Some("https://cdn2.sweet.tv/live/101/index.m3u8")
+    );
+}
+
+#[test]
+fn failed_seek_to_archive_slot_preserves_previous_stream_timeline() {
+    let base_ms: i64 = 1_700_000_000_000;
+    let ctrl = DvrPlayerController::new_headless(base_ms).expect("create headless controller");
+    let resolver = Arc::new(FakeStreamResolver::new(sample_mirrors()).fail_on_program("7002"));
+    ctrl.set_stream_resolver(resolver);
+
+    let p1 = EpgProgram {
+        id: "7001".to_owned(),
+        channel_id: "101".to_owned(),
+        title: "Archive Part 1".to_owned(),
+        subtitle: None,
+        start_ms: base_ms - 600_000,
+        end_ms: base_ms - 300_000,
+        poster_uri: None,
+        can_archive: Some(true),
+    };
+    let p2 = EpgProgram {
+        id: "7002".to_owned(),
+        channel_id: "101".to_owned(),
+        title: "Archive Part 2".to_owned(),
+        subtitle: None,
+        start_ms: base_ms - 300_000,
+        end_ms: base_ms - 60_000,
+        poster_uri: None,
+        can_archive: Some(true),
+    };
+    ctrl.register_epg(vec![p1.clone(), p2.clone()]);
+
+    ctrl.execute_command(
+        &ClientCommand::PlayChannel {
+            tx_id: 1,
+            channel_id: "101".to_owned(),
+            start_timestamp_ms: Some(p1.start_ms + 10_000),
+        },
+        base_ms,
+    )
+    .expect("play p1");
+    assert_eq!(ctrl.stream_timeline().origin_wall_ms, p1.start_ms);
+
+    let err = ctrl
+        .execute_command(
+            &ClientCommand::SeekTo {
+                tx_id: 2,
+                target_ms: p2.start_ms + 10_000,
+            },
+            base_ms + 1_000,
+        )
+        .expect_err("seek into unavailable p2 must fail");
+    assert_eq!(err.code, CommandErrorCode::StreamUnavailable);
+    assert_eq!(ctrl.stream_timeline().origin_wall_ms, p1.start_ms);
 }
