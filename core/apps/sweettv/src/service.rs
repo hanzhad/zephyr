@@ -3135,30 +3135,19 @@ fn parse_search_items(reply: &Value, quality_cap: AbrCap) -> Vec<VodCatalogItem>
 }
 
 impl<C: SweetHttpClient + 'static> tvos_player::playback_core::StreamResolver for SweetTvService<C> {
-    fn resolve_channel_stream(&self, channel_id: &str, program_id: Option<&str>, exclude_hosts: &[String]) -> Result<tvos_player::ResolvedStream, tvos_protocol::PlayerControlError> {
-        let cid: i64 = channel_id.trim().strip_prefix("ch:").unwrap_or(channel_id.trim()).parse().map_err(|_| tvos_protocol::PlayerControlError {
-            code: tvos_protocol::CommandErrorCode::InvalidCommand,
-            message: format!("invalid SWEET.TV channel_id: {channel_id}"),
-        })?;
-        let epg_id = program_id.map(str::trim).and_then(|s| s.parse::<i64>().ok()).filter(|&id| id > 0);
-        let excludes: Vec<&str> = exclude_hosts.iter().map(String::as_str).collect();
-        self.open_tv_stream(cid, epg_id, &excludes, LocaleCode::Ru).map_err(|e| tvos_protocol::PlayerControlError {
-            code: tvos_protocol::CommandErrorCode::StreamUnavailable,
-            message: e.to_string(),
-        })
+    fn resolve_channel_stream(&self, ch_id: &str, prog_id: Option<&str>, excl: &[String]) -> Result<tvos_player::ResolvedStream, tvos_protocol::PlayerControlError> {
+        let err = |code, msg: String| tvos_protocol::PlayerControlError { code, message: msg };
+        let cid: i64 = ch_id.trim().strip_prefix("ch:").unwrap_or(ch_id.trim()).parse().map_err(|_| err(tvos_protocol::CommandErrorCode::InvalidCommand, format!("invalid channel_id: {ch_id}")))?;
+        let epg = prog_id.map(str::trim).and_then(|s| s.parse::<i64>().ok()).filter(|&id| id > 0);
+        let ex: Vec<&str> = excl.iter().map(String::as_str).collect();
+        self.open_tv_stream(cid, epg, &ex, LocaleCode::Ru).map_err(|e| err(tvos_protocol::CommandErrorCode::StreamUnavailable, e.to_string()))
     }
-
-    fn resolve_vod_stream(&self, content_id: &str, episode_id: Option<&str>, quality_cap: AbrCap, exclude_hosts: &[String]) -> Result<tvos_player::ResolvedStream, tvos_protocol::PlayerControlError> {
-        let mid: i64 = content_id.trim().strip_prefix("vod:").unwrap_or(content_id.trim()).parse().map_err(|_| tvos_protocol::PlayerControlError {
-            code: tvos_protocol::CommandErrorCode::InvalidCommand,
-            message: format!("invalid SWEET.TV content_id: {content_id}"),
-        })?;
-        let ep_id = episode_id.map(str::trim).and_then(|s| s.parse::<i64>().ok()).filter(|&id| id > 0);
-        let excludes: Vec<&str> = exclude_hosts.iter().map(String::as_str).collect();
-        self.resolve_vod_stream(mid, ep_id, 0, quality_cap, &excludes, LocaleCode::Ru).map_err(|e| tvos_protocol::PlayerControlError {
-            code: tvos_protocol::CommandErrorCode::StreamUnavailable,
-            message: e.to_string(),
-        })
+    fn resolve_vod_stream(&self, cid: &str, ep_id: Option<&str>, cap: AbrCap, excl: &[String]) -> Result<tvos_player::ResolvedStream, tvos_protocol::PlayerControlError> {
+        let err = |code, msg: String| tvos_protocol::PlayerControlError { code, message: msg };
+        let mid: i64 = cid.trim().strip_prefix("vod:").unwrap_or(cid.trim()).parse().map_err(|_| err(tvos_protocol::CommandErrorCode::InvalidCommand, format!("invalid content_id: {cid}")))?;
+        let ep = ep_id.map(str::trim).and_then(|s| s.parse::<i64>().ok()).filter(|&id| id > 0);
+        let ex: Vec<&str> = excl.iter().map(String::as_str).collect();
+        self.resolve_vod_stream(mid, ep, 0, cap, &ex, LocaleCode::Ru).map_err(|e| err(tvos_protocol::CommandErrorCode::StreamUnavailable, e.to_string()))
     }
 }
 
