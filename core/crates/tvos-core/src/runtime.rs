@@ -7,13 +7,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle as TokioJoinHandle;
+use tvos_arbiter::display::{
+    DisplayOsError, DisplayOsExecutor, LinuxDisplayOsExecutor, RecordingOsExecutor,
+};
 use tvos_arbiter::{
-    AudioSwitchBackend, CecController, DisplayStateMachine, InputArbiter, LinuxCecController,
+    AudioSwitchBackend, CecController, CecKeyDecoder, DisplayState, DisplayStateMachine,
+    EvdevKeyReader, InboundKeyAction, InboundKeyEvent, InputArbiter, LinuxCecController,
     MockAudioBackend, MockCecController, MockNetworkController, NetworkController,
-    PipeWireController, PipeWireError, SystemNetworkController, WpctlAudioBackend, init_pipewire,
+    PipeWireController, PipeWireError, SystemNetworkController, TransitionAction,
+    WpctlAudioBackend, init_pipewire,
 };
 use tvos_cast::{CastManagerConfig, CastReceiverManager};
-use tvos_player::DvrPlayerController;
+use tvos_player::playback_core::StreamResolver;
+use tvos_player::{
+    DvrPlayerController, HeadlessPlaneBackend, MpvConfig, ResolvedStream, StreamCandidate,
+    StreamProtocol,
+};
 use tvos_plugins::{
     HandoffRequest, NormalizedCastHandoff, PluginFactBatch, PluginQuery, QuickJsPluginSandbox,
     QuickJsSandboxConfig, WasmPluginSandbox, WasmSandboxConfig, WebVideoCasterHandoff,
@@ -22,7 +31,7 @@ use tvos_protocol::{
     AbrCap, AudioOutput, CastBridge, CastControlAction, CastOwner, CastReceiverKind,
     CastStateSnapshot, CecControlAction, CecPowerState, ChannelSummary, ClientCommand,
     CommandErrorCode, CoreEvent, DisplayArbitrator, EpgProgram, LocaleCode, MediaRef,
-    MediaRefKind, MockFaultKind, NavigationKey, OnboardingFlow, PlaybackMode,
+    MediaRefKind, MockFaultKind, NavigationKey, OnboardingFlow, PlaybackMode, PlayerControlError,
     PlayerController, PlayerSnapshot, PreviewFrame, QuickResumeCapsule, SourceApp,
     SystemStateSnapshot, TouchDeltaFrame, TvOsHostEvent, WebAppName, YtHasChannel,
     contains_secret_pattern, guard_no_secrets,
@@ -34,11 +43,16 @@ use tvos_app_onboarding::{
     OnboardingActionInput, OnboardingService, PollResult, ServiceError as OnboardingError,
     YouTubeApiCredentials as YtCreds, service_slug, validate_youtube_key_inputs,
 };
+use tvos_app_sweettv::live_client::sweettv_stream_headers;
 use tvos_app_sweettv::{
     ARCHIVE_EPG_FRESH_TTL_SECS, CatalogCacheLookup, LIVE_EPG_FRESH_TTL_SECS, LiveSweetHttpClient,
     MockSweetClient, SWEETTV_IMAGE_HOSTS, ServiceError as SweetServiceError, SweetHttpClient,
     SweetStore, SweetTvService, VodDetailCacheLookup, day_key_from_ts,
     strip_cloudflare_image_proxy, strip_programme_prefix, sweettv_channel_tabs,
+};
+use tvos_app_youtube::stream_extractor::{
+    InnertubePlayerHttp, ResolvedYouTubeStream, StreamExtractError, StreamPreferences,
+    extract_stream,
 };
 use tvos_app_youtube::{
     LiveYouTubeClient, MockYouTubeClient, YouTubeAccountContext, YouTubeApiClient,
@@ -89,6 +103,189 @@ impl AudioSwitchBackend for RuntimeAudioBackend {
             Self::Wpctl(b) => b.run_command(args),
         }
     }
+}
+
+pub enum RuntimeDisplayOsExecutor {
+    Recording(RecordingOsExecutor),
+    Linux(LinuxDisplayOsExecutor),
+}
+
+impl RuntimeDisplayOsExecutor {
+    pub fn for_mode(headless: bool, drm_device: Option<PathBuf>, drm_fd: Option<i32>) -> Self {
+        if headless {
+            Self::Recording(RecordingOsExecutor::new())
+        } else {
+            let mut exec = LinuxDisplayOsExecutor::new();
+            if let Some(dev) = drm_device {
+                exec = exec.with_drm_device(dev);
+            }
+            if let Some(fd) = drm_fd {
+                exec = exec.with_drm_fd(fd);
+            }
+            Self::Linux(exec)
+        }
+    }
+
+    pub const fn is_recording(&self) -> bool {
+        matches!(self, Self::Recording(_))
+    }
+
+    pub const fn is_linux(&self) -> bool {
+        matches!(self, Self::Linux(_))
+    }
+
+    pub fn recorded_actions(&self) -> Vec<TransitionAction> {
+        match self {
+            Self::Recording(r) => r.actions(),
+            Self::Linux(_) => Vec::new(),
+        }
+    }
+}
+
+impl DisplayOsExecutor for RuntimeDisplayOsExecutor {
+    fn execute(&self, action: &TransitionAction) -> Result<(), DisplayOsError> {
+        match self {
+            Self::Recording(r) => r.execute(action),
+            Self::Linux(l) => l.execute(action),
+        }
+    }
+}
+
+pub enum YouTubeStreamBackend {
+    Live(Arc<LiveYouTubeClient>),
+    Http(Arc<dyn InnertubePlayerHttp>),
+}
+
+impl YouTubeStreamBackend {
+    pub fn resolve_stream(
+        &self,
+        video_id: &str,
+        prefs: StreamPreferences,
+    ) -> Result<ResolvedYouTubeStream, StreamExtractError> {
+        match self {
+            Self::Live(client) => client.resolve_stream(video_id, prefs),
+            Self::Http(http) => extract_stream(http.as_ref(), video_id, prefs),
+        }
+    }
+}
+
+pub struct CoreStreamResolver {
+    sweettv: Arc<SweetTvService<Arc<dyn SweetHttpClient>>>,
+    youtube: Option<YouTubeStreamBackend>,
+    locale: LocaleCode,
+}
+
+impl CoreStreamResolver {
+    pub fn new(
+        sweettv: Arc<SweetTvService<Arc<dyn SweetHttpClient>>>,
+        youtube: Option<YouTubeStreamBackend>,
+        locale: LocaleCode,
+    ) -> Self {
+        Self {
+            sweettv,
+            youtube,
+            locale,
+        }
+    }
+}
+
+impl StreamResolver for CoreStreamResolver {
+    fn resolve_channel_stream(
+        &self,
+        ch_id: &str,
+        prog_id: Option<&str>,
+        excl: &[String],
+    ) -> Result<ResolvedStream, PlayerControlError> {
+        let raw_ch = ch_id.strip_prefix("ch:").unwrap_or(ch_id);
+        let channel_num = raw_ch.parse::<i64>().map_err(|_| PlayerControlError {
+            code: CommandErrorCode::StreamUnavailable,
+            message: format!("non-numeric channel id: {ch_id}"),
+        })?;
+        let prog_num = prog_id.and_then(|s| s.parse::<i64>().ok());
+        let excl_refs: Vec<&str> = excl.iter().map(String::as_str).collect();
+        self.sweettv
+            .open_tv_stream(channel_num, prog_num, &excl_refs, self.locale)
+            .map_err(|e| PlayerControlError {
+                code: CommandErrorCode::StreamUnavailable,
+                message: e.to_string(),
+            })
+    }
+
+    fn resolve_vod_stream(
+        &self,
+        cid: &str,
+        ep_id: Option<&str>,
+        cap: AbrCap,
+        excl: &[String],
+    ) -> Result<ResolvedStream, PlayerControlError> {
+        let numeric_vod = cid.strip_prefix("vod:").unwrap_or(cid).parse::<i64>().ok();
+        if cid.starts_with("yt:") || numeric_vod.is_none() {
+            let video_id = cid.strip_prefix("yt:").unwrap_or(cid);
+            let yt = self.youtube.as_ref().ok_or_else(|| PlayerControlError {
+                code: CommandErrorCode::StreamUnavailable,
+                message: "YouTube stream resolver not configured".to_owned(),
+            })?;
+            let prefs = StreamPreferences {
+                max_height: match cap {
+                    AbrCap::P720 => 720,
+                    _ => 1080,
+                },
+                prefer_h264: true,
+            };
+            let resolved = yt.resolve_stream(video_id, prefs).map_err(|e| PlayerControlError {
+                code: CommandErrorCode::StreamUnavailable,
+                message: e.to_string(),
+            })?;
+            let host = resolved
+                .video_url
+                .split("://")
+                .nth(1)
+                .and_then(|s| s.split('/').next())
+                .unwrap_or("googlevideo.com")
+                .to_owned();
+            return Ok(ResolvedStream {
+                stream_url: resolved.video_url.clone(),
+                host: host.clone(),
+                protocol: StreamProtocol::Hls,
+                drm_widevine: false,
+                license_url: None,
+                thumbnails_playlist_url: None,
+                thumbnails: None,
+                candidates: vec![StreamCandidate {
+                    host,
+                    url: resolved.video_url,
+                }],
+            });
+        }
+        let movie_id = numeric_vod.expect("checked above");
+        let ep_num = ep_id.and_then(|s| s.parse::<i64>().ok());
+        let owner_id = self
+            .sweettv
+            .sweet_store()
+            .get_title_detail(cid)
+            .ok()
+            .flatten()
+            .and_then(|v| v.get("owner_id").and_then(serde_json::Value::as_i64))
+            .unwrap_or(0);
+        let excl_refs: Vec<&str> = excl.iter().map(String::as_str).collect();
+        self.sweettv
+            .resolve_vod_stream(movie_id, ep_num, owner_id, cap, &excl_refs, self.locale)
+            .map_err(|e| PlayerControlError {
+                code: CommandErrorCode::StreamUnavailable,
+                message: e.to_string(),
+            })
+    }
+}
+
+/// Maps an inbound `evdev` or HDMI-CEC key event into a `ClientCommand::KeyInput`.
+pub fn inbound_key_to_command(event: InboundKeyEvent) -> Option<ClientCommand> {
+    if event.action == InboundKeyAction::Release {
+        return None;
+    }
+    event.key.to_navigation_key().map(|key| ClientCommand::KeyInput {
+        key,
+        repeat: event.action == InboundKeyAction::Repeat,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +380,8 @@ pub struct CoreRuntime {
     player: Arc<DvrPlayerController>,
     cast_manager: Arc<CastReceiverManager>,
     arbitrator: Arc<DisplayStateMachine>,
+    display_os_machine: Mutex<DisplayStateMachine>,
+    display_executor: RuntimeDisplayOsExecutor,
     miracast_service: Arc<MiracastService>,
     pipewire: Mutex<PipeWireController<RuntimeAudioBackend>>,
     input_arbiter: Arc<InputArbiter>,
@@ -200,6 +399,7 @@ pub struct CoreRuntime {
     scene_actor: SceneActorHandle,
     scene_thread: Mutex<Option<JoinHandle<()>>>,
     js_cmd_task: Mutex<Option<TokioJoinHandle<()>>>,
+    input_task: Mutex<Option<TokioJoinHandle<()>>>,
     purge_task: Mutex<Option<TokioJoinHandle<()>>>,
     events_tx: broadcast::Sender<CoreEvent>,
     mutable: Arc<Mutex<CoreMutableState>>,
@@ -314,8 +514,16 @@ impl CoreRuntime {
         populate_ram_store(&ram_store, &dataset);
 
         let player = Arc::new(
-            DvrPlayerController::new_headless(now_ms)
-                .map_err(|e| format!("DvrPlayerController: {e}"))?,
+            if config.headless {
+                DvrPlayerController::new_headless(now_ms)
+            } else {
+                DvrPlayerController::new(
+                    MpvConfig::drm(),
+                    Arc::new(HeadlessPlaneBackend::new()),
+                    now_ms,
+                )
+            }
+            .map_err(|e| format!("DvrPlayerController: {e}"))?,
         );
         player.register_channels(dataset.channels.clone());
         player.register_epg(dataset.epg_programs.clone());
@@ -356,11 +564,18 @@ impl CoreRuntime {
             Arc::clone(&sweet_store),
             Arc::clone(&state_store),
         ));
-        let yt_client: Arc<dyn YouTubeApiClient> = match yt_override {
-            Some(custom) => custom,
-            None if config.youtube_live => Arc::new(LiveYouTubeClient::new()),
-            None => Arc::new(MockYouTubeClient::from_default_fixture()),
-        };
+        let (yt_client, live_yt_stream): (Arc<dyn YouTubeApiClient>, Option<YouTubeStreamBackend>) =
+            match yt_override {
+                Some(custom) => (custom, None),
+                None if config.youtube_live || !config.headless => {
+                    let live = Arc::new(LiveYouTubeClient::new());
+                    (
+                        Arc::clone(&live) as Arc<dyn YouTubeApiClient>,
+                        Some(YouTubeStreamBackend::Live(live)),
+                    )
+                }
+                None => (Arc::new(MockYouTubeClient::from_default_fixture()), None),
+            };
         let youtube = Arc::new(YouTubeService::new(yt_client));
         let onboarding = Arc::new(OnboardingService::new(
             config.data_dir.as_ref().map(|d| d.join("onboarding")),
@@ -387,6 +602,12 @@ impl CoreRuntime {
         let (scene_actor, scene_thread) =
             SceneActorHandle::spawn_with_drm(image_provider, js_cmd_tx, config.drm_device.clone())
                 .map_err(|e| format!("SceneActor: {e}"))?;
+        let display_executor = RuntimeDisplayOsExecutor::for_mode(
+            config.headless,
+            config.drm_device.clone(),
+            scene_actor.drm_fd(),
+        );
+        let display_os_machine = Mutex::new(DisplayStateMachine::new());
 
         let (events_tx, _) = broadcast::channel(512);
 
@@ -435,6 +656,8 @@ impl CoreRuntime {
             player,
             cast_manager,
             arbitrator,
+            display_os_machine,
+            display_executor,
             miracast_service,
             pipewire,
             input_arbiter,
@@ -452,6 +675,7 @@ impl CoreRuntime {
             scene_actor,
             scene_thread: Mutex::new(Some(scene_thread)),
             js_cmd_task: Mutex::new(None),
+            input_task: Mutex::new(None),
             purge_task: Mutex::new(None),
             events_tx,
             mutable: Arc::new(Mutex::new(CoreMutableState {
@@ -535,6 +759,27 @@ impl CoreRuntime {
             }
         });
         *runtime.purge_task.lock().expect("purge_task lock") = Some(purge_task);
+
+        if !config.headless {
+            runtime.install_stream_resolver(live_yt_stream);
+        }
+        if runtime.scene_actor.drm_fd().is_some() {
+            let player_ref = Arc::clone(&runtime.player);
+            runtime
+                .scene_actor
+                .set_video_frame_hook(Some(Arc::new(move |fbo, w, h| {
+                    if player_ref.is_media_loaded() {
+                        tracing::trace!(fbo, w, h, "DRM video-frame composite hook invoked");
+                    }
+                })));
+        }
+        if !config.headless {
+            let rt_input = Arc::downgrade(&runtime);
+            let input_task = tokio::spawn(async move {
+                spawn_inbound_input_listeners(rt_input).await;
+            });
+            *runtime.input_task.lock().expect("input_task lock") = Some(input_task);
+        }
 
         // Load tv-shell.js into dedicated SceneActor if provided
         if let Some(ref bundle_path) = config.tv_shell_path {
@@ -730,6 +975,46 @@ impl CoreRuntime {
         &self.scene_actor
     }
 
+    pub fn display_executor(&self) -> &RuntimeDisplayOsExecutor {
+        &self.display_executor
+    }
+
+    pub fn install_stream_resolver(&self, youtube: Option<YouTubeStreamBackend>) {
+        let lang = self.mutable.lock().expect("mutable lock").system.lang;
+        let resolver = Arc::new(CoreStreamResolver::new(
+            Arc::clone(&self.sweettv),
+            youtube,
+            lang,
+        ));
+        self.player.set_stream_resolver(resolver);
+        self.player.set_stream_headers(sweettv_stream_headers());
+    }
+
+    pub fn dispatch_inbound_key(&self, event: InboundKeyEvent) -> Option<ClientCommand> {
+        let cmd = inbound_key_to_command(event)?;
+        let now_ms = self.monotonic_now_ms();
+        let _ = self.execute_command_sync(cmd.clone(), now_ms);
+        Some(cmd)
+    }
+
+    fn apply_display_os_transition(
+        &self,
+        target: DisplayState,
+        owner: Option<&str>,
+        device_name: Option<&str>,
+        app: Option<WebAppName>,
+    ) {
+        let mut machine = self
+            .display_os_machine
+            .lock()
+            .expect("display_os_machine lock");
+        if let Err(err) =
+            machine.apply_transition(target, owner, device_name, app, &self.display_executor)
+        {
+            tracing::warn!(?target, error = %err, "DisplayStateMachine::apply_transition failed");
+        }
+    }
+
     pub fn network_status(&self) -> tvos_arbiter::NetworkStatus {
         self.network.status()
     }
@@ -872,6 +1157,12 @@ impl CoreRuntime {
         }
         cast_snap.since_ms = now_ms;
         self.mutable.lock().expect("mutable lock").active_cast_kind = Some(kind);
+        self.apply_display_os_transition(
+            DisplayState::from_cast_owner(owner),
+            Some(holder),
+            device_name,
+            None,
+        );
 
         self.pause_and_save_quick_resume(now_ms);
         self.emit_core_event(CoreEvent::CastState {
@@ -907,11 +1198,17 @@ impl CoreRuntime {
         snap.pin_code = None;
         snap.app_name = None;
         snap.since_ms = now_ms;
+        self.apply_display_os_transition(DisplayState::Shell, None, None, None);
         self.emit_core_event(CoreEvent::CastState { cast: snap.clone() });
         snap
     }
 
     pub async fn shutdown(&self) {
+        let input_task = self.input_task.lock().expect("input_task lock").take();
+        if let Some(task) = input_task {
+            task.abort();
+            let _ = task.await;
+        }
         let purge_task = self.purge_task.lock().expect("purge_task lock").take();
         if let Some(task) = purge_task {
             task.abort();
@@ -1359,6 +1656,12 @@ impl CoreRuntime {
                         self.arbitrator
                             .acquire_cast(CastOwner::Webapp, "webapp", None, Some(app))
                     {
+                        self.apply_display_os_transition(
+                            DisplayState::WebApp,
+                            Some("webapp"),
+                            None,
+                            Some(app),
+                        );
                         snap.since_ms = now_ms;
                         self.pause_and_save_quick_resume(now_ms);
                         self.record_ack_tx(tx_id, now_ms);
@@ -1583,6 +1886,12 @@ impl CoreRuntime {
                             self.arbitrator
                                 .acquire_cast(CastOwner::Webapp, "webapp", None, Some(app))
                         {
+                            self.apply_display_os_transition(
+                                DisplayState::WebApp,
+                                Some("webapp"),
+                                None,
+                                Some(app),
+                            );
                             snap.since_ms = now_ms;
                             self.pause_and_save_quick_resume(now_ms);
                             self.emit_core_event(CoreEvent::CastState { cast: snap });
@@ -2395,6 +2704,58 @@ fn stored_day_value_to_epg_program(v: &serde_json::Value, locale: LocaleCode) ->
         poster_uri,
         can_archive,
     })
+}
+
+async fn spawn_inbound_input_listeners(rt_weak: std::sync::Weak<CoreRuntime>) {
+    if let Ok(entries) = std::fs::read_dir("/dev/input") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_event = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("event"));
+            if !is_event {
+                continue;
+            }
+            let weak_dev = rt_weak.clone();
+            tokio::task::spawn_blocking(move || {
+                let Ok(mut reader) = EvdevKeyReader::open(&path) else {
+                    return;
+                };
+                while let Ok(Some(ev)) = reader.next_key_event() {
+                    let Some(rt) = weak_dev.upgrade() else {
+                        break;
+                    };
+                    let _ = rt.dispatch_inbound_key(ev);
+                }
+            });
+        }
+    }
+
+    let Ok(mut child) = tokio::process::Command::new("cec-ctl")
+        .arg("--monitor")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        tracing::debug!("cec-ctl --monitor unavailable; skipping HDMI-CEC key listener");
+        return;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return;
+    };
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    let mut decoder = CecKeyDecoder::new();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Some(rt) = rt_weak.upgrade() else {
+            break;
+        };
+        if let Some(ev) = decoder.decode_log_line(&line) {
+            let _ = rt.dispatch_inbound_key(ev);
+        }
+    }
 }
 
 fn current_unix_ms() -> i64 {
