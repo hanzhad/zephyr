@@ -287,3 +287,20 @@ fn cec_log_lines_parse_cec_client_and_cec_ctl_formats() {
 
     assert_eq!(parse_cec_log_line("unrecognized line", None), None);
 }
+
+#[test]
+fn cec_log_lines_ignore_timestamps_and_decode_trailing_frames() {
+    assert_eq!(
+        parse_cec_log_line("12:34:56 TRAFFIC: [  1001] >> 04:44:01", None),
+        Some(InboundKeyEvent {
+            source: InboundKeySource::HdmiCec,
+            key: InboundKey::Navigation(NavigationKey::Up),
+            action: InboundKeyAction::Press,
+            raw_code: 0x01,
+        })
+    );
+    assert_eq!(
+        parse_cec_log_line("12:44:01 NOTICE: [  3000] polling device 0", None),
+        None
+    );
+}

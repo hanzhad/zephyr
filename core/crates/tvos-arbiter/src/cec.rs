@@ -275,28 +275,40 @@ pub fn parse_cec_frame(
     None
 }
 
+fn parse_colon_hex_token(token: &str) -> Option<Vec<u8>> {
+    let trimmed = token.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != ':');
+    if !trimmed.contains(':') {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for part in trimmed.split(':') {
+        if part.len() != 2 {
+            return None;
+        }
+        bytes.push(u8::from_str_radix(part, 16).ok()?);
+    }
+    (bytes.len() >= 2).then_some(bytes)
+}
+
 fn parse_colon_hex_frame(line: &str) -> Option<Vec<u8>> {
-    for token in line.split_whitespace() {
-        let trimmed = token.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != ':');
-        if !trimmed.contains(':') {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        let mut valid = true;
-        for part in trimmed.split(':') {
-            if part.len() != 2 {
-                valid = false;
-                break;
-            }
-            match u8::from_str_radix(part, 16) {
-                Ok(b) => bytes.push(b),
-                Err(_) => {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if valid && bytes.len() >= 2 {
+    let trimmed = line.trim();
+    if !trimmed.is_empty() && !trimmed.contains(char::is_whitespace) {
+        return parse_colon_hex_token(trimmed);
+    }
+
+    let frame_slice = trimmed
+        .rsplit_once(">>")
+        .or_else(|| trimmed.rsplit_once("<<"))
+        .map(|(_, rhs)| rhs)
+        .or_else(|| {
+            let lower = trimmed.to_ascii_lowercase();
+            lower
+                .rfind("received from")
+                .map(|idx| &trimmed[idx + "received from".len()..])
+        })?;
+
+    for token in frame_slice.split_whitespace() {
+        if let Some(bytes) = parse_colon_hex_token(token) {
             return Some(bytes);
         }
     }
