@@ -7,19 +7,27 @@ pub mod network;
 pub mod pipewire;
 
 pub use cec::{
-    CecController, CecError, LinuxCecController, MockCecController, build_cec_active_source_cmd,
-    build_cec_standby_cmd, build_cec_wake_cmd,
+    CEC_OP_USER_CONTROL_PRESSED, CEC_OP_USER_CONTROL_RELEASED, CecController, CecError,
+    CecKeyDecoder, LinuxCecController, MockCecController, build_cec_active_source_cmd,
+    build_cec_standby_cmd, build_cec_wake_cmd, cec_ui_code_to_inbound_key, parse_cec_frame,
+    parse_cec_log_line,
 };
 pub use display::{DisplayState, DisplayStateMachine, TransitionAction, TransitionPlan, is_p2p_allowed};
 pub use input::{
     ABS_X, ABS_Y, BTN_LEFT, BTN_RIGHT, BluezDevice, BluezDeviceKind, BluezError,
     BluezPairingPolicy, BluezPairingState, CoexistenceWarning, EV_ABS, EV_KEY, EV_REL, EV_SYN,
-    GamepadEvent, GamepadInputAction, InputAbsInfo, InputArbiter, InputEvent, InputId, KBD_NAME,
-    POINTER_NAME, REL_WHEEL, REL_X, REL_Y, SCREEN_H, SCREEN_W, SCROLL_KEY_THRESHOLD, SYN_REPORT,
-    SeekDirection, SeekSpeedTier, TouchDeltaAccumulator, TouchDeltaOutcome, UinputAbsSetup,
-    UinputSetup, VirtualPointerState, build_key_events, build_pointer_move_events, clamp_abs,
-    is_valid_bt_mac, map_gamepad_event, map_trigger_seek_speed, navigation_key_to_linux_keycode,
-    warn_24ghz_coexistence,
+    EvdevEventLayout, EvdevKeyReader, GamepadEvent, GamepadInputAction, InboundKey,
+    InboundKeyAction, InboundKeyEvent, InboundKeySource, InputAbsInfo, InputArbiter, InputEvent,
+    InputId, KBD_NAME, KEY_0, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9,
+    KEY_BACK, KEY_CHANNELDOWN, KEY_CHANNELUP, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_FASTFORWARD,
+    KEY_HOME, KEY_HOMEPAGE, KEY_INFO, KEY_LEFT, KEY_MENU, KEY_MUTE, KEY_NEXTSONG, KEY_OK,
+    KEY_PAUSE, KEY_PLAY, KEY_PLAYPAUSE, KEY_PREVIOUSSONG, KEY_REWIND, KEY_RIGHT, KEY_STOP, KEY_UP,
+    KEY_VOLUMEDOWN, KEY_VOLUMEUP, POINTER_NAME, REL_WHEEL, REL_X, REL_Y, SCREEN_H, SCREEN_W,
+    SCROLL_KEY_THRESHOLD, SYN_REPORT, SeekDirection, SeekSpeedTier, TouchDeltaAccumulator,
+    TouchDeltaOutcome, UinputAbsSetup, UinputSetup, VirtualPointerState, build_key_events,
+    build_pointer_move_events, clamp_abs, is_valid_bt_mac, linux_keycode_to_inbound_key,
+    map_gamepad_event, map_trigger_seek_speed, navigation_key_to_linux_keycode,
+    parse_evdev_key_event, warn_24ghz_coexistence,
 };
 pub use network::{
     MockNetworkController, NetworkController, NetworkStatus, SystemNetworkController, WifiBand,

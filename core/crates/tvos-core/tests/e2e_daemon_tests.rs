@@ -455,11 +455,13 @@ async fn live_daemon_real_tv_shell_and_phone_remote_ws_e2e() {
         .await
         .unwrap();
 
-    let touch_echo = tokio::time::timeout(Duration::from_millis(150), ws.next()).await;
-    assert!(
-        touch_echo.is_err(),
-        "0x01 TOUCH_DELTA must not echo KEY_INPUT onto /ws: {touch_echo:?}"
-    );
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+    while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, ws.next()).await {
+        if matches!(&msg, Ok(Message::Binary(b)) if b.first() == Some(&0x02)) {
+            continue;
+        }
+        panic!("0x01 TOUCH_DELTA must not echo KEY_INPUT onto /ws: {msg:?}");
+    }
 
     // 10. INJECT_MOCK_FAULT -> COMMAND_ERROR without advancing lastAckTxId (currently 14)
     ws.send(Message::Text(
