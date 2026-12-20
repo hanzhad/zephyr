@@ -471,7 +471,6 @@ mod tests {
     fn concurrent_401_token_refresh_coalesces_to_single_call() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
 
         let client = Arc::new(LiveSweetHttpClient::new(None));
         {
@@ -490,7 +489,7 @@ mod tests {
                 b.wait();
                 c.try_refresh_bearer_with(Some("Bearer expired-tok"), || {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(40));
+                    std::thread::yield_now();
                     Some(("Bearer fresh-tok".to_owned(), Some("rt-rotated".to_owned())))
                 })
             }));

@@ -1,0 +1,6 @@
+# Tier 0 test-hygiene AST lock (fast-tests / test-audit).
+# Disallow wall-clock thread::sleep calls across workspace targets; use
+# Condvar, tokio::sync::Notify, channels, or deterministic clocks instead.
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "Forbid wall-clock thread::sleep; use Condvar, Notify, channels, or deterministic clocks" },
+]
