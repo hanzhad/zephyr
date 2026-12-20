@@ -1,64 +1,20 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import {
+  findFreePort,
+  parseBrowserArgs,
+  resolveChromeExecutable,
+  startPreviewServer,
+  waitForHttpReady,
+} from './browser-utils.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const simulatorDir = path.resolve(__dirname, '..');
 const rootDir = path.resolve(simulatorDir, '../..');
 const viteBin = path.resolve(rootDir, 'node_modules/vite/bin/vite.js');
-const defaultChromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-
-function parseArgs(argv) {
-  let screenshotsDir = null;
-  let chromePath = process.env.CHROME_PATH || defaultChromePath;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--screenshots-dir' && argv[i + 1]) {
-      screenshotsDir = path.resolve(argv[i + 1]);
-      i += 1;
-    } else if (arg === '--save-screenshots') {
-      screenshotsDir = path.resolve(simulatorDir, 'test-results/visual-audit');
-    } else if (arg === '--chrome-path' && argv[i + 1]) {
-      chromePath = argv[i + 1];
-      i += 1;
-    }
-  }
-  return { screenshotsDir, chromePath };
-}
-
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 4173;
-      srv.close((err) => {
-        if (err) reject(err);
-        else resolve(port);
-      });
-    });
-  });
-}
-
-async function waitForHttpReady(url, timeoutMs = 15000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return;
-    } catch {
-      // retry until preview server listens
-    }
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  throw new Error(`Timed out waiting for Vite preview server at ${url}`);
-}
 
 async function inspectTvCanvas(page) {
   return page.evaluate(() => {
@@ -465,10 +421,12 @@ async function runMobileAudit(browser, baseUrl, screenshotsDir) {
 }
 
 async function main() {
-  const { screenshotsDir, chromePath } = parseArgs(process.argv.slice(2));
-  if (!fs.existsSync(chromePath)) {
-    throw new Error(`Chrome executable not found at: ${chromePath}`);
-  }
+  const { screenshotsDir, explicitChromePath } = parseBrowserArgs(
+    process.argv.slice(2),
+    simulatorDir,
+    'test-results/visual-audit'
+  );
+  const chromePath = resolveChromeExecutable(explicitChromePath);
   if (!fs.existsSync(path.resolve(simulatorDir, 'dist/index.html'))) {
     throw new Error('apps/simulator/dist/index.html missing — run build before visual-audit.mjs');
   }
@@ -478,14 +436,7 @@ async function main() {
 
   const port = await findFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const serverProc = spawn(
-    process.execPath,
-    [viteBin, 'preview', '--port', String(port), '--host', '127.0.0.1', '--strictPort'],
-    {
-      cwd: simulatorDir,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }
-  );
+  const { proc: serverProc } = startPreviewServer(simulatorDir, viteBin, port);
 
   let browser = null;
   try {

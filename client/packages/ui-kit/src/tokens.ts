@@ -2,69 +2,224 @@ import type { LocaleCode, TextStyle, ViewStyle } from '@tvos/protocol';
 
 export const TV_WIDTH = 1920;
 export const TV_HEIGHT = 1080;
-export const SAFE_MARGIN_H = 64;
+export const SAFE_MARGIN = 48;
+export const SAFE_MARGIN_H = 48;
 export const SAFE_MARGIN_V = 48;
-export const SAFE_CONTENT_WIDTH = TV_WIDTH - SAFE_MARGIN_H * 2; // 1792
+export const SAFE_CONTENT_WIDTH = TV_WIDTH - SAFE_MARGIN_H * 2; // 1824
 export const SAFE_CONTENT_HEIGHT = TV_HEIGHT - SAFE_MARGIN_V * 2; // 984
 
-export const FOCUS_TRANSITION_MS = 140;
+export const MOTION = {
+  focusShiftMs: 120,
+  drawerExpandMs: 240,
+  easing: 'cubic-bezier(0.2, 0, 0, 1)',
+} as const;
 
+export const FOCUS_TRANSITION_MS = MOTION.focusShiftMs;
+
+export type ThemeMode = 'light' | 'dark';
+
+export const FONT_FAMILIES = {
+  headline: 'Instrument Sans',
+  body: 'Plus Jakarta Sans',
+  label: 'Plus Jakarta Sans',
+  mono: 'Red Hat Mono',
+  weights: {
+    regular: 400,
+    medium: 500,
+    semibold: 600,
+    monoRegular: 400,
+  },
+} as const;
+
+/**
+ * Spatial Frosted-Glass palette derived directly from Stitch DESIGN.md.
+ * All reconciler colors use 0xRRGGBBAA integer format.
+ */
+export const LIGHT_PALETTE = {
+  primary: 0x005ab3ff,
+  onPrimary: 0xffffffff,
+  primaryContainer: 0x0073e0ff,
+  onPrimaryContainer: 0xfefcffFF,
+  secondary: 0x405f91ff,
+  onSecondary: 0xffffffff,
+  secondaryContainer: 0xa6c4fdff,
+  onSecondaryContainer: 0x315182ff,
+  tertiary: 0x9a4100ff,
+  onTertiary: 0xffffffff,
+  tertiaryContainer: 0xc25300ff,
+  onTertiaryContainer: 0xfffbffff,
+  error: 0xba1a1aff,
+  onError: 0xffffffff,
+  errorContainer: 0xffdad6ff,
+  onErrorContainer: 0x93000aff,
+  background: 0xf9f9ffff,
+  onBackground: 0x181c23ff,
+  surface: 0xf9f9ffff,
+  surfaceDim: 0xd7dae4ff,
+  surfaceBright: 0xf9f9ffff,
+  surfaceContainerLowest: 0xffffffff,
+  surfaceContainerLow: 0xf1f3feff,
+  surfaceContainer: 0xebedf8ff,
+  surfaceContainerHigh: 0xe5e8f2ff,
+  surfaceContainerHighest: 0xe0e2edff,
+  onSurface: 0x181c23ff,
+  surfaceVariant: 0xdde2f3ff,
+  onSurfaceVariant: 0x414754ff,
+  outline: 0x717786ff,
+  outlineVariant: 0xc0c6d6ff,
+  inverseSurface: 0x2d3038ff,
+  inverseOnSurface: 0xeef0fbff,
+  inversePrimary: 0xaac7ffff,
+  shadow: 0x00000033,
+  scrim: 0x00000099,
+  liveBadge: 0xde3730ff,
+  success: 0x15803dff,
+  warning: 0xb45309ff,
+
+  // Spatial frosted-glass alpha surfaces (~55% base, ~75% caption, ~90% focused)
+  glassBase: 0xffffff8c,
+  glassTonal: 0xffffff73,
+  glassElevated: 0xffffffbf,
+  glassFocused: 0xffffffe6,
+  glassSolid: 0xffffffff,
+  glassSpecular: 0xffffff99,
+  glassBackdrop: 0xf1f3fe73,
+  glassProgressTrack: 0xc0c6d666,
+  glassSkeletonBase: 0xffffff73,
+  glassSkeletonPulse: 0xffffffb3,
+  inputBg: 0xffffffd9,
+  inputBorder: 0x717786ff,
+  focusRing: 0x005ab3ff,
+  focusGlow: 0x005ab333,
+} as const;
+
+export const DARK_PALETTE = {
+  primary: 0xaac7ffff,
+  onPrimary: 0x003064ff,
+  primaryContainer: 0x3e90ffff,
+  onPrimaryContainer: 0x001e43ff,
+  secondary: 0xaac7ffff,
+  onSecondary: 0x083060ff,
+  secondaryContainer: 0x264778ff,
+  onSecondaryContainer: 0x98b6eeff,
+  tertiary: 0xffb691ff,
+  onTertiary: 0x552000ff,
+  tertiaryContainer: 0xeb6a12ff,
+  onTertiaryContainer: 0x391300ff,
+  error: 0xffb4abff,
+  onError: 0x690005ff,
+  errorContainer: 0x93000aff,
+  onErrorContainer: 0xffdad6ff,
+  background: 0x10131bff,
+  onBackground: 0xe0e2edff,
+  surface: 0x10131bff,
+  surfaceDim: 0x10131bff,
+  surfaceBright: 0x363941ff,
+  surfaceContainerLowest: 0x0b0e15ff,
+  surfaceContainerLow: 0x181c23ff,
+  surfaceContainer: 0x1c2027ff,
+  surfaceContainerHigh: 0x262a32ff,
+  surfaceContainerHighest: 0x31353dff,
+  onSurface: 0xe0e2edff,
+  surfaceVariant: 0x414754ff,
+  onSurfaceVariant: 0xc0c6d6ff,
+  outline: 0x8b91a0ff,
+  outlineVariant: 0x414754ff,
+  inverseSurface: 0xe0e2edff,
+  inverseOnSurface: 0x2d3038ff,
+  inversePrimary: 0x005db8ff,
+  shadow: 0x00000080,
+  scrim: 0x000000b8,
+  liveBadge: 0xde3730ff,
+  success: 0x34d399ff,
+  warning: 0xf59e0bff,
+
+  // Dark spatial frosted-glass alpha surfaces
+  glassBase: 0x181c23bd,
+  glassTonal: 0x1c202799,
+  glassElevated: 0x262a32d9,
+  glassFocused: 0x31353df2,
+  glassSolid: 0xe0e2edff,
+  glassSpecular: 0xffffff33,
+  glassBackdrop: 0x0b0e15cc,
+  glassProgressTrack: 0xffffff29,
+  glassSkeletonBase: 0x1c2027b3,
+  glassSkeletonPulse: 0x262a32d9,
+  inputBg: 0x181c23e6,
+  inputBorder: 0x8b91a0ff,
+  focusRing: 0xaac7ffff,
+  focusGlow: 0xaac7ff33,
+} as const;
+
+export type ThemePalette = {
+  readonly [K in keyof typeof LIGHT_PALETTE]: number;
+};
+
+export function getThemePalette(theme: ThemeMode = 'light'): ThemePalette {
+  return theme === 'dark' ? DARK_PALETTE : LIGHT_PALETTE;
+}
+
+/**
+ * Semantic default color map (luminous Spatial Frosted-Glass light defaults
+ * plus dark-mode tokens and semantic accents).
+ */
 export const COLORS = {
-  // Core canvas & surface ramp (Hybrid A+C: #0B0D11 cinema canvas, #0E1117 EPG/settings canvas, #161B24 tonal surfaces)
-  bg: 0x0b0d11ff,
-  bgDeep: 0x06080cff,
-  canvas: 0x0b0d11ff,
-  canvasAlt: 0x0e1117ff,
-  surface: 0x161b24ff,
-  surfaceHover: 0x202736ff,
-  card: 0x161b24ff,
-  cardGlass: 0x1c2432e6,
-  elevated: 0x202736ff,
-  elevatedBright: 0x2b3446ff,
-  overlay: 0x0b0d11eb,
-  modalBackdrop: 0x04060ae8,
-  scrimTop: 0x0b0d11b8,
-  scrimBottom: 0x0b0d11f2,
-  scrimLeft: 0x0b0d11eb,
-  skeletonBase: 0x181e28ff,
-  skeletonShimmer: 0x232c3bff,
   transparent: 0x00000000,
-
-  // Inputs (visible fill >= 1.3:1 vs canvas, visible border >= 3.0:1 vs inputBg)
-  inputBg: 0x161b24ff,
-  inputBorder: 0x5d6b82ff,
-
-  // WCAG AA >= 4.5:1 text ramp
-  textPrimary: 0xf5f7faff,
-  textMuted: 0x9ca4b4ff,
-  textDim: 0x7a8499ff,
-  textDark: 0x0b0d11ff,
   white: 0xffffffff,
+  black: 0x000000ff,
 
-  // Accents: crisp white halo (Option A), muted ice-blue #A8C7FA (Option C), legacy aliases preserved
-  accentIce: 0xa8c7faff,
-  accentIceSoft: 0xa8c7fa29,
-  accentIceSurface: 0xe8f0feff,
-  accentPrimary: 0xa8c7faff,
-  accentPrimarySoft: 0xa8c7fa29,
+  // Primary Spatial Frosted-Glass defaults (DESIGN.md Light)
+  canvas: LIGHT_PALETTE.background,
+  canvasDark: DARK_PALETTE.background,
+  surface: LIGHT_PALETTE.surfaceContainerLow,
+  surfaceLow: LIGHT_PALETTE.surfaceContainerLow,
+  surfaceHigh: LIGHT_PALETTE.surfaceContainerHigh,
+  floating: LIGHT_PALETTE.glassBase,
+  glassBase: LIGHT_PALETTE.glassBase,
+  glassTonal: LIGHT_PALETTE.glassTonal,
+  glassElevated: LIGHT_PALETTE.glassElevated,
+  glassFocused: LIGHT_PALETTE.glassFocused,
+  glassSolid: LIGHT_PALETTE.glassSolid,
+  glassSpecular: LIGHT_PALETTE.glassSpecular,
+  modalBackdrop: LIGHT_PALETTE.scrim,
+
+  // Text
+  textPrimary: LIGHT_PALETTE.onSurface,
+  textSecondary: LIGHT_PALETTE.onSurfaceVariant,
+  textMuted: LIGHT_PALETTE.onSurfaceVariant,
+  textOnPrimary: LIGHT_PALETTE.onPrimary,
+  textInverse: LIGHT_PALETTE.inverseOnSurface,
+
+  // Accents
+  primary: LIGHT_PALETTE.primary,
+  primaryContainer: LIGHT_PALETTE.primaryContainer,
+  secondary: LIGHT_PALETTE.secondary,
+  secondaryContainer: LIGHT_PALETTE.secondaryContainer,
+  accentIce: DARK_PALETTE.primary,
+  accentIceSoft: 0xaac7ff2e,
   accentGold: 0xffc857ff,
   accentGoldSoft: 0xffc8572e,
-  // Red strictly reserved for errors, live dot, and destructive actions (NEVER on positive status)
-  accentSignal: 0xff3d3dff,
-  accentSignalSoft: 0xff3d3d2e,
-  destructive: 0xef4444ff,
-  destructiveSoft: 0xef44442e,
 
-  green: 0x34d399ff,
-  amber: 0xf59e0bff,
-  red: 0xef4444ff,
+  // Semantic states (red strictly reserved for errors, live dot, and destructive actions)
+  liveBadge: LIGHT_PALETTE.liveBadge,
+  error: LIGHT_PALETTE.error,
+  errorContainer: LIGHT_PALETTE.errorContainer,
+  onErrorContainer: LIGHT_PALETTE.onErrorContainer,
+  destructive: LIGHT_PALETTE.error,
+  destructiveSoft: LIGHT_PALETTE.errorContainer,
+  success: LIGHT_PALETTE.success,
+  warning: LIGHT_PALETTE.warning,
 
-  focusRing: 0xffffffff,
-  focusGlow: 0xffffff33,
-  focusBorder: 0xffffffff,
-  subtleBorder: 0xffffff1f,
-  progressTrack: 0xffffff24,
-  progressFill: 0xa8c7faff,
+  // Focus & Progress
+  focusRing: LIGHT_PALETTE.focusRing,
+  focusRingDark: DARK_PALETTE.focusRing,
+  focusGlow: LIGHT_PALETTE.focusGlow,
+  progressTrack: LIGHT_PALETTE.glassProgressTrack,
+  progressFill: LIGHT_PALETTE.primary,
+  inputBg: LIGHT_PALETTE.inputBg,
+  inputBorder: LIGHT_PALETTE.inputBorder,
+  skeletonBase: LIGHT_PALETTE.glassSkeletonBase,
+  skeletonPulse: LIGHT_PALETTE.glassSkeletonPulse,
 } as const;
 
 export type ColorTokenKey = keyof typeof COLORS;
@@ -83,128 +238,108 @@ export function rgbaNumberToCss(color: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-export const CSS_COLORS: Record<ColorTokenKey, string> = {
-  bg: rgbaNumberToCss(COLORS.bg),
-  bgDeep: rgbaNumberToCss(COLORS.bgDeep),
-  canvas: rgbaNumberToCss(COLORS.canvas),
-  canvasAlt: rgbaNumberToCss(COLORS.canvasAlt),
-  surface: rgbaNumberToCss(COLORS.surface),
-  surfaceHover: rgbaNumberToCss(COLORS.surfaceHover),
-  card: rgbaNumberToCss(COLORS.card),
-  cardGlass: rgbaNumberToCss(COLORS.cardGlass),
-  elevated: rgbaNumberToCss(COLORS.elevated),
-  elevatedBright: rgbaNumberToCss(COLORS.elevatedBright),
-  overlay: rgbaNumberToCss(COLORS.overlay),
-  modalBackdrop: rgbaNumberToCss(COLORS.modalBackdrop),
-  scrimTop: rgbaNumberToCss(COLORS.scrimTop),
-  scrimBottom: rgbaNumberToCss(COLORS.scrimBottom),
-  scrimLeft: rgbaNumberToCss(COLORS.scrimLeft),
-  skeletonBase: rgbaNumberToCss(COLORS.skeletonBase),
-  skeletonShimmer: rgbaNumberToCss(COLORS.skeletonShimmer),
-  transparent: rgbaNumberToCss(COLORS.transparent),
-  inputBg: rgbaNumberToCss(COLORS.inputBg),
-  inputBorder: rgbaNumberToCss(COLORS.inputBorder),
-  textPrimary: rgbaNumberToCss(COLORS.textPrimary),
-  textMuted: rgbaNumberToCss(COLORS.textMuted),
-  textDim: rgbaNumberToCss(COLORS.textDim),
-  textDark: rgbaNumberToCss(COLORS.textDark),
-  white: rgbaNumberToCss(COLORS.white),
-  accentIce: rgbaNumberToCss(COLORS.accentIce),
-  accentIceSoft: rgbaNumberToCss(COLORS.accentIceSoft),
-  accentIceSurface: rgbaNumberToCss(COLORS.accentIceSurface),
-  accentPrimary: rgbaNumberToCss(COLORS.accentPrimary),
-  accentPrimarySoft: rgbaNumberToCss(COLORS.accentPrimarySoft),
-  accentGold: rgbaNumberToCss(COLORS.accentGold),
-  accentGoldSoft: rgbaNumberToCss(COLORS.accentGoldSoft),
-  accentSignal: rgbaNumberToCss(COLORS.accentSignal),
-  accentSignalSoft: rgbaNumberToCss(COLORS.accentSignalSoft),
-  destructive: rgbaNumberToCss(COLORS.destructive),
-  destructiveSoft: rgbaNumberToCss(COLORS.destructiveSoft),
-  green: rgbaNumberToCss(COLORS.green),
-  amber: rgbaNumberToCss(COLORS.amber),
-  red: rgbaNumberToCss(COLORS.red),
-  focusRing: rgbaNumberToCss(COLORS.focusRing),
-  focusGlow: rgbaNumberToCss(COLORS.focusGlow),
-  focusBorder: rgbaNumberToCss(COLORS.focusBorder),
-  subtleBorder: rgbaNumberToCss(COLORS.subtleBorder),
-  progressTrack: rgbaNumberToCss(COLORS.progressTrack),
-  progressFill: rgbaNumberToCss(COLORS.progressFill),
-};
+export const CSS_COLORS: Record<ColorTokenKey, string> = Object.fromEntries(
+  (Object.keys(COLORS) as ColorTokenKey[]).map((key) => [
+    key,
+    rgbaNumberToCss(COLORS[key]),
+  ])
+) as Record<ColorTokenKey, string>;
 
 export const RADII = {
-  xs: 8,
-  sm: 10,
-  md: 12,
-  lg: 14,
-  xl: 16,
-  xxl: 20,
-  modal: 24,
-  pill: 22,
+  sm: 8,
+  default: 12,
+  md: 16,
+  lg: 20,
+  xl: 28,
+  full: 9999,
+  pill: 9999,
 } as const;
 
 export const SPACING = {
   xs: 4,
   sm: 8,
-  md: 12,
-  lg: 16,
-  xl: 20,
-  xxl: 24,
-  sectionGap: 28,
-  modalPadding: 32,
+  md: 16,
+  lg: 24,
+  xl: 32,
+  safeMargin: SAFE_MARGIN,
 } as const;
 
 export type TypographyRole =
-  | 'body'
-  | 'meta'
-  | 'cardTitle'
-  | 'rail'
-  | 'chip'
-  | 'sectionTitle'
-  | 'heroTitle';
+  | 'displayMd'
+  | 'headlineLg'
+  | 'headlineMd'
+  | 'titleMd'
+  | 'bodyLg'
+  | 'bodyMd'
+  | 'labelLg'
+  | 'labelMd'
+  | 'labelSm'
+  | 'monoMd';
 
+/**
+ * Typography scale aligned with DESIGN.md.
+ * Note: @tvos/protocol TextStyle supports fontWeight 400 | 600 | 700,
+ * so Medium 500 body/label tokens map cleanly to 400 (body) and 600 (labels/headings).
+ */
 export const TYPOGRAPHY: Record<TypographyRole, TextStyle> = {
-  body: {
+  displayMd: {
+    color: COLORS.textPrimary,
+    fontSize: 36,
+    fontWeight: 600,
+  },
+  headlineLg: {
+    color: COLORS.textPrimary,
+    fontSize: 28,
+    fontWeight: 600,
+  },
+  headlineMd: {
     color: COLORS.textPrimary,
     fontSize: 22,
+    fontWeight: 600,
+  },
+  titleMd: {
+    color: COLORS.textPrimary,
+    fontSize: 18,
+    fontWeight: 600,
+  },
+  bodyLg: {
+    color: COLORS.textPrimary,
+    fontSize: 16,
     fontWeight: 400,
   },
-  meta: {
-    color: COLORS.textMuted,
-    fontSize: 22,
+  bodyMd: {
+    color: COLORS.textSecondary,
+    fontSize: 14,
     fontWeight: 400,
   },
-  cardTitle: {
+  labelLg: {
     color: COLORS.textPrimary,
-    fontSize: 26,
+    fontSize: 15,
     fontWeight: 600,
   },
-  rail: {
+  labelMd: {
     color: COLORS.textPrimary,
-    fontSize: 26,
+    fontSize: 13,
     fontWeight: 600,
   },
-  chip: {
-    color: COLORS.textPrimary,
-    fontSize: 24,
+  labelSm: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
     fontWeight: 600,
   },
-  sectionTitle: {
+  monoMd: {
     color: COLORS.textPrimary,
-    fontSize: 34,
-    fontWeight: 700,
-  },
-  heroTitle: {
-    color: COLORS.textPrimary,
-    fontSize: 46,
-    fontWeight: 700,
+    fontSize: 14,
+    fontWeight: 400,
   },
 };
 
 export const MOBILE_TYPOGRAPHY = {
-  title: { fontSize: 20, fontWeight: 700 },
+  display: { fontSize: 28, fontWeight: 600 },
+  title: { fontSize: 18, fontWeight: 600 },
   body: { fontSize: 15, fontWeight: 400 },
-  chip: { fontSize: 13, fontWeight: 600 },
-  meta: { fontSize: 12, fontWeight: 500 },
+  label: { fontSize: 13, fontWeight: 600 },
+  mono: { fontSize: 13, fontWeight: 400 },
 } as const;
 
 export interface GradientStop {
@@ -216,7 +351,7 @@ export interface GradientStop {
 const gradientUriCache = new Map<string, string>();
 
 /**
- * Generates a smooth multi-stop SVG linear-gradient data URI for CanvasBackend <Image> scrims.
+ * Generates a smooth multi-stop SVG linear-gradient data URI for reconciler <Image> scrims.
  */
 export function buildLinearGradientSvgUri(
   direction: 'left-to-right' | 'top-to-bottom' | 'bottom-to-top' | 'diagonal',
@@ -252,13 +387,40 @@ export function buildLinearGradientSvgUri(
   return uri;
 }
 
+/**
+ * Luminous alpine twilight atmospheric backdrop for Spatial Frosted-Glass Home & Catalog.
+ */
+export const AMBIENT_BACKDROP_LIGHT_URI = buildLinearGradientSvgUri(
+  'diagonal',
+  [
+    { offset: '0%', color: '#F9F9FF', opacity: 1.0 },
+    { offset: '38%', color: '#DDE2F3', opacity: 1.0 },
+    { offset: '72%', color: '#A6C4FD', opacity: 0.92 },
+    { offset: '100%', color: '#EBEDF8', opacity: 1.0 },
+  ],
+  256,
+  144
+);
+
+export const AMBIENT_BACKDROP_DARK_URI = buildLinearGradientSvgUri(
+  'diagonal',
+  [
+    { offset: '0%', color: '#10131B', opacity: 1.0 },
+    { offset: '45%', color: '#181C23', opacity: 1.0 },
+    { offset: '80%', color: '#264778', opacity: 0.72 },
+    { offset: '100%', color: '#0B0E15', opacity: 1.0 },
+  ],
+  256,
+  144
+);
+
 export const HERO_SCRIM_LEFT_URI = buildLinearGradientSvgUri(
   'left-to-right',
   [
-    { offset: '0%', color: '#0B0D11', opacity: 0.98 },
-    { offset: '36%', color: '#0B0D11', opacity: 0.9 },
-    { offset: '66%', color: '#0B0D11', opacity: 0.42 },
-    { offset: '100%', color: '#0B0D11', opacity: 0.04 },
+    { offset: '0%', color: '#10131B', opacity: 0.88 },
+    { offset: '42%', color: '#10131B', opacity: 0.56 },
+    { offset: '75%', color: '#10131B', opacity: 0.16 },
+    { offset: '100%', color: '#10131B', opacity: 0.0 },
   ],
   256,
   64
@@ -267,10 +429,9 @@ export const HERO_SCRIM_LEFT_URI = buildLinearGradientSvgUri(
 export const HERO_SCRIM_BOTTOM_URI = buildLinearGradientSvgUri(
   'bottom-to-top',
   [
-    { offset: '0%', color: '#0B0D11', opacity: 1.0 },
-    { offset: '28%', color: '#0B0D11', opacity: 0.72 },
-    { offset: '65%', color: '#0B0D11', opacity: 0.16 },
-    { offset: '100%', color: '#0B0D11', opacity: 0.0 },
+    { offset: '0%', color: '#10131B', opacity: 0.92 },
+    { offset: '38%', color: '#10131B', opacity: 0.52 },
+    { offset: '100%', color: '#10131B', opacity: 0.0 },
   ],
   64,
   256
@@ -279,8 +440,8 @@ export const HERO_SCRIM_BOTTOM_URI = buildLinearGradientSvgUri(
 export const AMBIENT_TOP_SCRIM_URI = buildLinearGradientSvgUri(
   'top-to-bottom',
   [
-    { offset: '0%', color: '#0B0D11', opacity: 0.72 },
-    { offset: '100%', color: '#0B0D11', opacity: 0.0 },
+    { offset: '0%', color: '#10131B', opacity: 0.55 },
+    { offset: '100%', color: '#10131B', opacity: 0.0 },
   ],
   64,
   128
@@ -289,23 +450,23 @@ export const AMBIENT_TOP_SCRIM_URI = buildLinearGradientSvgUri(
 export const AMBIENT_BOTTOM_SCRIM_URI = buildLinearGradientSvgUri(
   'bottom-to-top',
   [
-    { offset: '0%', color: '#0B0D11', opacity: 0.96 },
-    { offset: '42%', color: '#0B0D11', opacity: 0.72 },
-    { offset: '100%', color: '#0B0D11', opacity: 0.0 },
+    { offset: '0%', color: '#10131B', opacity: 0.72 },
+    { offset: '48%', color: '#10131B', opacity: 0.34 },
+    { offset: '100%', color: '#10131B', opacity: 0.0 },
   ],
   64,
   256
 );
 
 const FALLBACK_PALETTE = [
-  0x1d4ed8ff,
-  0x0f766eff,
-  0x7c3aedff,
-  0xb45309ff,
-  0xbe185dff,
-  0x0369a1ff,
-  0x4338caff,
-  0x047857ff,
+  0x005ab3ff,
+  0x405f91ff,
+  0x264778ff,
+  0x315182ff,
+  0x0073e0ff,
+  0x414754ff,
+  0x1c2027ff,
+  0x9a4100ff,
 ] as const;
 
 export function pickFallbackPlateColor(seed: string): number {
@@ -318,7 +479,7 @@ export function pickFallbackPlateColor(seed: string): number {
 
 export function hexColorToRgbaNumber(
   hex: string | undefined,
-  fallback: number = COLORS.accentPrimary
+  fallback: number = COLORS.primary
 ): number {
   if (!hex || typeof hex !== 'string') return fallback;
   const clean = hex.trim().replace(/^#/, '');
@@ -344,12 +505,12 @@ export function buildFocusHaloStyle(
 ): ViewStyle {
   return {
     ...extra,
-    borderRadius: focused ? baseRadius + 4 : baseRadius,
+    borderRadius: baseRadius,
     borderWidth: focused ? 3 : 0,
     borderColor: focused ? ringColor : COLORS.transparent,
-    scale: focused ? 1.04 : 1.0,
-    opacity: focused ? 1.0 : 0.94,
-    transitionMs: FOCUS_TRANSITION_MS,
+    scale: focused ? 1.03 : 1.0,
+    opacity: focused ? 1.0 : 0.96,
+    transitionMs: MOTION.focusShiftMs,
   };
 }
 
@@ -357,16 +518,16 @@ export function buildFocusCardStyle(
   focused: boolean,
   baseRadius: number,
   extra?: ViewStyle,
-  accentColor: number = COLORS.focusBorder
+  ringColor: number = COLORS.focusRing
 ): ViewStyle {
   return {
     ...extra,
-    borderRadius: focused ? baseRadius + 4 : baseRadius,
+    borderRadius: baseRadius,
     borderWidth: focused ? 3 : 0,
-    borderColor: focused ? accentColor : COLORS.transparent,
-    scale: focused ? 1.05 : 1.0,
-    opacity: focused ? 1.0 : 0.92,
-    transitionMs: FOCUS_TRANSITION_MS,
+    borderColor: focused ? ringColor : COLORS.transparent,
+    scale: focused ? 1.04 : 1.0,
+    opacity: focused ? 1.0 : 0.94,
+    transitionMs: MOTION.focusShiftMs,
   };
 }
 

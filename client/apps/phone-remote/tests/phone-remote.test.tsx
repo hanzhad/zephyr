@@ -7,8 +7,6 @@ import { MockCoreEngine } from '@tvos/mock-core';
 import {
   PhoneImageCache,
   PhoneRemoteApp,
-  isProgramArchiveExpired,
-  resolvePhoneImageUrl,
 } from '../src/index.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -414,36 +412,6 @@ describe('PhoneRemoteApp', () => {
     expect(byTestId(container, 'nav-tab-watch').textContent).toContain('Смотреть');
   });
 
-  it('dims expired guide rows when canArchive is omitted based on channel archiveHours', () => {
-    const now = Date.UTC(2026, 2, 15, 18, 0, 0);
-    const ch = {
-      id: 'ch_test',
-      number: 1,
-      title: 'Test',
-      logoUri: 'cache://logo/ch_test',
-      archiveHours: 24,
-    };
-    const expiredNoFlag = {
-      id: 'p_old',
-      channelId: 'ch_test',
-      title: 'Old Show',
-      startMs: now - 30 * 3_600_000,
-      endMs: now - 28 * 3_600_000,
-    };
-    const validNoFlag = {
-      id: 'p_ok',
-      channelId: 'ch_test',
-      title: 'Recent Show',
-      startMs: now - 5 * 3_600_000,
-      endMs: now - 4 * 3_600_000,
-    };
-    expect(isProgramArchiveExpired(expiredNoFlag, ch, now)).toBe(true);
-    expect(isProgramArchiveExpired(validNoFlag, ch, now)).toBe(false);
-    expect(
-      isProgramArchiveExpired(validNoFlag, { ...ch, archiveHours: 0 }, now)
-    ).toBe(true);
-  });
-
   it('validates YouTube Key Wizard locally and never transmits AIza or GOCSPX secrets', () => {
     const { sentCommands, receivedEvents } = mountApp();
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -566,40 +534,7 @@ describe('PhoneRemoteApp', () => {
     expect(loadCmds()).toHaveLength(4);
   });
 
-  it('resolves /cache/img URLs when baseHttpUrl is configured and deduplicates image prefetches in PhoneImageCache', () => {
-    expect(
-      resolvePhoneImageUrl('https://cdn.sweet.tv/posters/dune.jpg', 'http://192.168.2.2:8080/')
-    ).toBe(
-      'http://192.168.2.2:8080/cache/img?url=https%3A%2F%2Fcdn.sweet.tv%2Fposters%2Fdune.jpg'
-    );
-    expect(resolvePhoneImageUrl('https://cdn.sweet.tv/posters/dune.jpg')).toBe(
-      'https://cdn.sweet.tv/posters/dune.jpg'
-    );
-    expect(resolvePhoneImageUrl('cache://poster/vod_dune2')).toContain(
-      'data:image/svg+xml'
-    );
-
-    const fetchedUrls: string[] = [];
-    const cache = new PhoneImageCache({
-      maxEntries: 2,
-      loader: (url, onDone) => {
-        fetchedUrls.push(url);
-        onDone(true);
-      },
-    });
-
-    const u1 = cache.prefetch('https://cdn.sweet.tv/a.jpg', 'http://192.168.2.2:8080');
-    const u1Again = cache.prefetch('https://cdn.sweet.tv/a.jpg', 'http://192.168.2.2:8080');
-    expect(u1).toBe(u1Again);
-    expect(fetchedUrls).toHaveLength(1);
-
-    // Bounded LRU eviction when exceeding maxEntries = 2
-    cache.prefetch('https://cdn.sweet.tv/b.jpg', 'http://192.168.2.2:8080');
-    cache.prefetch('https://cdn.sweet.tv/c.jpg', 'http://192.168.2.2:8080');
-    expect(cache.getStats().size).toBe(2);
-    expect(cache.has(u1)).toBe(false);
-
-    // Integrated PhoneRemoteApp prefetch deduplication across tab switches
+  it('deduplicates image prefetches across PhoneRemoteApp tab switches', () => {
     const appLoads: string[] = [];
     const appImageCache = new PhoneImageCache({
       maxEntries: 128,
@@ -1090,27 +1025,7 @@ describe('PhoneRemoteApp', () => {
     expect(touchbarGrid.querySelectorAll('button').length).toBeGreaterThan(0);
   });
 
-  it('TC-11, TC-14 & TC-15: drops out-of-order CATALOG_SLICE, enforces 15s PhoneImageCache error cooldown, and silently revalidates on WS reconnect', () => {
-    // TC-14: PhoneImageCache 15s error cooldown prevents render-time infinite retry loops
-    let clockMs = 1_000;
-    let fetches = 0;
-    const imgCache = new PhoneImageCache({
-      now: () => clockMs,
-      errorCooldownMs: 15_000,
-      loader: (_url, onDone) => {
-        fetches += 1;
-        onDone(false);
-      },
-    });
-    imgCache.prefetch('https://cdn.example.com/broken.jpg');
-    expect(fetches).toBe(1);
-    clockMs += 5_000;
-    imgCache.prefetch('https://cdn.example.com/broken.jpg');
-    expect(fetches).toBe(1); // still in cooldown
-    clockMs += 11_000; // 16s elapsed
-    imgCache.prefetch('https://cdn.example.com/broken.jpg');
-    expect(fetches).toBe(2); // retried after cooldown
-
+  it('TC-11 & TC-15: drops out-of-order CATALOG_SLICE and silently revalidates on WS reconnect', () => {
     // Custom transport to control out-of-order responses and reconnect state transitions
     const sent: ClientCommand[] = [];
     const eventListeners = new Set<(e: CoreEvent) => void>();
@@ -1231,51 +1146,111 @@ describe('PhoneRemoteApp', () => {
     expect(loadCountAfterReconnect).toBeGreaterThan(loadCountBeforeReconnect);
   });
 
-  it('applies Option C Material-dark tokens, compact 2-row channel/app quick bars, and tactile Remote Play/Pause controls', async () => {
-    const { sentCommands } = mountApp();
+  it('applies Zephyr Spatial Frosted-Glass 390x844 daylight palette, >=44px tap targets, compact chrome, zero DEMO badges, frosted touchpad/OK pill, and timeshift controls', async () => {
+    const { engine: eng, sentCommands } = mountApp();
 
-    // Option C Material-dark root CSS variables from @tvos/ui-kit/tokens
+    // 1. Zephyr Spatial Frosted-Glass daylight root CSS variables
     const rootEl = byTestId(container, 'phone-remote-app');
-    expect(rootEl.style.getPropertyValue('--pr-bg').toLowerCase()).toBe('#0e1117');
-    expect(rootEl.style.getPropertyValue('--pr-card').toLowerCase()).toBe('#161b24');
-    expect(rootEl.style.getPropertyValue('--pr-pill').toLowerCase()).toBe('#202736');
-    expect(rootEl.style.getPropertyValue('--pr-accent').toLowerCase()).toBe('#a8c7fa');
+    expect(rootEl.style.getPropertyValue('--pr-bg').toLowerCase()).toBe('#f9f9ff');
+    expect(rootEl.style.getPropertyValue('--pr-bg-deep').toLowerCase()).toBe('#ebedf8');
+    expect(rootEl.style.getPropertyValue('--pr-card')).toBe('rgba(255, 255, 255, 0.549)');
+    expect(rootEl.style.getPropertyValue('--pr-accent').toLowerCase()).toBe('#005ab3');
+    expect(rootEl.style.getPropertyValue('--pr-text').toLowerCase()).toBe('#181c23');
+    expect(rootEl.querySelector('.pr-backdrop-wash')).toBeTruthy();
+
+    // Zero DEMO badges anywhere in PhoneRemoteApp
+    expect(container.textContent).not.toMatch(/\bDEMO\b/);
+
+    // 2. Compact top chrome: frosted status pill + >=44px Mute, Keyboard, Power actions
+    const header = byTestId(container, 'pr-header');
+    expect(byTestId(header, 'header-status-pill')).toBeTruthy();
+    const muteBtn = byTestId(header, 'header-mute-btn');
+    const keyboardBtn = byTestId(header, 'header-keyboard-btn');
+    const powerBtn = byTestId(header, 'header-power-btn');
+
+    const volBefore = sentCommands.filter((c) => c.type === 'SET_VOLUME').length;
+    click(muteBtn);
+    expect(sentCommands.filter((c) => c.type === 'SET_VOLUME')).toHaveLength(volBefore + 1);
+
+    const cecBefore = sentCommands.filter((c) => c.type === 'CEC_CONTROL').length;
+    click(powerBtn);
+    expect(sentCommands.filter((c) => c.type === 'CEC_CONTROL')).toHaveLength(cecBefore + 1);
 
     // Watch tab renders compact 2-row app & quick-resume bar
     const watchQuickBar = byTestId(container, 'watch-quick-bar');
     expect(watchQuickBar.querySelector('[data-testid="source-sweettv-btn"]')).toBeTruthy();
     expect(watchQuickBar.querySelector('[data-testid="watch-quick-resume-row"]')).toBeTruthy();
 
-    // Remote tab renders compact 2-row channel/app quick bar + tactile Play/Pause + Volume controls
-    click(byTestId(container, 'nav-tab-remote'));
-    const remoteQuickBar = byTestId(container, 'remote-quick-bar');
+    // Header keyboard button jumps directly to Remote tab
+    click(keyboardBtn);
+    const remoteTab = byTestId(container, 'remote-tab');
+
+    // 3. Remote tab: compact 2-row channel/app quick bar + frosted squircle D-pad with OK pill + touchpad toggle + tactile media controls
+    const remoteQuickBar = byTestId(remoteTab, 'remote-quick-bar');
     expect(byTestId(remoteQuickBar, 'remote-quick-apps').querySelectorAll('button')).toHaveLength(3);
     const quickChannelBtns = byTestId(remoteQuickBar, 'remote-quick-channels').querySelectorAll('button');
     expect(quickChannelBtns.length).toBeGreaterThan(0);
     expect(quickChannelBtns.length).toBeLessThanOrEqual(4);
 
+    const dpad = byTestId(remoteTab, 'svg-dpad');
+    expect(dpad.className).toContain('pr-dpad--squircle');
+    const okPill = byTestId(dpad, 'dpad-ok');
+    click(okPill);
+    expect(
+      sentCommands.some((c) => c.type === 'KEY_INPUT' && c.key === 'OK')
+    ).toBe(true);
+
+    // Toggle to frosted capacitive touchpad surface and back
+    click(byTestId(remoteTab, 'mode-touchpad-btn'));
+    expect(byTestId(remoteTab, 'touchpad-surface')).toBeTruthy();
+    click(byTestId(remoteTab, 'mode-dpad-btn'));
+    expect(byTestId(remoteTab, 'svg-dpad')).toBeTruthy();
+
     // Tapping a quick channel pill dispatches PLAY_CHANNEL
     const playBefore = sentCommands.filter((c) => c.type === 'PLAY_CHANNEL').length;
     click(quickChannelBtns[0]);
-    expect(sentCommands.filter((c) => c.type === 'PLAY_CHANNEL').length).toBe(playBefore + 1);
+    expect(sentCommands.filter((c) => c.type === 'PLAY_CHANNEL')).toHaveLength(playBefore + 1);
 
     // Tactile Play/Pause button on Remote tab dispatches SET_PAUSED
-    const mediaControls = byTestId(container, 'remote-media-controls');
+    const mediaControls = byTestId(remoteTab, 'remote-media-controls');
     expect(mediaControls.querySelectorAll('button')).toHaveLength(4);
     const pauseBefore = sentCommands.filter((c) => c.type === 'SET_PAUSED').length;
     click(byTestId(mediaControls, 'remote-play-pause'));
-    expect(sentCommands.filter((c) => c.type === 'SET_PAUSED').length).toBe(pauseBefore + 1);
+    expect(sentCommands.filter((c) => c.type === 'SET_PAUSED')).toHaveLength(pauseBefore + 1);
 
-    // Verify styles.css has zero neon cyan remnants, zero 1px nested borders, and compact single-row horizontal scrollers
+    // 4. Timeshift controls in NowPlayingSheet (-15s, +15s, From start, Go Live, 2x speed, scrubber)
+    click(byTestId(container, 'compact-nowbar'));
+    const sheet = byTestId(container, 'now-playing-sheet');
+    expect(byTestId(sheet, 'seek-back-btn')).toBeTruthy();
+    expect(byTestId(sheet, 'seek-fwd-btn')).toBeTruthy();
+    expect(byTestId(sheet, 'from-start-btn')).toBeTruthy();
+    expect(byTestId(sheet, 'go-live-btn')).toBeTruthy();
+    expect(byTestId(sheet, 'speed-btn-2')).toBeTruthy();
+    expect(byTestId(sheet, 'scrubber-rail')).toBeTruthy();
+    click(byTestId(sheet, 'player-close-btn'));
+
+    // Idle header swaps status pill for Living Room · Zephyr device pill (zero DEMO badges)
+    act(() => {
+      eng.sendCommand({ type: 'STOP_PLAYBACK', txId: 888 });
+    });
+    expect(byTestId(container, 'header-device-pill').textContent).toContain('Living Room · Zephyr');
+    expect(container.textContent).not.toMatch(/\bDEMO\b/);
+
+    // 5. Verify styles.css enforces daylight frosted-glass tokens, >=44px tap targets, zero retired dark/neon remnants, and compact single-row scrollers
     const fs = await import('node:fs');
     const path = await import('node:path');
     const cssText = fs.readFileSync(
       path.resolve(__dirname, '../src/styles.css'),
       'utf8'
     );
+    expect(cssText).toMatch(/--pr-bg:\s*#f9f9ff;/i);
+    expect(cssText).toMatch(/backdrop-filter:\s*blur\(24px\);/);
+    expect(cssText).not.toMatch(/#0e1117/i);
     expect(cssText).not.toMatch(/#00d2c6/i);
     expect(cssText).not.toMatch(/0,\s*210,\s*198/);
-    expect(cssText).not.toMatch(/border:\s*1px\s+solid/i);
+    expect(cssText).toMatch(/\.pr-header__icon-btn[\s\S]*?min-width:\s*44px;[\s\S]*?min-height:\s*44px;/);
+    expect(cssText).toMatch(/\.pr-dpad__btn[\s\S]*?min-width:\s*44px;[\s\S]*?min-height:\s*44px;/);
+    expect(cssText).toMatch(/\.pr-dpad__ok[\s\S]*?min-width:\s*48px;[\s\S]*?min-height:\s*48px;/);
     expect(cssText).toMatch(/\.pr-tab-grid--scroll[\s\S]*?flex-wrap:\s*nowrap;[\s\S]*?overflow-x:\s*auto;[\s\S]*?scrollbar-width:\s*none;/);
     expect(cssText).toMatch(/\.pr-chip-grid--scroll[\s\S]*?flex-wrap:\s*nowrap;[\s\S]*?overflow-x:\s*auto;[\s\S]*?scrollbar-width:\s*none;/);
     expect(cssText).toMatch(/\.pr-tab-grid--scroll\s+\.pr-chip[\s\S]*?height:\s*32px;/);

@@ -1,16 +1,15 @@
 import type { ReactElement } from 'react';
-import { View } from '@tvos/reconciler';
 import type { LocaleCode, TvOsHostBridge } from '@tvos/protocol';
-import { HomeScreen } from './components/HomeScreen.js';
-import { MiniPlayer } from './components/MiniPlayer.js';
-import { OnboardingOverlay } from './components/OnboardingOverlay.js';
-import { PlayerOsd } from './components/PlayerOsd.js';
-import { SweetTvModals } from './components/SweetTvModals.js';
-import { SweetTvScreen } from './components/SweetTvScreen.js';
-import { SystemOverlays } from './components/SystemOverlays.js';
-import { YouTubeScreen } from './components/YouTubeScreen.js';
+import { Box, COLORS, TV_HEIGHT, TV_WIDTH } from '@tvos/ui-kit';
 import { useTvShellStore } from './hooks/useTvShellStore.js';
-import { COLORS, TV_HEIGHT, TV_WIDTH } from './theme.js';
+import { HomeScreen } from './screens/HomeScreen.js';
+import { MiniPlayer } from './screens/MiniPlayer.js';
+import { OnboardingOverlay } from './screens/OnboardingOverlay.js';
+import { PlayerOsd } from './screens/PlayerOsd.js';
+import { SweetTvModals } from './screens/SweetTvModals.js';
+import { SweetTvScreen } from './screens/SweetTvScreen.js';
+import { SystemOverlays } from './screens/SystemOverlays.js';
+import { YouTubeScreen } from './screens/YouTubeScreen.js';
 
 export interface TvShellAppProps {
   bridge: TvOsHostBridge;
@@ -22,14 +21,11 @@ export function TvShellApp({ bridge, initialLocale }: TvShellAppProps): ReactEle
   const { screen } = store.focus;
 
   return (
-    <View
-      style={{
-        width: TV_WIDTH,
-        height: TV_HEIGHT,
-        backgroundColor:
-          screen === 'player' ? COLORS.transparent : COLORS.bg,
-        overflow: 'hidden',
-      }}
+    <Box
+      width={TV_WIDTH}
+      height={TV_HEIGHT}
+      backgroundColor={screen === 'player' ? COLORS.transparent : COLORS.canvas}
+      overflow="hidden"
     >
       {screen === 'home' ? <HomeScreen store={store} /> : null}
       {screen === 'sweettv' ? <SweetTvScreen store={store} /> : null}
@@ -40,6 +36,6 @@ export function TvShellApp({ bridge, initialLocale }: TvShellAppProps): ReactEle
       <SweetTvModals store={store} />
       <OnboardingOverlay store={store} />
       <SystemOverlays store={store} />
-    </View>
+    </Box>
   );
 }

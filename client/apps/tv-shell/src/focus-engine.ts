@@ -344,8 +344,7 @@ export function ensureValidGridFocus(
   if (state.zone === gridZone) {
     const safeCols = Math.max(1, columns);
     const safeVisibleRows = Math.max(1, visibleRows);
-    const clampedIdx =
-      state.index >= cardsCount ? Math.max(0, cardsCount - 1) : state.index;
+    const clampedIdx = Math.max(0, Math.min(state.index, cardsCount - 1));
     const totalRows = Math.ceil(cardsCount / safeCols);
     const maxScrollRow = Math.max(0, totalRows - safeVisibleRows);
     const rawScroll = computeGridScrollRow(
@@ -948,7 +947,7 @@ function stepSweetTvFocus(
   }
 
   if (state.zone === 'sweettv_rail') {
-    if (key === 'UP') {
+    if (key === 'LEFT') {
       const idx = Math.max(0, state.index - 1);
       return {
         state: {
@@ -956,10 +955,11 @@ function stepSweetTvFocus(
           index: idx,
           sweettvRailIndex: idx,
           sweettvSection: SWEETTV_SECTIONS[idx],
+          gridScrollRow: 0,
         },
       };
     }
-    if (key === 'DOWN') {
+    if (key === 'RIGHT') {
       const idx = clampIdx(state.index + 1, SWEETTV_SECTIONS.length);
       return {
         state: {
@@ -967,23 +967,29 @@ function stepSweetTvFocus(
           index: idx,
           sweettvRailIndex: idx,
           sweettvSection: SWEETTV_SECTIONS[idx],
+          gridScrollRow: 0,
         },
       };
     }
-    if (key === 'RIGHT') {
+    if (key === 'DOWN') {
       if (ctx.sweettvChipsCount > 0) {
-        return { state: { ...state, zone: 'sweettv_chips', index: 0 } };
+        return { state: { ...state, zone: 'sweettv_chips', index: 0, gridScrollRow: 0 } };
       }
       if (ctx.sweettvCardsCount > 0) {
         return { state: { ...state, zone: 'sweettv_grid', index: 0, gridScrollRow: 0 } };
       }
-      return { state: { ...state, zone: 'sweettv_header', index: 0 } };
+      return { state: { ...state, zone: 'sweettv_header', index: 0, gridScrollRow: 0 } };
     }
     return { state };
   }
 
   if (state.zone === 'sweettv_header') {
     const headerCount = Math.max(1, ctx.sweettvHeaderCount ?? 3);
+    if (key === 'UP') {
+      return {
+        state: { ...state, zone: 'sweettv_rail', index: state.sweettvRailIndex },
+      };
+    }
     if (key === 'LEFT') {
       if (state.index > 0) {
         return { state: { ...state, index: state.index - 1 } };
@@ -1208,7 +1214,7 @@ function stepYouTubeFocus(
   }
 
   if (state.zone === 'youtube_rail') {
-    if (key === 'UP') {
+    if (key === 'LEFT') {
       const idx = Math.max(0, state.index - 1);
       return {
         state: {
@@ -1216,10 +1222,11 @@ function stepYouTubeFocus(
           index: idx,
           youtubeRailIndex: idx,
           youtubeSection: YOUTUBE_SECTIONS[idx],
+          gridScrollRow: 0,
         },
       };
     }
-    if (key === 'DOWN') {
+    if (key === 'RIGHT') {
       const idx = clampIdx(state.index + 1, YOUTUBE_SECTIONS.length);
       return {
         state: {
@@ -1227,23 +1234,30 @@ function stepYouTubeFocus(
           index: idx,
           youtubeRailIndex: idx,
           youtubeSection: YOUTUBE_SECTIONS[idx],
+          gridScrollRow: 0,
         },
       };
     }
-    if (key === 'RIGHT') {
+    if (key === 'DOWN') {
+      if (ctx.youtubeChipsCount > 0) {
+        return { state: { ...state, zone: 'youtube_chips', index: 0, gridScrollRow: 0 } };
+      }
       if (ctx.youtubeCardsCount > 0) {
         return { state: { ...state, zone: 'youtube_grid', index: 0, gridScrollRow: 0 } };
       }
       if (ctx.youtubeHasEmptyCta) {
-        return { state: { ...state, zone: 'youtube_empty', index: 0 } };
+        return { state: { ...state, zone: 'youtube_empty', index: 0, gridScrollRow: 0 } };
       }
-      return { state: { ...state, zone: 'youtube_header', index: 0 } };
+      return { state: { ...state, zone: 'youtube_header', index: 0, gridScrollRow: 0 } };
     }
     return { state };
   }
 
   if (state.zone === 'youtube_header') {
     const headerMax = ctx.youtubeInFolder ? 2 : 1;
+    if (key === 'UP') {
+      return { state: { ...state, zone: 'youtube_rail', index: state.youtubeRailIndex } };
+    }
     if (key === 'LEFT') {
       if (state.index > 0) {
         return { state: { ...state, index: state.index - 1 } };

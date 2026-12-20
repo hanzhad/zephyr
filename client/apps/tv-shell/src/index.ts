@@ -65,4 +65,18 @@ export {
   type NextUpInfo,
 } from './utils/channels.js';
 
-export * from './theme.js';
+export {
+  COLORS,
+  LANGUAGE_CATALOG,
+  RADII,
+  SAFE_CONTENT_HEIGHT,
+  SAFE_CONTENT_WIDTH,
+  SAFE_MARGIN,
+  SAFE_MARGIN_H,
+  SAFE_MARGIN_V,
+  SPACING,
+  TV_HEIGHT,
+  TV_WIDTH,
+  TYPOGRAPHY,
+  resolveLanguageOption,
+} from '@tvos/ui-kit';

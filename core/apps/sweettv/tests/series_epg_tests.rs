@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -337,6 +337,7 @@ fn sweet_store_load_epg_window_hydrates_236_channels_with_locale_prefixes() {
 struct CountingMockClient {
     inner: MockSweetClient,
     calls: AtomicUsize,
+    call_signal: (Mutex<usize>, Condvar),
 }
 
 impl CountingMockClient {
@@ -344,11 +345,21 @@ impl CountingMockClient {
         Self {
             inner: MockSweetClient::with_default_fixtures(),
             calls: AtomicUsize::new(0),
+            call_signal: (Mutex::new(0), Condvar::new()),
         }
     }
 
     fn call_count(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    fn wait_for_calls_gt(&self, threshold: usize, timeout: Duration) -> bool {
+        let (lock, cvar) = &self.call_signal;
+        let guard = lock.lock().expect("call_signal lock");
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |count| *count <= threshold)
+            .expect("call_signal wait");
+        *guard > threshold
     }
 }
 
@@ -359,7 +370,10 @@ impl SweetHttpClient for CountingMockClient {
         body: &Value,
         lang: LocaleCode,
     ) -> Result<Value, SweetClientError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let next = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let (lock, cvar) = &self.call_signal;
+        *lock.lock().expect("call_signal lock") = next;
+        cvar.notify_all();
         self.inner.post_json(method, body, lang)
     }
 }
@@ -438,15 +452,10 @@ fn section_swr_and_in_memory_cache_serves_fresh_and_stale_windows() {
         .unwrap();
     assert!(matches!(stale_ev, CoreEvent::CatalogSlice { .. }));
 
-    // Give background thread a moment to complete refresh
-    let mut refreshed = false;
-    for _ in 0..40 {
-        if svc2.client().call_count() > before_stale {
-            refreshed = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    // Wait deterministically for background refresh via Condvar (0 sleeps)
+    let refreshed = svc2
+        .client()
+        .wait_for_calls_gt(before_stale, Duration::from_secs(2));
     assert!(refreshed, "stale SWR hit must trigger background refresh");
 }
 

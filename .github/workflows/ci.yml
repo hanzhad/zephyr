@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Path Filter
+    runs-on: ubuntu-24.04
+    outputs:
+      client: ${{ steps.filter.outputs.client }}
+      core: ${{ steps.filter.outputs.core }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: dorny/paths-filter@v3
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            client:
+              - 'client/**'
+              - '.github/workflows/ci.yml'
+            core:
+              - 'core/**'
+              - 'client/packages/**'
+              - 'client/apps/tv-shell/**'
+              - '.github/workflows/ci.yml'
+
+  client:
+    name: Client (lint:ui, typecheck, build, test)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.client == 'true'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: UI Zone & Token Lint
+        run: npm run lint:ui
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build workspaces
+        run: npm run build
+
+      - name: Build QuickJS TV Shell bundle
+        run: npm run build:tv
+
+      - name: Run unit & integration tests
+        run: npm test
+
+      - name: Upload built client dist artifacts for core tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-dist
+          retention-days: 1
+          path: |
+            client/apps/tv-shell/dist/tv-shell.js
+            client/apps/phone-remote/dist
+            client/apps/simulator/dist
+
+  core:
+    name: Core (clippy, cargo test)
+    needs: [changes, client]
+    if: |
+      always() && !cancelled() &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.core == 'true') &&
+      (needs.client.result == 'success' || needs.client.result == 'skipped')
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TERM_COLOR: always
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download built client dist artifacts
+        if: needs.client.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: client-dist
+          path: .
+
+      - name: Setup Node (when client job was skipped)
+        if: needs.client.result == 'skipped'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Build client bundles for QuickJS & server tests (when client job was skipped)
+        if: needs.client.result == 'skipped'
+        working-directory: client
+        run: |
+          npm ci
+          npm run build
+          npm run build:tv
+
+      - name: Install native Linux development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libmpv-dev \
+            libdrm-dev \
+            libegl-dev \
+            libgles-dev \
+            libgbm-dev \
+            libturbojpeg0-dev \
+            libwebp-dev \
+            libzstd-dev \
+            libsqlite3-dev \
+            libgl1-mesa-dri
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core -> target
+
+      - name: Clippy (all targets, -D warnings)
+        working-directory: core
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace test suite
+        working-directory: core
+        run: cargo test --workspace

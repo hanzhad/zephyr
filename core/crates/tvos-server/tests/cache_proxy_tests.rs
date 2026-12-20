@@ -6,13 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Body;
+use axum::http::Request;
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use http_body_util::BodyExt;
 use tokio::sync::broadcast;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
 use tvos_protocol::{
     CastOwner, ClientCommand, CommandErrorCode, CoreEvent, NavigationKey, PlayerSnapshot,
     PreviewFrame, TouchDeltaFrame,
@@ -22,7 +24,9 @@ use tvos_server::http::{
     attach_http_routes_with_proxy, image_cache_key_for_url, parse_curl_http_response,
 };
 use tvos_server::ws::{WsState, ws_handler};
-use tvos_server::{BoxFuture, CoreBackend, HealthSnapshot, ServerConfig, start_server};
+use tvos_server::{
+    BoxFuture, CoreBackend, HealthSnapshot, ServerConfig, build_router_from_config, start_server,
+};
 
 struct ProxyTestBackend {
     events_tx: broadcast::Sender<CoreEvent>,
@@ -178,44 +182,39 @@ impl ImageFetcher for MockImageFetcher {
     }
 }
 
-async fn http_get_with_headers(
-    addr: SocketAddr,
+async fn oneshot_get(
+    router: &Router,
     path: &str,
     extra_headers: &[(&str, &str)],
 ) -> (u16, Vec<(String, String)>, Vec<u8>) {
-    let mut stream = TcpStream::connect(addr).await.expect("connect tcp");
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    let mut builder = Request::builder().method("GET").uri(path);
     for (k, v) in extra_headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+        builder = builder.header(*k, *v);
     }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).await.expect("write req");
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.expect("read resp");
-
-    let split_idx = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("http header separator");
-    let head = String::from_utf8_lossy(&buf[..split_idx]);
-    let body = buf[split_idx + 4..].to_vec();
-
-    let mut lines = head.lines();
-    let status_line = lines.next().expect("status line");
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .expect("status code")
-        .parse()
-        .expect("numeric status");
-
-    let headers = lines
-        .filter_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+    let req = builder.body(Body::empty()).expect("build request");
+    let resp = router
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("oneshot response");
+    let status = resp.status().as_u16();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().unwrap_or_default().to_owned(),
+            )
         })
         .collect();
-
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
     (status, headers, body)
 }
 
@@ -261,22 +260,17 @@ async fn static_dist_and_cache_routes_support_etag_and_304_with_cache_control() 
         b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00\x00\x00\x00\x00".to_vec(),
     );
 
-    let srv = start_server(
+    let router = build_router_from_config(
         backend,
-        ServerConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        &ServerConfig {
             remote_dist: Some(dist_dir.clone()),
-            playback_tick_interval: Duration::from_secs(60),
             ..Default::default()
         },
-    )
-    .await
-    .expect("start server");
-    let addr = srv.local_addr();
+    );
 
     // 1. Static `/`, `/sw.js`, `/assets/app.js`, `/assets/style.css` keep Cache-Control: no-cache + ETag + 304
     for path in ["/", "/sw.js", "/assets/app.js", "/assets/style.css"] {
-        let (status, headers, body) = http_get_with_headers(addr, path, &[]).await;
+        let (status, headers, body) = oneshot_get(&router, path, &[]).await;
         assert_eq!(status, 200, "path {path}");
         assert!(!body.is_empty(), "body for {path}");
         assert_eq!(
@@ -291,7 +285,7 @@ async fn static_dist_and_cache_routes_support_etag_and_304_with_cache_control() 
 
         // Exact If-None-Match -> 304
         let (status_304, headers_304, body_304) =
-            http_get_with_headers(addr, path, &[("If-None-Match", &etag)]).await;
+            oneshot_get(&router, path, &[("If-None-Match", &etag)]).await;
         assert_eq!(status_304, 304, "304 on {path}");
         assert!(body_304.is_empty(), "304 body must be empty on {path}");
         assert_eq!(header_val(&headers_304, "etag"), Some(etag.as_str()));
@@ -299,17 +293,17 @@ async fn static_dist_and_cache_routes_support_etag_and_304_with_cache_control() 
     }
 
     // Weak + comma-separated If-None-Match on /assets/app.js
-    let (_, app_headers, _) = http_get_with_headers(addr, "/assets/app.js", &[]).await;
+    let (_, app_headers, _) = oneshot_get(&router, "/assets/app.js", &[]).await;
     let app_etag = header_val(&app_headers, "etag").unwrap().to_owned();
     let multi_inm = format!("\"stale-tag\", W/{app_etag}");
     let (status_weak, headers_weak, body_weak) =
-        http_get_with_headers(addr, "/assets/app.js", &[("If-None-Match", &multi_inm)]).await;
+        oneshot_get(&router, "/assets/app.js", &[("If-None-Match", &multi_inm)]).await;
     assert_eq!(status_weak, 304);
     assert!(body_weak.is_empty());
     assert_eq!(header_val(&headers_weak, "cache-control"), Some("no-cache"));
 
     // Non-JS/CSS static asset gets public, max-age=3600 + ETag + 304
-    let (png_status, png_headers, _) = http_get_with_headers(addr, "/assets/icon.png", &[]).await;
+    let (png_status, png_headers, _) = oneshot_get(&router, "/assets/icon.png", &[]).await;
     assert_eq!(png_status, 200, "png headers: {png_headers:?}");
     assert_eq!(
         header_val(&png_headers, "cache-control"),
@@ -318,13 +312,13 @@ async fn static_dist_and_cache_routes_support_etag_and_304_with_cache_control() 
     );
     let png_etag = header_val(&png_headers, "etag").unwrap().to_owned();
     let (png_304, _, png_304_body) =
-        http_get_with_headers(addr, "/assets/icon.png", &[("If-None-Match", &png_etag)]).await;
+        oneshot_get(&router, "/assets/icon.png", &[("If-None-Match", &png_etag)]).await;
     assert_eq!(png_304, 304);
     assert!(png_304_body.is_empty());
 
     // 2. `/cache/*` WebP hit & SVG fallback both emit public, max-age=3600 + ETag + 304
     for cache_path in ["/cache/logo/ch_1", "/cache/poster/uncached_card"] {
-        let (st, hdrs, body) = http_get_with_headers(addr, cache_path, &[]).await;
+        let (st, hdrs, body) = oneshot_get(&router, cache_path, &[]).await;
         assert_eq!(st, 200, "cache path {cache_path}");
         assert!(!body.is_empty());
         assert_eq!(
@@ -334,7 +328,7 @@ async fn static_dist_and_cache_routes_support_etag_and_304_with_cache_control() 
         let etag = header_val(&hdrs, "etag").expect("cache ETag").to_owned();
 
         let (st_304, hdrs_304, body_304) =
-            http_get_with_headers(addr, cache_path, &[("If-None-Match", &etag)]).await;
+            oneshot_get(&router, cache_path, &[("If-None-Match", &etag)]).await;
         assert_eq!(st_304, 304);
         assert!(body_304.is_empty());
         assert_eq!(header_val(&hdrs_304, "etag"), Some(etag.as_str()));
@@ -344,7 +338,6 @@ async fn static_dist_and_cache_routes_support_etag_and_304_with_cache_control() 
         );
     }
 
-    srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&dist_dir);
 }
 
@@ -388,14 +381,6 @@ async fn cache_img_proxy_ssrf_allowlist_caching_and_size_cap() {
         Arc::clone(&fetcher) as Arc<dyn ImageFetcher>,
     );
 
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .expect("bind test listener");
-    let addr = listener.local_addr().expect("local addr");
-    let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-
     // 1. SSRF and invalid URL rejections (must never invoke upstream fetcher)
     let bad_cases = [
         ("/cache/img", 400),
@@ -420,14 +405,14 @@ async fn cache_img_proxy_ssrf_allowlist_caching_and_size_cap() {
         ("/cache/img?url=https%3A%2F%2Fevil.example.org%2Fa.png", 403),
     ];
     for (path, expected_status) in bad_cases {
-        let (st, _, _) = http_get_with_headers(addr, path, &[]).await;
+        let (st, _, _) = oneshot_get(&router, path, &[]).await;
         assert_eq!(st, expected_status, "path {path}");
     }
     assert_eq!(fetcher.count(), 0, "SSRF cases must not fetch upstream");
 
     // 2. Allowlisted hit + CoreBackend caching (no second upstream fetch on repeat)
     let png_path = "/cache/img?url=https%3A%2F%2Fcdn.example.com%2Fposter.png";
-    let (st1, hdrs1, body1) = http_get_with_headers(addr, png_path, &[]).await;
+    let (st1, hdrs1, body1) = oneshot_get(&router, png_path, &[]).await;
     assert_eq!(st1, 200);
     assert_eq!(body1, png_bytes);
     assert_eq!(header_val(&hdrs1, "content-type"), Some("image/png"));
@@ -440,7 +425,7 @@ async fn cache_img_proxy_ssrf_allowlist_caching_and_size_cap() {
     assert_eq!(backend.cache_len(), 1);
 
     // Repeat request serves from CoreBackend cache with 0 additional fetches
-    let (st2, hdrs2, body2) = http_get_with_headers(addr, png_path, &[]).await;
+    let (st2, hdrs2, body2) = oneshot_get(&router, png_path, &[]).await;
     assert_eq!(st2, 200);
     assert_eq!(body2, png_bytes);
     assert_eq!(header_val(&hdrs2, "content-type"), Some("image/png"));
@@ -449,7 +434,7 @@ async fn cache_img_proxy_ssrf_allowlist_caching_and_size_cap() {
 
     // Conditional If-None-Match on cached image -> 304 without upstream fetch
     let (st_304, hdrs_304, body_304) =
-        http_get_with_headers(addr, png_path, &[("If-None-Match", &png_etag)]).await;
+        oneshot_get(&router, png_path, &[("If-None-Match", &png_etag)]).await;
     assert_eq!(st_304, 304);
     assert!(body_304.is_empty());
     assert_eq!(header_val(&hdrs_304, "etag"), Some(png_etag.as_str()));
@@ -460,8 +445,8 @@ async fn cache_img_proxy_ssrf_allowlist_caching_and_size_cap() {
     assert_eq!(fetcher.count(), 1);
 
     // 3. Wildcard subdomain, extra_allowlist, and magic-byte Content-Type detection
-    let (st_jpg, hdrs_jpg, body_jpg) = http_get_with_headers(
-        addr,
+    let (st_jpg, hdrs_jpg, body_jpg) = oneshot_get(
+        &router,
         "/cache/img?url=https%3A%2F%2Fedge.media.example.org%2Fcover.jpg",
         &[],
     )
@@ -470,8 +455,8 @@ async fn cache_img_proxy_ssrf_allowlist_caching_and_size_cap() {
     assert_eq!(body_jpg, jpeg_bytes);
     assert_eq!(header_val(&hdrs_jpg, "content-type"), Some("image/jpeg"));
 
-    let (st_webp, hdrs_webp, body_webp) = http_get_with_headers(
-        addr,
+    let (st_webp, hdrs_webp, body_webp) = oneshot_get(
+        &router,
         "/cache/img?url=https%3A%2F%2Fimg.example.net%2Fthumb.webp",
         &[],
     )
@@ -480,8 +465,8 @@ async fn cache_img_proxy_ssrf_allowlist_caching_and_size_cap() {
     assert_eq!(body_webp, webp_bytes);
     assert_eq!(header_val(&hdrs_webp, "content-type"), Some("image/webp"));
 
-    let (st_bin, hdrs_bin, body_bin) = http_get_with_headers(
-        addr,
+    let (st_bin, hdrs_bin, body_bin) = oneshot_get(
+        &router,
         "/cache/img?url=https%3A%2F%2Fcdn.example.com%2Fraw.bin",
         &[],
     )
@@ -495,16 +480,14 @@ async fn cache_img_proxy_ssrf_allowlist_caching_and_size_cap() {
 
     // 4. 2 MB cap enforcement -> 413 Payload Too Large and NOT cached
     let cache_count_before = backend.cache_len();
-    let (st_big, _, _) = http_get_with_headers(
-        addr,
+    let (st_big, _, _) = oneshot_get(
+        &router,
         "/cache/img?url=https%3A%2F%2Fcdn.example.com%2Fhuge.png",
         &[],
     )
     .await;
     assert_eq!(st_big, 413);
     assert_eq!(backend.cache_len(), cache_count_before);
-
-    task.abort();
 }
 
 #[tokio::test]
@@ -514,23 +497,18 @@ async fn start_server_forwards_server_config_image_proxy_allowlist() {
     let cached_url = "https://cfg-only.example.net/banner.png";
     backend.seed_cache(&image_cache_key_for_url(cached_url), png_bytes.clone());
 
-    let srv = start_server(
+    let router = build_router_from_config(
         Arc::clone(&backend) as Arc<dyn CoreBackend>,
-        ServerConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        &ServerConfig {
             remote_dist: None,
-            playback_tick_interval: Duration::from_secs(60),
             image_proxy_allowlist: vec!["cfg-only.example.net".to_owned()],
             ..Default::default()
         },
-    )
-    .await
-    .expect("start server");
-    let addr = srv.local_addr();
+    );
 
     // Allowlisted via ServerConfig::image_proxy_allowlist passes validation and hits cache
-    let (st_ok, hdrs_ok, body_ok) = http_get_with_headers(
-        addr,
+    let (st_ok, hdrs_ok, body_ok) = oneshot_get(
+        &router,
         "/cache/img?url=https%3A%2F%2Fcfg-only.example.net%2Fbanner.png",
         &[],
     )
@@ -544,15 +522,13 @@ async fn start_server_forwards_server_config_image_proxy_allowlist() {
     );
 
     // Unlisted host still denied with 403
-    let (st_denied, _, _) = http_get_with_headers(
-        addr,
+    let (st_denied, _, _) = oneshot_get(
+        &router,
         "/cache/img?url=https%3A%2F%2Fnot-in-cfg.example.net%2Fbanner.png",
         &[],
     )
     .await;
     assert_eq!(st_denied, 403);
-
-    srv.shutdown().await;
 }
 
 #[test]
@@ -642,21 +618,13 @@ async fn cache_img_proxy_validates_every_redirect_hop_against_ssrf_and_allowlist
         Arc::clone(&fetcher) as Arc<dyn ImageFetcher>,
     );
 
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .expect("bind test listener");
-    let addr = listener.local_addr().expect("local addr");
-    let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-
     for path in [
         "/cache/img?url=https%3A%2F%2Fcdn.example.com%2Fto-loopback",
         "/cache/img?url=https%3A%2F%2Fcdn.example.com%2Fto-imds",
         "/cache/img?url=https%3A%2F%2Fcdn.example.com%2Fto-http",
         "/cache/img?url=https%3A%2F%2Fcdn.example.com%2Fto-evil",
     ] {
-        let (st, _, _) = http_get_with_headers(addr, path, &[]).await;
+        let (st, _, _) = oneshot_get(&router, path, &[]).await;
         assert_eq!(st, 403, "unsafe redirect must return 403 on {path}");
     }
     let seen = fetcher.seen_urls();
@@ -669,21 +637,21 @@ async fn cache_img_proxy_validates_every_redirect_hop_against_ssrf_and_allowlist
     // Allowlisted cross-host redirect succeeds and caches under original URL
     let count_before_ok = fetcher.count();
     let allow_path = "/cache/img?url=https%3A%2F%2Fcdn.example.com%2Fto-allowlisted";
-    let (st_ok, hdrs_ok, body_ok) = http_get_with_headers(addr, allow_path, &[]).await;
+    let (st_ok, hdrs_ok, body_ok) = oneshot_get(&router, allow_path, &[]).await;
     assert_eq!(st_ok, 200);
     assert_eq!(body_ok, webp_bytes);
     assert_eq!(header_val(&hdrs_ok, "content-type"), Some("image/webp"));
     assert_eq!(fetcher.count(), count_before_ok + 2);
 
     // Repeat request hits cache with zero upstream fetches
-    let (st_cached, _, body_cached) = http_get_with_headers(addr, allow_path, &[]).await;
+    let (st_cached, _, body_cached) = oneshot_get(&router, allow_path, &[]).await;
     assert_eq!(st_cached, 200);
     assert_eq!(body_cached, webp_bytes);
     assert_eq!(fetcher.count(), count_before_ok + 2);
 
     // Relative redirect on allowlisted host succeeds
-    let (st_rel, hdrs_rel, body_rel) = http_get_with_headers(
-        addr,
+    let (st_rel, hdrs_rel, body_rel) = oneshot_get(
+        &router,
         "/cache/img?url=https%3A%2F%2Fcdn.example.com%2Fv1%2Fold.png",
         &[],
     )
@@ -693,19 +661,17 @@ async fn cache_img_proxy_validates_every_redirect_hop_against_ssrf_and_allowlist
     assert_eq!(header_val(&hdrs_rel, "content-type"), Some("image/png"));
 
     // >3 redirects rejected with 502
-    let (st_loop, _, _) = http_get_with_headers(
-        addr,
+    let (st_loop, _, _) = oneshot_get(
+        &router,
         "/cache/img?url=https%3A%2F%2Fcdn.example.com%2Floop1",
         &[],
     )
     .await;
     assert_eq!(st_loop, 502);
-
-    task.abort();
 }
 
 #[tokio::test]
-async fn health_endpoint_includes_extended_telemetry_and_ws_guards_send_text() {
+async fn health_endpoint_includes_extended_telemetry() {
     let backend = Arc::new(ProxyTestBackend::new(
         Vec::new(),
         HealthSnapshot {
@@ -715,22 +681,13 @@ async fn health_endpoint_includes_extended_telemetry_and_ws_guards_send_text() {
             cache_entries: Some(17),
         },
     ));
-
-    let srv = start_server(
+    let router = build_router_from_config(
         Arc::clone(&backend) as Arc<dyn CoreBackend>,
-        ServerConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            remote_dist: None,
-            playback_tick_interval: Duration::from_secs(60),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("start server");
-    let addr = srv.local_addr();
+        &ServerConfig::default(),
+    );
 
     // 1. Populated HealthSnapshot
-    let (st, _, body) = http_get_with_headers(addr, "/health", &[]).await;
+    let (st, _, body) = oneshot_get(&router, "/health", &[]).await;
     assert_eq!(st, 200);
     let json: serde_json::Value = serde_json::from_slice(&body).expect("parse health json");
     assert_eq!(json["status"], "ok");
@@ -747,15 +704,36 @@ async fn health_endpoint_includes_extended_telemetry_and_ws_guards_send_text() {
         uptime_ms: None,
         cache_entries: None,
     };
-    let (st2, _, body2) = http_get_with_headers(addr, "/health", &[]).await;
+    let (st2, _, body2) = oneshot_get(&router, "/health", &[]).await;
     assert_eq!(st2, 200);
     let json2: serde_json::Value = serde_json::from_slice(&body2).expect("parse health json 2");
     assert_eq!(json2["protocolVersion"], 1);
     assert_eq!(json2["castOwner"], "shell");
     assert!(json2.get("uptimeMs").is_none());
     assert!(json2.get("cacheEntries").is_none());
+}
 
-    // 3. WebSocket SEND_TEXT rejects >160 chars & secret patterns without forwarding or echoing
+#[tokio::test]
+async fn ws_guards_send_text_length_and_secrets() {
+    let backend = Arc::new(ProxyTestBackend::new(
+        Vec::new(),
+        HealthSnapshot::default(),
+    ));
+
+    let srv = start_server(
+        Arc::clone(&backend) as Arc<dyn CoreBackend>,
+        ServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            remote_dist: None,
+            playback_tick_interval: Duration::from_secs(60),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start server");
+    let addr = srv.local_addr();
+
+    // WebSocket SEND_TEXT rejects >160 chars & secret patterns without forwarding or echoing
     let ws_url = format!("ws://{addr}/ws");
     let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
     let _welcome = ws.next().await.expect("welcome").expect("welcome ok");
@@ -902,7 +880,7 @@ async fn tc2_tc7_image_proxy_singleflight_cloudflare_normalization_and_negative_
             cache_entries: Some(0),
         },
     ));
-    let fetcher = Arc::new(DelayedImageFetcher::new(Duration::from_millis(60)));
+    let fetcher = Arc::new(DelayedImageFetcher::new(Duration::from_millis(25)));
     let clean_url = "https://cdn.example.com/posters/hero.png";
     let png_bytes = b"\x89PNG\r\n\x1a\nFAKEPNGDATA".to_vec();
     fetcher.insert_ok(clean_url, png_bytes.clone());
@@ -924,12 +902,6 @@ async fn tc2_tc7_image_proxy_singleflight_cloudflare_normalization_and_negative_
         Arc::clone(&fetcher) as Arc<dyn ImageFetcher>,
     );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
     // 1. TC-2 + TC-7: 6 concurrent requests (mixing raw URL and /cdn-cgi/image/ resize variants)
     //    must coalesce into exactly 1 upstream fetch and 1 cache key!
     let mut handles = Vec::new();
@@ -940,8 +912,9 @@ async fn tc2_tc7_image_proxy_singleflight_cloudflare_normalization_and_negative_
             clean_url.to_owned()
         };
         let path = format!("/cache/img?url={raw_url}");
+        let router_clone = app.clone();
         handles.push(tokio::spawn(async move {
-            http_get_with_headers(addr, &path, &[]).await
+            oneshot_get(&router_clone, &path, &[]).await
         }));
     }
     for h in handles {
@@ -963,18 +936,16 @@ async fn tc2_tc7_image_proxy_singleflight_cloudflare_normalization_and_negative_
 
     // 2. TC-7: Failing upstream URL is negatively cached for 30s (no repeated upstream hammering)
     let broken_path = "/cache/img?url=https://cdn.example.com/posters/missing.png";
-    let (s1, _, _) = http_get_with_headers(addr, broken_path, &[]).await;
+    let (s1, _, _) = oneshot_get(&app, broken_path, &[]).await;
     assert_eq!(s1, 502);
     let count_after_first_fail = fetcher.count();
     assert_eq!(count_after_first_fail, 2);
 
-    let (s2, _, _) = http_get_with_headers(addr, broken_path, &[]).await;
+    let (s2, _, _) = oneshot_get(&app, broken_path, &[]).await;
     assert_eq!(s2, 502);
     assert_eq!(
         fetcher.count(),
         count_after_first_fail,
         "second request within 30s must hit negative cache with 0 upstream calls"
     );
-
-    server_task.abort();
 }

@@ -17,7 +17,9 @@ tracing = { workspace = true }
 tvos-protocol = { workspace = true }
 
 [dev-dependencies]
+http-body-util = "0.1"
 tokio-tungstenite = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
 tvos-store = { workspace = true }
 
 [lints]

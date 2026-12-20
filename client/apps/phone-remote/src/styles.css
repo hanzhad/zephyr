@@ -1,37 +1,40 @@
-/* Phone Remote PWA — Option C: Google TV Minimal / Material-Dark
- * Canvas: #0E1117 | Surface: #161B24 | Surface Hover: #202736 | Accent: #A8C7FA
- * Contract: zero nested container borders, tonal surface hierarchy, zero neon cyan.
+/* Phone Remote PWA — Zephyr Spatial Frosted-Glass Companion (390×844)
+ * Matches approved Stitch ZephyrPhoneRemote.html & DESIGN.md
+ * Light daylight sky wash + ~55% translucent frosted glass + backdrop-filter: blur(24px)
  */
 
 .pr-root {
-  --pr-bg: #0e1117;
-  --pr-bg-deep: #0b0d11;
-  --pr-card: #161b24;
-  --pr-card-hover: #202736;
-  --pr-card-glass: #161b24;
-  --pr-pill: #202736;
-  --pr-pill-hover: #2b3446;
-  --pr-overlay: rgba(11, 13, 17, 0.92);
-  --pr-modal-backdrop: rgba(4, 6, 10, 0.88);
-  --pr-accent: #a8c7fa;
-  --pr-accent-soft: rgba(168, 199, 250, 0.161);
-  --pr-accent-surface: #e8f0fe;
-  --pr-progress: #a8c7fa;
-  --pr-gold: #ffc857;
-  --pr-gold-soft: rgba(255, 200, 87, 0.16);
-  --pr-red: #ff3d3d;
-  --pr-red-soft: rgba(255, 61, 61, 0.16);
-  --pr-green: #34d399;
-  --pr-amber: #f59e0b;
-  --pr-text: #f5f7fa;
-  --pr-muted: #9ca4b4;
-  --pr-dim: #6b7485;
-  --pr-text-dark: #0b0d11;
-  --pr-border: rgba(255, 255, 255, 0.122);
-  --pr-track: rgba(255, 255, 255, 0.14);
-  --pr-radius-sm: 10px;
-  --pr-radius-md: 14px;
-  --pr-radius-lg: 20px;
+  --pr-bg: #f9f9ff;
+  --pr-bg-deep: #ebedf8;
+  --pr-card: rgba(255, 255, 255, 0.55);
+  --pr-card-hover: rgba(255, 255, 255, 0.78);
+  --pr-card-glass: rgba(255, 255, 255, 0.55);
+  --pr-glass-focused: rgba(255, 255, 255, 0.9);
+  --pr-glass-solid: #ffffff;
+  --pr-glass-specular: rgba(255, 255, 255, 0.6);
+  --pr-pill: rgba(255, 255, 255, 0.62);
+  --pr-pill-hover: rgba(255, 255, 255, 0.86);
+  --pr-overlay: rgba(249, 249, 255, 0.92);
+  --pr-modal-backdrop: rgba(24, 28, 35, 0.36);
+  --pr-accent: #005ab3;
+  --pr-accent-soft: rgba(0, 90, 179, 0.12);
+  --pr-accent-surface: #ffffff;
+  --pr-progress: #005ab3;
+  --pr-gold: #9a4100;
+  --pr-gold-soft: rgba(154, 65, 0, 0.12);
+  --pr-red: #de3730;
+  --pr-red-soft: #ffdad6;
+  --pr-green: #15803d;
+  --pr-amber: #b45309;
+  --pr-text: #181c23;
+  --pr-muted: #414754;
+  --pr-dim: #717786;
+  --pr-text-dark: #ffffff;
+  --pr-border: rgba(255, 255, 255, 0.6);
+  --pr-track: rgba(192, 198, 214, 0.5);
+  --pr-radius-sm: 8px;
+  --pr-radius-md: 16px;
+  --pr-radius-lg: 24px;
 
   position: relative;
   display: flex;
@@ -41,13 +44,31 @@
   min-height: 100%;
   background: var(--pr-bg);
   color: var(--pr-text);
-  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, sans-serif;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, sans-serif;
   font-size: 14px;
   line-height: 1.35;
   overflow: hidden;
   box-sizing: border-box;
   user-select: none;
   -webkit-tap-highlight-color: transparent;
+}
+
+/* Soft blurred daylight sky & alpine cinema wash */
+.pr-backdrop-wash {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 18% 12%, rgba(166, 196, 253, 0.62) 0%, transparent 52%),
+    radial-gradient(circle at 86% 24%, rgba(221, 226, 243, 0.85) 0%, transparent 48%),
+    radial-gradient(circle at 52% 88%, rgba(166, 196, 253, 0.58) 0%, transparent 58%),
+    linear-gradient(180deg, #f9f9ff 0%, #f1f3fe 46%, #dde6fb 100%);
+}
+
+.pr-root > :not(.pr-backdrop-wash) {
+  position: relative;
+  z-index: 1;
 }
 
 .pr-root *,
@@ -66,52 +87,80 @@
 .pr-safe-top-mask {
   flex: 0 0 auto;
   height: env(safe-area-inset-top, 0px);
-  background: var(--pr-bg);
+  background: transparent;
   z-index: 20;
 }
 
-/* Header Row (compact <= 34px) */
+/* Header Row (<= 14% height): Frosted device/status pill + >=44px Mute, Keyboard, Power */
 .pr-header {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 34px;
-  padding: 4px max(14px, env(safe-area-inset-right, 0px)) 3px max(14px, env(safe-area-inset-left, 0px));
-  background: var(--pr-bg);
+  min-height: 56px;
+  padding: 10px max(16px, env(safe-area-inset-right, 0px)) 6px max(16px, env(safe-area-inset-left, 0px));
+  background: transparent;
   z-index: 15;
 }
 
-.pr-header__title-wrap {
-  display: inline-flex;
+.pr-header__actions {
+  display: flex;
   align-items: center;
-  gap: 7px;
-  min-width: 0;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
-.pr-header__brand {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+.pr-header__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 999px;
+  border: 1px solid var(--pr-glass-specular);
+  background: var(--pr-card);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
   color: var(--pr-text);
-  white-space: nowrap;
+  box-shadow: 0 6px 18px rgba(24, 28, 35, 0.08);
+  cursor: pointer;
+  transition: transform 110ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.pr-header__icon-btn:active {
+  transform: scale(0.95);
+  background: var(--pr-glass-focused);
+}
+
+.pr-header__icon-btn--active {
+  color: var(--pr-accent);
+  background: var(--pr-glass-solid);
+}
+
+.pr-header__icon-btn--power {
+  color: #ba1a1a;
 }
 
 .pr-status-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  max-width: 60%;
-  min-height: 26px;
-  padding: 3px 10px;
+  gap: 8px;
+  min-width: 0;
+  max-width: calc(100% - 156px);
+  min-height: 38px;
+  padding: 6px 14px;
   border-radius: 999px;
   background: var(--pr-card);
-  border: none;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--pr-muted);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid var(--pr-glass-specular);
+  box-shadow: 0 6px 18px rgba(24, 28, 35, 0.08);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pr-text);
 }
 
 /* Vector Icon & Brand Mark Helpers */
@@ -272,7 +321,10 @@
   padding: 14px;
   border-radius: var(--pr-radius-lg);
   background: var(--pr-card);
-  border: none;
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid var(--pr-glass-specular);
+  box-shadow: 0 10px 28px rgba(24, 28, 35, 0.08);
 }
 
 .pr-section__row {
@@ -1058,35 +1110,43 @@
   color: var(--pr-muted);
 }
 
-/* Bottom Dock: Compact Now-Playing Bar + Clean Navigation Bar */
+/* Bottom Dock: Frosted Now Playing & Timeshift Card + Floating Bottom Glass Tab Pill */
 .pr-bottom-dock {
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px max(12px, env(safe-area-inset-right, 0px)) calc(8px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
-  background: linear-gradient(180deg, rgba(14, 17, 23, 0) 0%, #0e1117 24%);
+  gap: 10px;
+  padding: 8px max(16px, env(safe-area-inset-right, 0px)) calc(12px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
+  background: linear-gradient(180deg, rgba(249, 249, 255, 0) 0%, rgba(235, 240, 252, 0.85) 38%);
   z-index: 15;
 }
 
 .pr-nowbar {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 10px;
-  height: 62px;
-  padding: 8px 10px;
+  padding: 12px 14px;
   border-radius: var(--pr-radius-lg);
   background: var(--pr-card);
-  border: none;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid var(--pr-glass-specular);
+  box-shadow: 0 12px 32px rgba(24, 28, 35, 0.1);
   cursor: pointer;
 }
 
+.pr-nowbar__top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
 .pr-nowbar__thumb {
-  flex: 0 0 68px;
-  width: 68px;
-  height: 42px;
-  border-radius: var(--pr-radius-sm);
+  flex: 0 0 44px;
+  width: 44px;
+  height: 36px;
+  border-radius: 10px;
   object-fit: cover;
   background: var(--pr-pill);
 }
@@ -1096,23 +1156,80 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
+}
+
+.pr-nowbar__eyebrow {
+  font-family: 'Red Hat Mono', monospace;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--pr-accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pr-nowbar__title {
-  font-size: 14px;
-  font-weight: 700;
+  font-family: 'Instrument Sans', 'Plus Jakarta Sans', sans-serif;
+  font-size: 15px;
+  font-weight: 600;
   color: var(--pr-text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.pr-nowbar__track {
-  width: 100%;
-  height: 3px;
+.pr-nowbar__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pr-nowbar__pill {
+  height: 32px;
+  padding: 0 10px;
   border-radius: 999px;
-  background: var(--pr-track);
+  border: 1px solid var(--pr-glass-specular);
+  background: rgba(255, 255, 255, 0.78);
+  color: var(--pr-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 100ms ease;
+}
+
+.pr-nowbar__pill:active {
+  transform: scale(0.95);
+}
+
+.pr-nowbar__pill--live {
+  background: #ffffff;
+  color: var(--pr-accent);
+  box-shadow: 0 0 0 1px rgba(0, 90, 179, 0.35);
+}
+
+.pr-nowbar__scrubber {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pr-nowbar__time {
+  font-family: 'Red Hat Mono', monospace;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--pr-muted);
+  flex-shrink: 0;
+}
+
+.pr-nowbar__track {
+  flex: 1 1 auto;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.65);
   overflow: hidden;
 }
 
@@ -1126,15 +1243,17 @@
   flex: 0 0 44px;
   width: 44px;
   height: 44px;
+  min-width: 44px;
   min-height: 44px;
   border-radius: 50%;
-  border: none;
-  background: var(--pr-accent);
-  color: var(--pr-text-dark);
+  border: 1px solid var(--pr-glass-specular);
+  background: rgba(255, 255, 255, 0.88);
+  color: var(--pr-accent);
   font-size: 16px;
   display: flex;
   align-items: center;
   justify-content: center;
+  box-shadow: 0 4px 12px rgba(24, 28, 35, 0.1);
   cursor: pointer;
   transition: transform 100ms ease;
 }
@@ -1147,33 +1266,42 @@
   opacity: 0.38;
 }
 
-/* Clean Bottom Navigation Bar */
+/* Floating Bottom Glass Tab Pill */
 .pr-tabbar {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
-  padding: 2px 0;
+  margin: 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px;
+  border-radius: 999px;
+  background: var(--pr-card);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid var(--pr-glass-specular);
+  box-shadow: 0 12px 28px rgba(24, 28, 35, 0.12);
 }
 
 .pr-tabbar__btn {
-  display: flex;
-  flex-direction: column;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
-  min-height: 48px;
-  padding: 5px 8px;
+  gap: 6px;
+  min-width: 88px;
+  min-height: 44px;
+  padding: 6px 14px;
   border-radius: 999px;
   border: none;
   background: transparent;
   color: var(--pr-muted);
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
 
 .pr-tabbar__btn--active {
-  background: var(--pr-accent-soft);
-  color: var(--pr-accent);
+  background: #ffffff;
+  color: var(--pr-text);
+  box-shadow: 0 2px 10px rgba(24, 28, 35, 0.1);
 }
 
 .pr-tabbar__icon {
@@ -1182,7 +1310,7 @@
 }
 
 .pr-tabbar__label {
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1195,6 +1323,8 @@
   position: absolute;
   inset: 0;
   background: var(--pr-modal-backdrop);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -1211,10 +1341,12 @@
   flex-direction: column;
   gap: 14px;
   padding: 10px 18px calc(18px + env(safe-area-inset-bottom, 0px));
-  border-radius: 24px 24px 0 0;
-  background: var(--pr-card);
-  border: none;
-  box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.55);
+  border-radius: 28px 28px 0 0;
+  background: rgba(249, 249, 255, 0.88);
+  backdrop-filter: blur(28px);
+  -webkit-backdrop-filter: blur(28px);
+  border-top: 1px solid var(--pr-glass-specular);
+  box-shadow: 0 -16px 40px rgba(24, 28, 35, 0.18);
 }
 
 .pr-sheet--tall {
@@ -1226,7 +1358,7 @@
   height: 4px;
   margin: 0 auto 2px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.22);
+  background: rgba(24, 28, 35, 0.2);
 }
 
 .pr-sheet__head {
@@ -1869,11 +2001,13 @@
   inset: 0;
   background: repeating-linear-gradient(
     -45deg,
-    rgba(11, 13, 17, 0.88),
-    rgba(11, 13, 17, 0.88) 12px,
-    rgba(22, 27, 36, 0.92) 12px,
-    rgba(22, 27, 36, 0.92) 24px
+    rgba(241, 243, 254, 0.88),
+    rgba(241, 243, 254, 0.88) 12px,
+    rgba(221, 226, 243, 0.92) 12px,
+    rgba(221, 226, 243, 0.92) 24px
   );
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1891,25 +2025,24 @@
   font-weight: 700;
 }
 
-/* Large Thumb-Friendly Matte Circular D-Pad */
+/* Sculpted Frosted-Glass Capacitive Squircle Touchpad / D-Pad */
 .pr-remote-stage {
   display: flex;
   justify-content: center;
   align-items: center;
-  padding: 2px 0;
+  padding: 4px 0;
 }
 
 .pr-dpad {
   position: relative;
-  width: 204px;
-  height: 204px;
-}
-
-.pr-dpad__svg {
   width: 100%;
-  height: 100%;
-  display: block;
-  filter: drop-shadow(0 8px 20px rgba(0, 0, 0, 0.35));
+  height: 248px;
+  border-radius: 28px;
+  background: var(--pr-card);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid var(--pr-glass-specular);
+  box-shadow: 0 18px 40px rgba(24, 28, 35, 0.12);
 }
 
 .pr-dpad__btn {
@@ -1917,43 +2050,48 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 54px;
-  height: 54px;
+  width: 64px;
+  height: 52px;
   min-width: 44px;
   min-height: 44px;
   border: none;
-  border-radius: 50%;
+  border-radius: 999px;
   background: transparent;
-  color: var(--pr-text);
+  color: var(--pr-muted);
   cursor: pointer;
-  transition: background-color 100ms ease, transform 90ms ease;
+  transition: background-color 110ms ease, transform 90ms ease, color 110ms ease;
 }
 
 .pr-dpad__btn:active {
-  background: var(--pr-pill);
+  background: rgba(255, 255, 255, 0.65);
+  color: var(--pr-accent);
 }
 
 .pr-dpad__btn--up {
-  top: 6px;
+  top: 10px;
   left: 50%;
   transform: translateX(-50%);
 }
 
 .pr-dpad__btn--down {
-  bottom: 6px;
+  bottom: 10px;
   left: 50%;
   transform: translateX(-50%);
 }
 
 .pr-dpad__btn--left {
-  left: 6px;
+  left: 10px;
   top: 50%;
+  width: 52px;
+  height: 64px;
   transform: translateY(-50%);
 }
 
 .pr-dpad__btn--right {
-  right: 6px;
+  right: 10px;
   top: 50%;
+  width: 52px;
+  height: 64px;
   transform: translateY(-50%);
 }
 
@@ -1961,27 +2099,28 @@
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 76px;
-  height: 76px;
+  width: 80px;
+  height: 80px;
   min-width: 48px;
   min-height: 48px;
   transform: translate(-50%, -50%);
   border-radius: 50%;
-  border: none;
-  background: transparent;
-  color: var(--pr-accent-surface);
-  font-size: 15px;
+  border: 1px solid #ffffff;
+  background: #ffffff;
+  color: var(--pr-text);
+  font-size: 16px;
   font-weight: 700;
+  box-shadow: 0 12px 28px rgba(24, 28, 35, 0.14);
   cursor: pointer;
   transition: background-color 100ms ease, transform 90ms ease;
 }
 
 .pr-dpad__ok:active {
-  background: var(--pr-accent-soft);
+  background: #f1f3fe;
   transform: translate(-50%, -50%) scale(0.95);
 }
 
-/* Large Matte Rounded Touchpad (0x01) */
+/* Sculpted Frosted-Glass Capacitive Touchpad (0x01) */
 .pr-touchpad-wrap {
   width: 100%;
   display: flex;
@@ -1991,10 +2130,13 @@
 
 .pr-touchpad {
   width: 100%;
-  height: 204px;
-  border-radius: 22px;
+  height: 248px;
+  border-radius: 28px;
   background: var(--pr-card);
-  border: none;
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid var(--pr-glass-specular);
+  box-shadow: 0 18px 40px rgba(24, 28, 35, 0.12);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2004,13 +2146,14 @@
 }
 
 .pr-touchpad:active {
-  background: var(--pr-pill);
+  background: var(--pr-card-hover);
   cursor: grabbing;
 }
 
 .pr-touchpad__hint {
-  font-size: 12px;
-  color: var(--pr-dim);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pr-muted);
   pointer-events: none;
 }
 
@@ -2035,25 +2178,28 @@
 .pr-remote-keys {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
+  gap: 8px;
 }
 
 .pr-remote-vol {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
+  gap: 8px;
 }
 
 .pr-key-btn {
   min-width: 44px;
-  min-height: 44px;
-  padding: 5px 8px;
-  border-radius: var(--pr-radius-md);
-  border: none;
+  min-height: 48px;
+  padding: 6px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--pr-glass-specular);
   background: var(--pr-card);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
   color: var(--pr-text);
   font-size: 12px;
   font-weight: 600;
+  box-shadow: 0 6px 18px rgba(24, 28, 35, 0.08);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -2064,8 +2210,8 @@
 }
 
 .pr-key-btn:active {
-  transform: scale(0.96);
-  background: var(--pr-pill);
+  transform: scale(0.95);
+  background: var(--pr-glass-focused);
 }
 
 .pr-key-btn:disabled {
@@ -2075,8 +2221,9 @@
 
 .pr-key-btn--stacked {
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   padding: 6px 4px;
+  border-radius: 20px;
 }
 
 .pr-key-btn__icon {
@@ -2091,7 +2238,7 @@
 }
 
 .pr-key-btn--active {
-  background: var(--pr-accent-soft);
+  background: rgba(255, 255, 255, 0.88);
   color: var(--pr-accent);
   font-weight: 700;
 }
@@ -2123,6 +2270,9 @@
   flex-direction: column;
   border-radius: 16px;
   background: var(--pr-card);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid var(--pr-glass-specular);
   overflow: hidden;
 }
 
@@ -2135,7 +2285,7 @@
   padding: 10px 14px;
   background: transparent;
   color: var(--pr-text);
-  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 -1px 0 rgba(24, 28, 35, 0.08);
 }
 
 .pr-settings-row:last-child {

@@ -187,14 +187,23 @@ fn headless_egl_femtovg_renders_1080p_fbo_and_captures_640x360_0x02_jpeg() {
     );
 }
 
+fn tv_shell_bundle_path() -> PathBuf {
+    let client_dir = std::env::var_os("ZEPHYR_CLIENT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../client"));
+    client_dir.join("apps/tv-shell/dist/tv-shell.js")
+}
+
 #[test]
 fn scene_engine_renders_real_tv_shell_and_produces_preview_frame() {
-    let linux_path = PathBuf::from("/mnt/c/Users/hanzh/teamwork_projects/tvos-client/apps/tv-shell/dist/tv-shell.js");
-    let bundle_path = if linux_path.exists() {
-        linux_path
-    } else {
-        PathBuf::from(r"C:\Users\hanzh\teamwork_projects\tvos-client\apps\tv-shell\dist\tv-shell.js")
-    };
+    let bundle_path = tv_shell_bundle_path();
+    if !bundle_path.exists() {
+        eprintln!(
+            "SKIP scene_engine_renders_real_tv_shell_and_produces_preview_frame: optional built artifact missing at {} (build @tvos/tv-shell or set ZEPHYR_CLIENT_DIR)",
+            bundle_path.display()
+        );
+        return;
+    }
 
     let mut engine = SceneEngine::new(None).expect("create SceneEngine");
     engine

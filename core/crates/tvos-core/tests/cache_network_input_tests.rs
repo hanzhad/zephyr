@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -59,9 +59,32 @@ fn current_unix_s() -> i64 {
         .as_secs() as i64
 }
 
+async fn recv_event_until<F>(
+    rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> bool
+where
+    F: FnMut(CoreEvent) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if pred(ev) {
+                    return true;
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => return false,
+        }
+    }
+}
+
 struct ControlledSweetClient {
     base: MockSweetClient,
-    delay: Duration,
+    yield_on_call: bool,
+    gate: Option<Arc<(Mutex<bool>, Condvar)>>,
     calls_by_method: Mutex<HashMap<String, usize>>,
     movie_version: AtomicUsize,
 }
@@ -70,9 +93,28 @@ impl ControlledSweetClient {
     fn new(delay: Duration) -> Self {
         Self {
             base: MockSweetClient::with_default_fixtures(),
-            delay,
+            yield_on_call: !delay.is_zero(),
+            gate: None,
             calls_by_method: Mutex::new(HashMap::new()),
             movie_version: AtomicUsize::new(1),
+        }
+    }
+
+    fn with_gate() -> Self {
+        Self {
+            base: MockSweetClient::with_default_fixtures(),
+            yield_on_call: false,
+            gate: Some(Arc::new((Mutex::new(false), Condvar::new()))),
+            calls_by_method: Mutex::new(HashMap::new()),
+            movie_version: AtomicUsize::new(1),
+        }
+    }
+
+    fn release_gate(&self) {
+        if let Some(gate) = &self.gate {
+            let (lock, cvar) = &**gate;
+            *lock.lock().expect("gate lock") = true;
+            cvar.notify_all();
         }
     }
 
@@ -108,8 +150,14 @@ impl SweetHttpClient for ControlledSweetClient {
             .entry(method.to_owned())
             .or_insert(0) += 1;
 
-        if !self.delay.is_zero() {
-            std::thread::sleep(self.delay);
+        if let Some(gate) = &self.gate {
+            let (lock, cvar) = &**gate;
+            let guard = lock.lock().expect("gate lock");
+            let _ = cvar
+                .wait_timeout_while(guard, Duration::from_secs(5), |released| !*released)
+                .expect("gate wait");
+        } else if self.yield_on_call {
+            std::thread::yield_now();
         }
 
         if method == "MovieService/GetConfiguration.json" {
@@ -134,33 +182,49 @@ impl SweetHttpClient for ControlledSweetClient {
             }));
         }
 
-        if method == "TvService/GetChannels.json"
-            && let Some(channels) = body.get("channels").and_then(Value::as_array)
-            && let Some(cid) = channels.first().and_then(Value::as_i64)
-        {
-            let moment = body
-                .get("epg_current_time")
-                .and_then(Value::as_i64)
-                .unwrap_or_else(current_unix_s);
-            let ver = self.movie_version.load(Ordering::SeqCst);
-            return Ok(json!({
-                "status": "OK",
-                "list": [{
-                    "id": cid,
-                    "name": format!("Channel {cid}"),
+        if method == "TvService/GetChannels.json" {
+            if let Some(channels) = body.get("channels").and_then(Value::as_array)
+                && let Some(cid) = channels.first().and_then(Value::as_i64)
+            {
+                let moment = body
+                    .get("epg_current_time")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(current_unix_s);
+                let ver = self.movie_version.load(Ordering::SeqCst);
+                return Ok(json!({
+                    "status": "OK",
+                    "list": [{
+                        "id": cid,
+                        "name": format!("Channel {cid}"),
+                        "catchup": true,
+                        "catchup_duration": 7,
+                        "available": true,
+                        "epg": [{
+                            "id": 88000 + ver as i64,
+                            "text": format!("Премьера. Дневная программа v{ver}"),
+                            "description": format!("Описание программы v{ver}"),
+                            "time_start": moment - 1800,
+                            "time_stop": moment + 1800,
+                            "available": true
+                        }]
+                    }]
+                }));
+            }
+            // Full channel-list sync (e.g. Tier-2 startup warmup) must keep channel 1001
+            // present so `upsert_channels_with_locale` never prunes tc6's channel 1001 EPG.
+            let mut reply = self.base.post_json(method, body, lang)?;
+            if let Some(list) = reply.get_mut("list").and_then(Value::as_array_mut) {
+                list.push(json!({
+                    "id": 1001,
+                    "name": "Channel 1001",
+                    "number": 99,
                     "catchup": true,
                     "catchup_duration": 7,
                     "available": true,
-                    "epg": [{
-                        "id": 88000 + ver as i64,
-                        "text": format!("Премьера. Дневная программа v{ver}"),
-                        "description": format!("Описание программы v{ver}"),
-                        "time_start": moment - 1800,
-                        "time_stop": moment + 1800,
-                        "available": true
-                    }]
-                }]
-            }));
+                    "epg": []
+                }));
+            }
+            return Ok(reply);
         }
 
         let mut resp = self.base.post_json(method, body, lang)?;
@@ -384,7 +448,7 @@ fn tc2_singleflight_coalescing_catalog_config_vod_and_epg() {
 
 #[tokio::test]
 async fn tc3_non_blocking_key_input_under_slow_network_over_ws() {
-    let slow_client = Arc::new(ControlledSweetClient::new(Duration::from_millis(500)));
+    let slow_client = Arc::new(ControlledSweetClient::with_gate());
     let runtime = CoreRuntime::new_with_clients(
         CoreConfig {
             headless: true,
@@ -411,11 +475,10 @@ async fn tc3_non_blocking_key_input_under_slow_network_over_ws() {
     let url = format!("ws://{}/ws", srv.local_addr());
     let (mut ws, _) = connect_async(&url).await.expect("connect ws");
 
-    // Drain initial connect burst briefly
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(5), ws.next()).await {}
+    // Drain initial connect burst
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(10), ws.next()).await {}
 
-    // Fire slow network commands (500ms mock latency each)
+    // Fire gated network commands (blocked on Condvar until release_gate())
     ws.send(Message::Text(
         json!({
             "type": "LOAD_VOD_DETAIL",
@@ -442,8 +505,7 @@ async fn tc3_non_blocking_key_input_under_slow_network_over_ws() {
     .await
     .expect("send LOAD_CATALOG");
 
-    // Immediately send 3 KEY_INPUT commands and measure round-trip latency
-    let t_start = Instant::now();
+    // Immediately send 3 KEY_INPUT commands while the network commands remain blocked on the gate
     for key in [NavigationKey::Right, NavigationKey::Down, NavigationKey::Ok] {
         ws.send(Message::Text(
             json!({
@@ -460,9 +522,9 @@ async fn tc3_non_blocking_key_input_under_slow_network_over_ws() {
 
     let mut key_echoes = 0usize;
     while key_echoes < 3 {
-        let msg = tokio::time::timeout(Duration::from_millis(250), ws.next())
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
             .await
-            .expect("KEY_INPUT must not be blocked by 500ms network commands")
+            .expect("KEY_INPUT must not be blocked by gated network commands")
             .expect("ws stream open")
             .expect("ws frame ok");
         if let Message::Text(txt) = msg
@@ -472,11 +534,10 @@ async fn tc3_non_blocking_key_input_under_slow_network_over_ws() {
             key_echoes += 1;
         }
     }
-    let elapsed = t_start.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(250),
-        "all 3 KEY_INPUT commands must complete well before 500ms network RTT, took {elapsed:?}"
-    );
+    assert_eq!(key_echoes, 3);
+
+    // Release blocked network workers before shutdown
+    slow_client.release_gate();
 
     srv.shutdown().await;
     runtime.shutdown().await;
@@ -515,35 +576,30 @@ async fn tc4_async_catalog_and_swr_push_emit_correlation_and_freshness() {
         })
         .await;
 
-    let mut saw_miss_slice = false;
-    for _ in 0..80 {
-        while let Ok(ev) = rx.try_recv() {
-            if let CoreEvent::CatalogSlice {
-                section,
-                request_id,
-                filter,
-                sort,
-                stale,
-                revalidating,
-                fetched_at_ms,
-                ..
-            } = ev
-                && section == "movies"
-                && request_id == Some(99)
-            {
-                assert_eq!(filter.as_deref(), Some("10"));
-                assert_eq!(sort.as_deref(), Some("newest"));
-                assert_eq!(stale, Some(false));
-                assert_eq!(revalidating, Some(false));
-                assert!(fetched_at_ms.is_some());
-                saw_miss_slice = true;
-            }
+    let saw_miss_slice = recv_event_until(&mut rx, Duration::from_secs(2), |ev| {
+        if let CoreEvent::CatalogSlice {
+            section,
+            request_id,
+            filter,
+            sort,
+            stale,
+            revalidating,
+            fetched_at_ms,
+            ..
+        } = ev
+            && section == "movies"
+            && request_id == Some(99)
+        {
+            assert_eq!(filter.as_deref(), Some("10"));
+            assert_eq!(sort.as_deref(), Some("newest"));
+            assert_eq!(stale, Some(false));
+            assert_eq!(revalidating, Some(false));
+            assert!(fetched_at_ms.is_some());
+            return true;
         }
-        if saw_miss_slice {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+        false
+    })
+    .await;
     assert!(saw_miss_slice, "expected async CatalogSlice with requestId=99");
 
     // 2. Seed a stale entry in SweetStore and verify CoreRuntime serves stale immediately
@@ -580,32 +636,28 @@ async fn tc4_async_catalog_and_swr_push_emit_correlation_and_freshness() {
 
     let mut saw_stale = false;
     let mut saw_pushed_fresh = false;
-    for _ in 0..80 {
-        while let Ok(ev) = rx.try_recv() {
-            if let CoreEvent::CatalogSlice {
-                section,
-                request_id,
-                stale,
-                revalidating,
-                ..
-            } = ev
-                && section == "series"
+    let _ = recv_event_until(&mut rx, Duration::from_secs(2), |ev| {
+        if let CoreEvent::CatalogSlice {
+            section,
+            request_id,
+            stale,
+            revalidating,
+            ..
+        } = ev
+            && section == "series"
+        {
+            if request_id == Some(100) && stale == Some(true) && revalidating == Some(true) {
+                saw_stale = true;
+            } else if request_id.is_none()
+                && stale == Some(false)
+                && revalidating == Some(false)
             {
-                if request_id == Some(100) && stale == Some(true) && revalidating == Some(true) {
-                    saw_stale = true;
-                } else if request_id.is_none()
-                    && stale == Some(false)
-                    && revalidating == Some(false)
-                {
-                    saw_pushed_fresh = true;
-                }
+                saw_pushed_fresh = true;
             }
         }
-        if saw_stale && saw_pushed_fresh {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+        saw_stale && saw_pushed_fresh
+    })
+    .await;
     assert!(saw_stale, "expected immediate stale CatalogSlice (requestId=100)");
     assert!(
         saw_pushed_fresh,
@@ -763,28 +815,21 @@ async fn tc6_epg_full_day_coverage_subtitle_and_live_ttl() {
 
     // Must NOT treat the single midnight-spanning programme as full-day coverage:
     // must backfill today and preserve description as subtitle!
-    let mut saw_backfilled_with_subtitle = false;
-    for _ in 0..80 {
-        while let Ok(ev) = rx.try_recv() {
-            if let CoreEvent::EpgSlice {
+    let saw_backfilled_with_subtitle = recv_event_until(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            CoreEvent::EpgSlice {
                 channel_id,
                 programs,
                 stale: Some(false),
                 ..
-            } = ev
-                && channel_id == "1001"
+            } if channel_id == "1001"
                 && programs
                     .iter()
                     .any(|p| p.id == "88001" && p.subtitle.as_deref() == Some("Описание программы v1"))
-            {
-                saw_backfilled_with_subtitle = true;
-            }
-        }
-        if saw_backfilled_with_subtitle {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        )
+    })
+    .await;
     assert!(
         saw_backfilled_with_subtitle,
         "midnight-spanning programme must not suppress day backfill, and subtitle must be preserved"
@@ -807,25 +852,17 @@ async fn tc6_epg_full_day_coverage_subtitle_and_live_ttl() {
         })
         .await;
 
-    let mut saw_v2 = false;
-    for _ in 0..80 {
-        while let Ok(ev) = rx.try_recv() {
-            if let CoreEvent::EpgSlice {
+    let saw_v2 = recv_event_until(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            CoreEvent::EpgSlice {
                 channel_id,
                 programs,
                 ..
-            } = ev
-                && channel_id == "1001"
-                && programs.iter().any(|p| p.id == "88002")
-            {
-                saw_v2 = true;
-            }
-        }
-        if saw_v2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+            } if channel_id == "1001" && programs.iter().any(|p| p.id == "88002")
+        )
+    })
+    .await;
     assert!(saw_v2, "stale live EPG (>180s) must revalidate and emit fresh v2 programmes");
 
     runtime.shutdown().await;
@@ -859,7 +896,7 @@ impl YouTubeApiClient for CountingYtClient {
     ) -> Result<YouTubePageResponse, YouTubeClientError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if !self.delay.is_zero() {
-            std::thread::sleep(self.delay);
+            std::thread::yield_now();
         }
         self.inner.execute(req, account)
     }

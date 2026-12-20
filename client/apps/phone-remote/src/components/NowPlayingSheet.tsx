@@ -430,7 +430,7 @@ export const NowPlayingSheet: React.FC<NowPlayingSheetProps> = ({
 
   return (
     <>
-      {/* Compact 64px Now-Playing Bar */}
+      {/* Compact Frosted Now Playing & Timeshift Card */}
       <div
         className="pr-nowbar"
         role="button"
@@ -445,37 +445,84 @@ export const NowPlayingSheet: React.FC<NowPlayingSheetProps> = ({
           }
         }}
       >
-        <img
-          className="pr-nowbar__thumb"
-          src={posterSrc}
-          alt={titleText}
-          onError={handleArtError}
-        />
-        <div className="pr-nowbar__body">
-          <div className="pr-nowbar__title">{titleText}</div>
+        <div className="pr-nowbar__top">
+          <img
+            className="pr-nowbar__thumb"
+            src={posterSrc}
+            alt={titleText}
+            onError={handleArtError}
+          />
+          <div className="pr-nowbar__body">
+            <div className="pr-nowbar__eyebrow">
+              {!isIdle && !isVod
+                ? `Now Playing · ${lagMs > 3000 ? lagText : t(locale, 'player.modeLive')}`
+                : isVod
+                  ? sourceLabel
+                  : t(locale, 'player.statusIdle')}
+            </div>
+            <div className="pr-nowbar__title">{titleText}</div>
+          </div>
+
+          <div className="pr-nowbar__actions">
+            {isSeekable && (
+              <button
+                type="button"
+                className="pr-nowbar__pill"
+                data-testid="compact-seek-back"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  queueCoalescedJump(jumpMinusDelta);
+                }}
+              >
+                {jumpMinusLabel}
+              </button>
+            )}
+            {!isIdle && !isVod && (
+              <button
+                type="button"
+                className="pr-nowbar__pill pr-nowbar__pill--live"
+                data-testid="compact-go-live"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  clearCoalesce();
+                  onSendCommand({
+                    type: 'SEEK_TO',
+                    targetMs: Math.round(Date.now()),
+                  });
+                }}
+              >
+                {t(locale, 'player.modeLive')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="pr-nowbar__playbtn"
+              data-testid="compact-play-pause"
+              disabled={isIdle}
+              aria-label={
+                player.paused ? t(locale, 'player.play') : t(locale, 'player.pause')
+              }
+              onClick={(e) => {
+                e.stopPropagation();
+                flushCoalescedSeek();
+                onSendCommand({ type: 'SET_PAUSED', paused: !player.paused });
+              }}
+            >
+              <SvgIcon name={player.paused || isIdle ? 'play' : 'pause'} size={18} />
+            </button>
+          </div>
+        </div>
+
+        <div className="pr-nowbar__scrubber">
+          <span className="pr-nowbar__time">{startLabel}</span>
           <div className="pr-nowbar__track">
             <div
               className="pr-nowbar__fill"
               style={{ width: `${Math.round(compactProgress * 100)}%` }}
             />
           </div>
+          <span className="pr-nowbar__time">{endLabel}</span>
         </div>
-        <button
-          type="button"
-          className="pr-nowbar__playbtn"
-          data-testid="compact-play-pause"
-          disabled={isIdle}
-          aria-label={
-            player.paused ? t(locale, 'player.play') : t(locale, 'player.pause')
-          }
-          onClick={(e) => {
-            e.stopPropagation();
-            flushCoalescedSeek();
-            onSendCommand({ type: 'SET_PAUSED', paused: !player.paused });
-          }}
-        >
-          <SvgIcon name={player.paused || isIdle ? 'play' : 'pause'} size={18} />
-        </button>
       </div>
 
       {/* Full Now-Playing Drawer Sheet */}

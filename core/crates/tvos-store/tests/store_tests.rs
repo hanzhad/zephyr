@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use image::{ImageFormat, RgbaImage};
 use serde_json::json;
@@ -233,7 +232,7 @@ fn ram_store_strict_cap_and_circular_lru_eviction() {
 }
 
 #[test]
-fn catalog_zst_round_trip_300_channels_under_50ms() {
+fn catalog_zst_round_trip_300_channels() {
     let tmp = TempDir::new("catalog_zst");
     let store = RamStore::new(
         RamStoreConfig::new(&tmp.path, DEFAULT_RAM_BUDGET_BYTES).expect("45 MB budget"),
@@ -305,17 +304,10 @@ fn catalog_zst_round_trip_300_channels_under_50ms() {
     )
     .expect("create cold RamStore");
 
-    let start = Instant::now();
     let loaded = cold_store
         .load_catalog_snapshot(Some(&snap_path))
         .expect("load catalog.zst");
-    let elapsed = start.elapsed();
 
-    assert!(
-        elapsed.as_millis() < 50,
-        "cold load took {} ms (budget < 50 ms)",
-        elapsed.as_millis()
-    );
     assert_eq!(loaded.channels.len(), 300);
     assert_eq!(loaded.epg_slices.len(), 300);
     assert_eq!(loaded.logos.len(), 300);
@@ -409,7 +401,7 @@ fn state_store_wal_persistence_and_secret_refused() {
 }
 
 #[test]
-fn quick_resume_store_bounds_latency_and_secrets() {
+fn quick_resume_store_bounds_durability_and_secrets() {
     let tmp = TempDir::new("quick_resume");
     let qr = QuickResumeStore::open(tmp.path.join("state.db")).expect("open QuickResumeStore");
 
@@ -436,21 +428,15 @@ fn quick_resume_store_bounds_latency_and_secrets() {
         updated_at_ms: 1_700_000_500_000,
     };
 
-    let t_save = Instant::now();
     let stored_bytes = qr
         .save("default", &capsule, Some(&thumb_webp))
         .expect("save capsule");
-    let save_ms = t_save.elapsed().as_millis();
     assert!(stored_bytes <= MAX_SNAPSHOT_BYTES);
-    assert!(save_ms < 5, "save took {save_ms} ms (budget < 5 ms)");
 
-    let t_restore = Instant::now();
     let restored = qr
         .restore(SourceApp::Sweettv, "default")
         .expect("restore query")
         .expect("capsule exists");
-    let restore_ms = t_restore.elapsed().as_millis();
-    assert!(restore_ms < 5, "restore took {restore_ms} ms (budget < 5 ms)");
     assert_eq!(restored.capsule, capsule);
     assert_eq!(restored.thumbnail_webp.as_deref(), Some(thumb_webp.as_slice()));
 

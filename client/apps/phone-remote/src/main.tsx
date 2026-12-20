@@ -15,6 +15,13 @@ const baseHttpUrl = options.host
   ? `${window.location.protocol === 'https:' ? 'https:' : 'http:'}//${options.host}`
   : undefined;
 
+const params = new URLSearchParams(window.location.search);
+const tabParam = params.get('tab');
+const initialTab =
+  tabParam === 'remote' || tabParam === 'watch' || tabParam === 'settings'
+    ? tabParam
+    : undefined;
+
 const container = document.getElementById('root');
 if (container) {
   createRoot(container).render(
@@ -23,15 +30,27 @@ if (container) {
         style={{
           width: '100vw',
           height: '100dvh',
-          background: '#121620',
+          background: '#F9F9FF',
           overflow: 'hidden',
+          display: 'flex',
+          justifyContent: 'center',
         }}
       >
-        <PhoneRemoteApp
-          transport={transport}
-          initialLocale={options.lang}
-          baseHttpUrl={baseHttpUrl}
-        />
+        <div
+          style={{
+            width: '100%',
+            maxWidth: 430,
+            height: '100%',
+            overflow: 'hidden',
+          }}
+        >
+          <PhoneRemoteApp
+            transport={transport}
+            initialLocale={options.lang}
+            baseHttpUrl={baseHttpUrl}
+            initialTab={initialTab}
+          />
+        </div>
       </div>
     </React.StrictMode>
   );

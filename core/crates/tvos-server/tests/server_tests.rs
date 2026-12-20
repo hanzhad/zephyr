@@ -4,19 +4,24 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Router;
+use axum::body::Body;
+use axum::http::Request;
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use http_body_util::BodyExt;
 use tokio::sync::broadcast;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
 use tvos_protocol::{
     AbrCap, AudioOutput, CastOwner, CastStateSnapshot, CecPowerState, ChannelSummary, ClientCommand,
     CommandErrorCode, CoreEvent, EpgProgram, LocaleCode, NavigationKey, NetworkKind,
     PlaybackMode, PlayerSnapshot, PreviewFrame, SystemStateSnapshot, TouchDeltaFrame,
     decode_preview_frame, encode_touch_delta,
 };
-use tvos_server::{BoxFuture, CoreBackend, HealthSnapshot, ServerConfig, start_server};
+use tvos_server::{
+    BoxFuture, CoreBackend, HealthSnapshot, ServerConfig, build_router, start_server,
+};
 use tvos_store::{RamStore, RamStoreConfig};
 
 struct MockBackend {
@@ -191,36 +196,35 @@ impl CoreBackend for MockBackend {
     }
 }
 
-async fn http_get(addr: SocketAddr, path: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
-    let mut stream = TcpStream::connect(addr).await.expect("connect tcp");
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await.expect("write req");
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.expect("read resp");
-
-    let split_idx = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("http header separator");
-    let head = String::from_utf8_lossy(&buf[..split_idx]);
-    let body = buf[split_idx + 4..].to_vec();
-
-    let mut lines = head.lines();
-    let status_line = lines.next().expect("status line");
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .expect("status code")
-        .parse()
-        .expect("numeric status");
-
-    let headers = lines
-        .filter_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+async fn oneshot_get(router: &Router, path: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .body(Body::empty())
+        .expect("build request");
+    let resp = router
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("oneshot response");
+    let status = resp.status().as_u16();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().unwrap_or_default().to_owned(),
+            )
         })
         .collect();
-
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
     (status, headers, body)
 }
 
@@ -231,13 +235,20 @@ fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
         .map(|(_, v)| v.as_str())
 }
 
-fn remote_dist_path() -> PathBuf {
-    let linux = PathBuf::from("/mnt/c/Users/hanzh/teamwork_projects/tvos-client/apps/phone-remote/dist");
-    if linux.exists() {
-        linux
-    } else {
-        PathBuf::from(r"C:\Users\hanzh\teamwork_projects\tvos-client\apps\phone-remote\dist")
-    }
+fn create_remote_dist_fixture(base: &std::path::Path) -> PathBuf {
+    let dist = base.join("remote-dist");
+    std::fs::create_dir_all(&dist).expect("create remote dist fixture dir");
+    std::fs::write(
+        dist.join("index.html"),
+        b"<!doctype html><html><body>Phone Remote</body></html>",
+    )
+    .expect("write index.html");
+    std::fs::write(
+        dist.join("sw.js"),
+        b"self.addEventListener('fetch', () => {});",
+    )
+    .expect("write sw.js");
+    dist
 }
 
 #[tokio::test]
@@ -245,24 +256,11 @@ async fn http_endpoints_and_static_headers_work() {
     let tmp = std::env::temp_dir().join(format!("tvos-server-http-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let backend = Arc::new(MockBackend::new(tmp.clone()));
-    let dist = remote_dist_path();
-
-    let srv = start_server(
-        backend,
-        ServerConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            remote_dist: Some(dist.clone()),
-            playback_tick_interval: Duration::from_secs(60),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("start server");
-
-    let addr = srv.local_addr();
+    let dist = create_remote_dist_fixture(&tmp);
+    let router = build_router(backend, Some(dist));
 
     // 1. GET /health
-    let (status, headers, body) = http_get(addr, "/health").await;
+    let (status, headers, body) = oneshot_get(&router, "/health").await;
     assert_eq!(status, 200);
     assert_eq!(header_val(&headers, "access-control-allow-origin"), Some("*"));
     let health_json: serde_json::Value = serde_json::from_slice(&body).expect("health json");
@@ -272,14 +270,14 @@ async fn http_endpoints_and_static_headers_work() {
     assert!(health_json["rssBytes"].is_u64());
 
     // 2. GET /cache/logo/ch_stb -> WebP from RamStore
-    let (status, headers, body) = http_get(addr, "/cache/logo/ch_stb").await;
+    let (status, headers, body) = oneshot_get(&router, "/cache/logo/ch_stb").await;
     assert_eq!(status, 200);
     assert_eq!(header_val(&headers, "content-type"), Some("image/webp"));
     assert_eq!(header_val(&headers, "access-control-allow-origin"), Some("*"));
     assert_eq!(&body[..4], b"RIFF");
 
     // 3. GET /cache/poster/uncached_item -> deterministic SVG placeholder
-    let (status, headers, body) = http_get(addr, "/cache/poster/uncached_item").await;
+    let (status, headers, body) = oneshot_get(&router, "/cache/poster/uncached_item").await;
     assert_eq!(status, 200);
     assert_eq!(
         header_val(&headers, "content-type"),
@@ -289,21 +287,18 @@ async fn http_endpoints_and_static_headers_work() {
     let svg_str = String::from_utf8(body).expect("svg utf8");
     assert!(svg_str.contains("<svg") && svg_str.contains("UNCACHED"));
 
-    // 4. GET / and /sw.js from phone-remote/dist
-    if dist.exists() {
-        let (status, headers, body) = http_get(addr, "/").await;
-        assert_eq!(status, 200);
-        let html = String::from_utf8_lossy(&body);
-        assert!(html.contains("<html") || html.contains("<!doctype") || html.contains("<!DOCTYPE"));
-        assert_eq!(header_val(&headers, "access-control-allow-origin"), Some("*"));
+    // 4. GET / and /sw.js from deterministic fixture dist (never silently skipped)
+    let (status, headers, body) = oneshot_get(&router, "/").await;
+    assert_eq!(status, 200);
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("<html") || html.contains("<!doctype") || html.contains("<!DOCTYPE"));
+    assert_eq!(header_val(&headers, "access-control-allow-origin"), Some("*"));
 
-        let (sw_status, sw_headers, _) = http_get(addr, "/sw.js").await;
-        assert_eq!(sw_status, 200);
-        assert_eq!(header_val(&sw_headers, "cache-control"), Some("no-cache"));
-        assert_eq!(header_val(&sw_headers, "access-control-allow-origin"), Some("*"));
-    }
+    let (sw_status, sw_headers, _) = oneshot_get(&router, "/sw.js").await;
+    assert_eq!(sw_status, 200);
+    assert_eq!(header_val(&sw_headers, "cache-control"), Some("no-cache"));
+    assert_eq!(header_val(&sw_headers, "access-control-allow-origin"), Some("*"));
 
-    srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -427,7 +422,7 @@ async fn ws_connect_invalid_speed_preserves_txid_and_preview_is_per_client() {
     assert_eq!(frame.jpeg, vec![0xFF, 0xD8, 0xFF, 0xD9]);
 
     // Client B must NOT receive any 0x02 binary preview frame
-    let b_poll = tokio::time::timeout(Duration::from_millis(250), ws_b.next()).await;
+    let b_poll = tokio::time::timeout(Duration::from_millis(80), ws_b.next()).await;
     assert!(b_poll.is_err(), "Client B should not receive preview frames");
 
     // Disable preview on Client A and send 0x01 TOUCH_DELTA tap
@@ -438,7 +433,7 @@ async fn ws_connect_invalid_speed_preserves_txid_and_preview_is_per_client() {
     .expect("disable preview");
     // Drain any in-flight 0x02 binary preview frames queued before disable took effect.
     while let Ok(Some(Ok(Message::Binary(_)))) =
-        tokio::time::timeout(Duration::from_millis(40), ws_a.next()).await
+        tokio::time::timeout(Duration::from_millis(25), ws_a.next()).await
     {}
 
     let tap = encode_touch_delta(&TouchDeltaFrame {
@@ -454,12 +449,12 @@ async fn ws_connect_invalid_speed_preserves_txid_and_preview_is_per_client() {
         .expect("send 0x01 tap");
 
     // Verify handle_touch_delta received NavigationKey::Ok and NO KEY_INPUT echo was sent on /ws
-    let a_msg = tokio::time::timeout(Duration::from_millis(150), ws_a.next()).await;
+    let a_msg = tokio::time::timeout(Duration::from_millis(50), ws_a.next()).await;
     assert!(
         a_msg.is_err(),
         "ws_a must not receive KEY_INPUT echo from 0x01 TOUCH_DELTA, got {a_msg:?}"
     );
-    let b_msg = tokio::time::timeout(Duration::from_millis(150), ws_b.next()).await;
+    let b_msg = tokio::time::timeout(Duration::from_millis(50), ws_b.next()).await;
     assert!(
         b_msg.is_err(),
         "ws_b must not receive KEY_INPUT echo from 0x01 TOUCH_DELTA, got {b_msg:?}"

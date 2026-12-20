@@ -5,17 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   MockCoreEngine,
   WebSocketTransport,
-  parseTransportOptions,
   type WebSocketLike,
 } from '@tvos/mock-core';
 import type { CanvasHostBridge } from '@tvos/reconciler/canvas';
 import type { CoreTransport, PreviewFrame } from '@tvos/protocol';
 import { SimulatorApp } from '../src/SimulatorApp.js';
-import {
-  buildViewHref,
-  mapKeyboardEventToCommand,
-  parseSimulatorView,
-} from '../src/keyboard.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -80,112 +74,10 @@ function click(el: Element): void {
   });
 }
 
-describe('Simulator parsing & keyboard mapping', () => {
-  it('selects demo mode by default and WebSocket mode when ?host= is set', () => {
-    const def = parseTransportOptions('');
-    expect(def.demo).toBe(true);
-    expect(def.host).toBeUndefined();
-
-    const demoExplicit = parseTransportOptions('?demo=1');
-    expect(demoExplicit.demo).toBe(true);
-
-    const live = parseTransportOptions('?host=192.168.1.14:8080');
-    expect(live.demo).toBe(false);
-    expect(live.host).toBe('192.168.1.14:8080');
-  });
-
-  it('parses ?view= and pathname view routes (/tv, /remote, split)', () => {
-    expect(parseSimulatorView('/', '?demo=1')).toBe('split');
-    expect(parseSimulatorView('/tv', '?demo=1')).toBe('tv');
-    expect(parseSimulatorView('/remote/', '?demo=1')).toBe('remote');
-    expect(parseSimulatorView('/', '?demo=1&view=tv')).toBe('tv');
-    expect(parseSimulatorView('/', '?demo=1&view=remote')).toBe('remote');
-    expect(buildViewHref('?host=192.168.1.14:8080', 'tv')).toBe(
-      '?host=192.168.1.14%3A8080&view=tv'
-    );
-    expect(buildViewHref('?demo=1&view=tv', 'split')).toBe('?demo=1');
-  });
-
-  it('maps TV navigation keys and digits while ignoring editable inputs', () => {
-    expect(mapKeyboardEventToCommand({ key: 'ArrowUp' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'UP',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: 'ArrowDown' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'DOWN',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: 'ArrowLeft' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'LEFT',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: 'ArrowRight' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'RIGHT',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: 'Enter' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'OK',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: 'Escape' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'BACK',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: 'Backspace' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'BACK',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: ' ', code: 'Space' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'PLAY_PAUSE',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: 'm' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'MUTE',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: 'i' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'INFO',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: 'Home' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'HOME',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: 'PageUp' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'PREV',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: 'PageDown' })).toEqual({
-      type: 'KEY_INPUT',
-      key: 'NEXT',
-      repeat: false,
-    });
-    expect(mapKeyboardEventToCommand({ key: '7' })).toEqual({
-      type: 'KEY_INPUT',
-      key: '7',
-      repeat: false,
-    });
-
-    const inputEl = document.createElement('input');
-    const textareaEl = document.createElement('textarea');
-    const selectEl = document.createElement('select');
-    expect(mapKeyboardEventToCommand({ key: 'ArrowRight', target: inputEl })).toBeNull();
-    expect(mapKeyboardEventToCommand({ key: 'Enter', target: textareaEl })).toBeNull();
-    expect(mapKeyboardEventToCommand({ key: ' ', target: selectEl })).toBeNull();
-  });
-});
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+}
 
 describe('SimulatorApp wiring', () => {
   let container: HTMLDivElement;
@@ -239,7 +131,7 @@ describe('SimulatorApp wiring', () => {
           },
         })
       );
-      await new Promise((r) => setTimeout(r, 15));
+      await flushMicrotasks();
     });
 
     expect(capturedTransport).toBe(engine);
@@ -354,7 +246,7 @@ describe('SimulatorApp wiring', () => {
           transport: wsTransport,
         })
       );
-      await new Promise((r) => setTimeout(r, 15));
+      await flushMicrotasks();
     });
 
     expect(createdSockets).toHaveLength(1);
@@ -385,7 +277,7 @@ describe('SimulatorApp wiring', () => {
           transport: engineTv,
         })
       );
-      await new Promise((r) => setTimeout(r, 15));
+      await flushMicrotasks();
     });
     expect(queryTestId(container, 'tv-canvas')).not.toBeNull();
     expect(queryTestId(container, 'phone-remote-app')).toBeNull();
@@ -400,7 +292,7 @@ describe('SimulatorApp wiring', () => {
           transport: engineRemote,
         })
       );
-      await new Promise((r) => setTimeout(r, 15));
+      await flushMicrotasks();
     });
     expect(queryTestId(container, 'tv-canvas')).toBeNull();
     expect(queryTestId(container, 'phone-remote-app')).not.toBeNull();
@@ -422,7 +314,7 @@ describe('SimulatorApp wiring', () => {
           },
         })
       );
-      await new Promise((r) => setTimeout(r, 15));
+      await flushMicrotasks();
     });
 
     // Home -> Right x3 to 4th tile (Settings) -> Enter
@@ -465,7 +357,7 @@ describe('SimulatorApp wiring', () => {
           transport: engineRemote,
         })
       );
-      await new Promise((r) => setTimeout(r, 15));
+      await flushMicrotasks();
     });
 
     expect(byTestId(container, 'sweettv-section-grid').className).toContain('pr-tab-grid--scroll');

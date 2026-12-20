@@ -159,6 +159,28 @@ fn seed_236_channels(db_path: &std::path::Path, now_s: i64) {
     assert_eq!(synced, 236);
 }
 
+async fn recv_event_until<F>(
+    rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> bool
+where
+    F: FnMut(CoreEvent) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if pred(ev) {
+                    return true;
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => return false,
+        }
+    }
+}
+
 #[tokio::test]
 async fn live_236_channel_epg_hydration_subscribe_merge_warmup_and_commands() {
     let tmp = TempDir::new("live236");
@@ -247,26 +269,18 @@ async fn live_236_channel_epg_hydration_subscribe_merge_warmup_and_commands() {
         .await;
     assert!(sub_res.is_empty());
 
-    // Wait for async EpgSlice with program 99001
-    let mut saw_backfilled = false;
-    for _ in 0..80 {
-        while let Ok(ev) = rx.try_recv() {
-            if let CoreEvent::EpgSlice {
+    // Wait for async EpgSlice with program 99001 via broadcast::Receiver::recv()
+    let saw_backfilled = recv_event_until(&mut rx, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            CoreEvent::EpgSlice {
                 channel_id,
                 programs,
                 ..
-            } = ev
-                && channel_id == "1001"
-                && programs.iter().any(|p| p.id == "99001")
-            {
-                saw_backfilled = true;
-            }
-        }
-        if saw_backfilled {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+            } if channel_id == "1001" && programs.iter().any(|p| p.id == "99001")
+        )
+    })
+    .await;
     assert!(
         mock_client.day_backfill_calls.load(Ordering::SeqCst) >= 1,
         "missing day must backfill via TvService/GetChannels.json"
@@ -288,13 +302,14 @@ async fn live_236_channel_epg_hydration_subscribe_merge_warmup_and_commands() {
     );
 
     // 4. Wait for background startup warmup of (channels, movies, series, shows)
+    let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut warmed = false;
-    for _ in 0..80 {
+    while tokio::time::Instant::now() < warmup_deadline {
         if runtime.sweettv_service().cached_section_count() >= 4 {
             warmed = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(warmed, "startup warmup must cache all 4 default sections");
 
@@ -328,28 +343,23 @@ async fn live_236_channel_epg_hydration_subscribe_merge_warmup_and_commands() {
             item_id: "503".to_owned(),
         })
         .await;
-    let mut saw_vod_detail = false;
-    for _ in 0..80 {
-        while let Ok(ev) = rx.try_recv() {
-            if let CoreEvent::VodDetail {
-                tx_id,
-                app_id,
-                item,
-                ..
-            } = ev
-                && tx_id == 10
-            {
-                assert_eq!(app_id, SourceApp::Sweettv);
-                assert_eq!(item.kind, VodKind::Series);
-                assert!(item.seasons.is_some());
-                saw_vod_detail = true;
-            }
+    let saw_vod_detail = recv_event_until(&mut rx, Duration::from_secs(2), |ev| {
+        if let CoreEvent::VodDetail {
+            tx_id,
+            app_id,
+            item,
+            ..
+        } = ev
+            && tx_id == 10
+        {
+            assert_eq!(app_id, SourceApp::Sweettv);
+            assert_eq!(item.kind, VodKind::Series);
+            assert!(item.seasons.is_some());
+            return true;
         }
-        if saw_vod_detail {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        false
+    })
+    .await;
     assert!(saw_vod_detail, "expected CoreEvent::VodDetail for item 503");
 
     let bad_detail = runtime

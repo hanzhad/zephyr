@@ -153,17 +153,26 @@ fn wvdecrypter_clearkey_roundtrip_and_drm_error_mapping() {
         CommandErrorCode::DrmFailed
     );
 
-    let libdrm_path = Path::new("/usr/lib/x86_64-linux-gnu/libdrm.so.2");
-    if libdrm_path.exists() {
-        let err_sym = WvDecrypter::open_widevine(libdrm_path)
-            .err()
-            .expect("libdrm lacks Widevine CDM symbols");
-        assert_eq!(err_sym, WvError::CdmSymbolMissing);
-        assert_eq!(
-            PlayerControlError::from(err_sym).code,
-            CommandErrorCode::DrmFailed
-        );
-    }
+    let non_cdm_so = [
+        "/lib/x86_64-linux-gnu/libm.so.6",
+        "/usr/lib/x86_64-linux-gnu/libm.so.6",
+        "/lib/aarch64-linux-gnu/libm.so.6",
+        "/usr/lib/aarch64-linux-gnu/libm.so.6",
+        "/usr/lib/libm.so.6",
+        "/usr/lib64/libm.so.6",
+    ]
+    .into_iter()
+    .map(Path::new)
+    .find(|p| p.exists())
+    .expect("expected a system libm.so.6 shared library on Linux");
+    let err_sym = WvDecrypter::open_widevine(non_cdm_so)
+        .err()
+        .expect("libm.so.6 lacks Widevine CDM symbols");
+    assert_eq!(err_sym, WvError::CdmSymbolMissing);
+    assert_eq!(
+        PlayerControlError::from(err_sym).code,
+        CommandErrorCode::DrmFailed
+    );
 }
 
 #[test]
