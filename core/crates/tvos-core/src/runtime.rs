@@ -1346,17 +1346,6 @@ impl CoreRuntime {
                         message: "secret pattern refused in tickId".to_owned(),
                     }];
                 }
-                if action == tvos_protocol::OnboardingActionKind::SignOut {
-                    self.record_ack_tx(tx_id, now_ms);
-                    let mut g = self.mutable.lock().expect("mutable lock");
-                    match service {
-                        SourceApp::Sweettv => { g.system.sweettv_signed_in = false; self.sweettv.invalidate_for_locale_change(); }
-                        SourceApp::Youtube => { g.system.yt_signed_in = false; self.youtube.invalidate_all(); }
-                    }
-                    let sys = g.system.clone(); drop(g);
-                    self.emit_core_event(CoreEvent::SystemState { system: sys });
-                    return Vec::new();
-                }
                 if let Some(ref c) = credentials && (c.api_key.trim().is_empty() || c.client_id.trim().is_empty() || c.client_secret.trim().is_empty()) {
                     return vec![CoreEvent::CommandError { tx_id, code: CommandErrorCode::InvalidCommand, message: "empty credentials".into() }];
                 }
@@ -1373,7 +1362,20 @@ impl CoreRuntime {
                     Ok(ev) => {
                         self.record_ack_tx(tx_id, now_ms);
                         let mut sys_changed = false;
-                        if let CoreEvent::OnboardingState { ref docs } = ev {
+                        if action == tvos_protocol::OnboardingActionKind::SignOut {
+                            let mut guard = self.mutable.lock().expect("mutable lock");
+                            match service {
+                                SourceApp::Sweettv => {
+                                    guard.system.sweettv_signed_in = false;
+                                    self.sweettv.invalidate_for_locale_change();
+                                }
+                                SourceApp::Youtube => {
+                                    guard.system.yt_signed_in = false;
+                                    self.youtube.invalidate_all();
+                                }
+                            }
+                            sys_changed = true;
+                        } else if let CoreEvent::OnboardingState { ref docs } = ev {
                             let mut guard = self.mutable.lock().expect("mutable lock");
                             for doc in docs {
                                 if doc.state == tvos_protocol::OnboardingState::Done {

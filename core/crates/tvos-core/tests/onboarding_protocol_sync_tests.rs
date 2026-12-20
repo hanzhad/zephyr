@@ -217,3 +217,94 @@ async fn runtime_handles_keys_validated_credentials_and_sign_out() {
     }
     assert!(saw_yt_out, "expected SystemState with yt_signed_in=false");
 }
+
+#[tokio::test]
+async fn runtime_sign_out_clears_active_onboarding_doc_and_emits_onboarding_state() {
+    let tmp = TempDir::new("signout_doc");
+    let runtime = CoreRuntime::new_with_clients(
+        CoreConfig {
+            headless: true,
+            data_dir: Some(tmp.0.clone()),
+            ram_cap_mb: 45,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await
+    .expect("boot CoreRuntime");
+
+    let mut rx = runtime.subscribe_events();
+
+    let start_cmd: ClientCommand = serde_json::from_str(
+        r#"{
+            "type": "ONBOARDING_ACTION",
+            "txId": 60,
+            "service": "sweettv",
+            "flow": "signin",
+            "action": "start"
+        }"#,
+    )
+    .expect("parse sweettv start");
+    let start_res = runtime.handle_command(start_cmd).await;
+    assert!(start_res.is_empty(), "expected acked start, got {start_res:?}");
+
+    let mut saw_started_doc = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let CoreEvent::OnboardingState { docs } = ev
+            && docs
+                .iter()
+                .any(|d| d.service == SourceApp::Sweettv && d.flow == OnboardingFlow::Signin)
+        {
+            saw_started_doc = true;
+        }
+    }
+    assert!(
+        saw_started_doc,
+        "expected OnboardingState with sweettv/signin doc after start"
+    );
+
+    let sign_out_cmd: ClientCommand = serde_json::from_str(
+        r#"{
+            "type": "ONBOARDING_ACTION",
+            "txId": 61,
+            "service": "sweettv",
+            "flow": "signin",
+            "action": "sign_out"
+        }"#,
+    )
+    .expect("parse sweettv sign_out");
+    let sign_out_res = runtime.handle_command(sign_out_cmd).await;
+    assert!(
+        sign_out_res.is_empty(),
+        "expected acked sign_out, got {sign_out_res:?}"
+    );
+
+    let mut saw_cleared_onboarding_state = false;
+    let mut saw_system_signed_out = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            CoreEvent::OnboardingState { docs } => {
+                assert!(
+                    !docs.iter().any(|d| {
+                        d.service == SourceApp::Sweettv && d.flow == OnboardingFlow::Signin
+                    }),
+                    "expected sweettv/signin doc removed after sign_out, got {docs:?}"
+                );
+                saw_cleared_onboarding_state = true;
+            }
+            CoreEvent::SystemState { system } if !system.sweettv_signed_in => {
+                saw_system_signed_out = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_cleared_onboarding_state,
+        "expected CoreEvent::OnboardingState emitted on sign_out"
+    );
+    assert!(
+        saw_system_signed_out,
+        "expected CoreEvent::SystemState with sweettv_signed_in=false on sign_out"
+    );
+}
