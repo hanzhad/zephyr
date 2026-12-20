@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn tvos_gbm_kms_height(surf: *const TvosGbmKmsSurface) -> u32;
     fn tvos_gbm_kms_completed_flips(surf: *const TvosGbmKmsSurface) -> u64;
     fn tvos_gbm_kms_page_flip_pending(surf: *const TvosGbmKmsSurface) -> c_int;
+    fn tvos_gbm_kms_drm_fd(surf: *const TvosGbmKmsSurface) -> c_int;
     fn tvos_gbm_kms_get_proc_address(name: *const c_char) -> *const c_void;
     fn tvos_gbm_kms_destroy(surf: *mut TvosGbmKmsSurface);
 }
@@ -137,6 +138,10 @@ impl GbmKmsDisplaySurface {
 
     pub fn is_page_flip_pending(&self) -> bool {
         unsafe { tvos_gbm_kms_page_flip_pending(self.raw) != 0 }
+    }
+
+    pub fn drm_fd(&self) -> i32 {
+        unsafe { tvos_gbm_kms_drm_fd(self.raw) }
     }
 
     pub fn make_current(&self) -> Result<(), SceneError> {

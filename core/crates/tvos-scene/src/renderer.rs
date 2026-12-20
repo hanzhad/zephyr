@@ -264,6 +264,16 @@ impl RenderGlContext {
         matches!(self, Self::GbmKms(_))
     }
 
+    fn drm_fd(&self) -> Option<i32> {
+        match self {
+            Self::Headless(_) => None,
+            Self::GbmKms(surf) => {
+                let fd = surf.drm_fd();
+                (fd >= 0).then_some(fd)
+            }
+        }
+    }
+
     fn present(&self) -> Result<(), SceneError> {
         match self {
             Self::Headless(_) => Ok(()),
@@ -364,6 +374,10 @@ impl HeadlessRenderer {
 
     pub fn is_drm(&self) -> bool {
         self.egl.is_drm()
+    }
+
+    pub fn drm_fd(&self) -> Option<i32> {
+        self.egl.drm_fd()
     }
 
     pub fn make_current(&self) -> Result<(), SceneError> {

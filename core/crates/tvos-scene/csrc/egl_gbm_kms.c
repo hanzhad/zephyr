@@ -457,6 +457,10 @@ int tvos_gbm_kms_page_flip_pending(const TvosGbmKmsSurface *surf) {
     return surf ? surf->page_flip_pending : 0;
 }
 
+int tvos_gbm_kms_drm_fd(const TvosGbmKmsSurface *surf) {
+    return surf ? surf->drm_fd : -1;
+}
+
 void *tvos_gbm_kms_get_proc_address(const char *name) {
     if (!name) return NULL;
     return (void *)eglGetProcAddress(name);

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -7,6 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tvos_protocol::{ClientCommand, ImageProvider, PreviewFrame, TouchDeltaFrame, TvOsHostEvent};
 use tvos_scene::{HeadlessRenderer, QuickJsHost, SceneEngine, SceneError, SceneGraph};
+
+/// Optional callback invoked on the scene-actor EGL thread before UI compositing
+/// (e.g. `mpv_render_context_render` into `(fbo, width, height)`).
+pub type VideoFrameRenderHook = Arc<dyn Fn(i32, i32, i32) + Send + Sync>;
 
 pub enum SceneActorMsg {
     LoadBundle {
@@ -23,6 +28,9 @@ pub enum SceneActorMsg {
         frame: TouchDeltaFrame,
     },
     HideCursor,
+    SetVideoFrameHook {
+        hook: Option<VideoFrameRenderHook>,
+    },
     CapturePreview {
         drm_masked: bool,
         now_ms: i64,
@@ -37,9 +45,18 @@ pub enum SceneActorMsg {
     },
 }
 
+struct DrmFdGuard(Arc<AtomicI32>);
+
+impl Drop for DrmFdGuard {
+    fn drop(&mut self) {
+        self.0.store(-1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub struct SceneActorHandle {
     tx: std_mpsc::Sender<SceneActorMsg>,
+    drm_fd: Arc<AtomicI32>,
 }
 
 impl SceneActorHandle {
@@ -55,7 +72,10 @@ impl SceneActorHandle {
         async_cmd_tx: tokio_mpsc::UnboundedSender<ClientCommand>,
         drm_device: Option<PathBuf>,
     ) -> Result<(Self, JoinHandle<()>), SceneError> {
-        let (init_tx, init_rx) = std_mpsc::channel::<Result<std_mpsc::Sender<SceneActorMsg>, SceneError>>();
+        let drm_fd_cell = Arc::new(AtomicI32::new(-1));
+        let actor_drm_fd = Arc::clone(&drm_fd_cell);
+        let (init_tx, init_rx) =
+            std_mpsc::channel::<Result<std_mpsc::Sender<SceneActorMsg>, SceneError>>();
 
         let thread_handle = thread::Builder::new()
             .name("tvos-scene-actor".to_owned())
@@ -81,10 +101,16 @@ impl SceneActorHandle {
                         return;
                     }
                 };
+                if let Some(fd) = engine.renderer.drm_fd() {
+                    actor_drm_fd.store(fd, Ordering::SeqCst);
+                }
+                let _drm_fd_guard = DrmFdGuard(actor_drm_fd);
+
                 let (actor_tx, actor_rx) = std_mpsc::channel::<SceneActorMsg>();
                 if init_tx.send(Ok(actor_tx)).is_err() {
                     return;
                 }
+                let mut video_frame_hook: Option<VideoFrameRenderHook> = None;
 
                 let drain_js_commands = |rx: &std_mpsc::Receiver<ClientCommand>| {
                     while let Ok(cmd) = rx.try_recv() {
@@ -128,12 +154,22 @@ impl SceneActorHandle {
                             SceneActorMsg::HideCursor => {
                                 engine.scene.set_cursor_overlay(None);
                             }
+                            SceneActorMsg::SetVideoFrameHook { hook } => {
+                                video_frame_hook = hook;
+                            }
                             SceneActorMsg::CapturePreview {
                                 drm_masked,
                                 now_ms,
                                 timestamp_ms,
                                 reply,
                             } => {
+                                if let Some(ref hook) = video_frame_hook {
+                                    hook(
+                                        0,
+                                        engine.renderer.width() as i32,
+                                        engine.renderer.height() as i32,
+                                    );
+                                }
                                 let frame = engine
                                     .capture_preview_frame(
                                         Some(image_provider.as_ref()),
@@ -165,6 +201,14 @@ impl SceneActorHandle {
                                 tracing::debug!(error = %err, "scene actor timer tick error");
                             }
                             if engine.renderer.is_drm() {
+                                if let Some(ref hook) = video_frame_hook {
+                                    let _ = engine.renderer.make_current();
+                                    hook(
+                                        0,
+                                        engine.renderer.width() as i32,
+                                        engine.renderer.height() as i32,
+                                    );
+                                }
                                 if let Err(err) = engine.render_1080p(
                                     Some(image_provider.as_ref()),
                                     now_ms,
@@ -187,7 +231,26 @@ impl SceneActorHandle {
             .recv()
             .map_err(|e| SceneError::QuickJs(format!("scene actor init recv: {e}")))??;
 
-        Ok((Self { tx }, thread_handle))
+        Ok((
+            Self {
+                tx,
+                drm_fd: drm_fd_cell,
+            },
+            thread_handle,
+        ))
+    }
+
+    pub fn drm_fd(&self) -> Option<i32> {
+        let fd = self.drm_fd.load(Ordering::SeqCst);
+        (fd >= 0).then_some(fd)
+    }
+
+    pub fn drm_fd_cell(&self) -> Arc<AtomicI32> {
+        Arc::clone(&self.drm_fd)
+    }
+
+    pub fn set_video_frame_hook(&self, hook: Option<VideoFrameRenderHook>) {
+        let _ = self.tx.send(SceneActorMsg::SetVideoFrameHook { hook });
     }
 
     pub async fn load_bundle(
