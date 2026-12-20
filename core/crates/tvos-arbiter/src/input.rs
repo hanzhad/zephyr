@@ -1,6 +1,9 @@
+use std::fs::File;
+use std::io::{self, ErrorKind, Read};
+use std::path::Path;
 use std::sync::Mutex;
 
-use tvos_protocol::{NavigationKey, TouchDeltaFrame};
+use tvos_protocol::{NavigationKey, TouchDeltaFrame, TvOsHostEvent};
 
 use crate::network::WifiBand;
 
@@ -30,19 +33,40 @@ pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 
 pub const KEY_ESC: u16 = 1;
+pub const KEY_1: u16 = 2;
+pub const KEY_2: u16 = 3;
+pub const KEY_3: u16 = 4;
+pub const KEY_4: u16 = 5;
+pub const KEY_5: u16 = 6;
+pub const KEY_6: u16 = 7;
+pub const KEY_7: u16 = 8;
+pub const KEY_8: u16 = 9;
+pub const KEY_9: u16 = 10;
+pub const KEY_0: u16 = 11;
 pub const KEY_ENTER: u16 = 28;
+pub const KEY_HOME: u16 = 102;
 pub const KEY_UP: u16 = 103;
 pub const KEY_LEFT: u16 = 105;
 pub const KEY_RIGHT: u16 = 106;
 pub const KEY_DOWN: u16 = 108;
 pub const KEY_MUTE: u16 = 113;
+pub const KEY_VOLUMEDOWN: u16 = 114;
+pub const KEY_VOLUMEUP: u16 = 115;
+pub const KEY_PAUSE: u16 = 119;
+pub const KEY_STOP: u16 = 128;
 pub const KEY_MENU: u16 = 139;
 pub const KEY_BACK: u16 = 158;
 pub const KEY_NEXTSONG: u16 = 163;
 pub const KEY_PLAYPAUSE: u16 = 164;
 pub const KEY_PREVIOUSSONG: u16 = 165;
+pub const KEY_REWIND: u16 = 168;
 pub const KEY_HOMEPAGE: u16 = 172;
+pub const KEY_PLAY: u16 = 207;
+pub const KEY_FASTFORWARD: u16 = 208;
+pub const KEY_OK: u16 = 352;
 pub const KEY_INFO: u16 = 358;
+pub const KEY_CHANNELUP: u16 = 402;
+pub const KEY_CHANNELDOWN: u16 = 403;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +97,254 @@ impl InputEvent {
         out[18..20].copy_from_slice(&self.code.to_le_bytes());
         out[20..24].copy_from_slice(&self.value.to_le_bytes());
         out
+    }
+
+    pub fn to_le_bytes_32(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&(self.tv_sec as i32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.tv_usec as i32).to_le_bytes());
+        out[8..10].copy_from_slice(&self.type_.to_le_bytes());
+        out[10..12].copy_from_slice(&self.code.to_le_bytes());
+        out[12..16].copy_from_slice(&self.value.to_le_bytes());
+        out
+    }
+
+    pub fn from_le_bytes_64(bytes: &[u8]) -> Option<Self> {
+        let b: &[u8; 24] = bytes.get(..24)?.try_into().ok()?;
+        Some(Self {
+            tv_sec: i64::from_le_bytes(b[0..8].try_into().ok()?),
+            tv_usec: i64::from_le_bytes(b[8..16].try_into().ok()?),
+            type_: u16::from_le_bytes(b[16..18].try_into().ok()?),
+            code: u16::from_le_bytes(b[18..20].try_into().ok()?),
+            value: i32::from_le_bytes(b[20..24].try_into().ok()?),
+        })
+    }
+
+    pub fn from_le_bytes_32(bytes: &[u8]) -> Option<Self> {
+        let b: &[u8; 16] = bytes.get(..16)?.try_into().ok()?;
+        Some(Self {
+            tv_sec: i64::from(i32::from_le_bytes(b[0..4].try_into().ok()?)),
+            tv_usec: i64::from(i32::from_le_bytes(b[4..8].try_into().ok()?)),
+            type_: u16::from_le_bytes(b[8..10].try_into().ok()?),
+            code: u16::from_le_bytes(b[10..12].try_into().ok()?),
+            value: i32::from_le_bytes(b[12..16].try_into().ok()?),
+        })
+    }
+
+    pub fn from_le_bytes_with_layout(bytes: &[u8], layout: EvdevEventLayout) -> Option<Self> {
+        match layout {
+            EvdevEventLayout::Bit64 => Self::from_le_bytes_64(bytes),
+            EvdevEventLayout::Bit32 => Self::from_le_bytes_32(bytes),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvdevEventLayout {
+    Bit64,
+    Bit32,
+}
+
+impl EvdevEventLayout {
+    pub const fn byte_len(self) -> usize {
+        match self {
+            Self::Bit64 => 24,
+            Self::Bit32 => 16,
+        }
+    }
+
+    pub const fn native() -> Self {
+        if std::mem::size_of::<usize>() == 8 {
+            Self::Bit64
+        } else {
+            Self::Bit32
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InboundKeySource {
+    Evdev,
+    HdmiCec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InboundKeyAction {
+    Press,
+    Repeat,
+    Release,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InboundKey {
+    Navigation(NavigationKey),
+    Play,
+    Pause,
+    Stop,
+    Rewind,
+    FastForward,
+    VolumeUp,
+    VolumeDown,
+    ChannelUp,
+    ChannelDown,
+    Digit(u8),
+}
+
+impl InboundKey {
+    pub const fn to_navigation_key(self) -> Option<NavigationKey> {
+        match self {
+            Self::Navigation(key) => Some(key),
+            Self::Play | Self::Pause => Some(NavigationKey::PlayPause),
+            Self::Rewind => Some(NavigationKey::Prev),
+            Self::FastForward => Some(NavigationKey::Next),
+            Self::Stop
+            | Self::VolumeUp
+            | Self::VolumeDown
+            | Self::ChannelUp
+            | Self::ChannelDown
+            | Self::Digit(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboundKeyEvent {
+    pub source: InboundKeySource,
+    pub key: InboundKey,
+    pub action: InboundKeyAction,
+    pub raw_code: u16,
+}
+
+impl InboundKeyEvent {
+    pub fn to_host_event(self) -> Option<TvOsHostEvent> {
+        if self.action == InboundKeyAction::Release {
+            return None;
+        }
+        self.key
+            .to_navigation_key()
+            .map(|k| TvOsHostEvent::key_input(k, self.action == InboundKeyAction::Repeat))
+    }
+}
+
+pub fn linux_keycode_to_inbound_key(code: u16) -> Option<InboundKey> {
+    match code {
+        KEY_UP => Some(InboundKey::Navigation(NavigationKey::Up)),
+        KEY_DOWN => Some(InboundKey::Navigation(NavigationKey::Down)),
+        KEY_LEFT => Some(InboundKey::Navigation(NavigationKey::Left)),
+        KEY_RIGHT => Some(InboundKey::Navigation(NavigationKey::Right)),
+        KEY_ENTER | KEY_OK => Some(InboundKey::Navigation(NavigationKey::Ok)),
+        KEY_BACK | KEY_ESC => Some(InboundKey::Navigation(NavigationKey::Back)),
+        KEY_HOME | KEY_HOMEPAGE => Some(InboundKey::Navigation(NavigationKey::Home)),
+        KEY_PLAYPAUSE => Some(InboundKey::Navigation(NavigationKey::PlayPause)),
+        KEY_PLAY => Some(InboundKey::Play),
+        KEY_PAUSE => Some(InboundKey::Pause),
+        KEY_STOP => Some(InboundKey::Stop),
+        KEY_REWIND => Some(InboundKey::Rewind),
+        KEY_FASTFORWARD => Some(InboundKey::FastForward),
+        KEY_VOLUMEUP => Some(InboundKey::VolumeUp),
+        KEY_VOLUMEDOWN => Some(InboundKey::VolumeDown),
+        KEY_MUTE => Some(InboundKey::Navigation(NavigationKey::Mute)),
+        KEY_CHANNELUP => Some(InboundKey::ChannelUp),
+        KEY_CHANNELDOWN => Some(InboundKey::ChannelDown),
+        KEY_MENU => Some(InboundKey::Navigation(NavigationKey::Menu)),
+        KEY_INFO => Some(InboundKey::Navigation(NavigationKey::Info)),
+        KEY_PREVIOUSSONG => Some(InboundKey::Navigation(NavigationKey::Prev)),
+        KEY_NEXTSONG => Some(InboundKey::Navigation(NavigationKey::Next)),
+        KEY_0 => Some(InboundKey::Digit(0)),
+        KEY_1 => Some(InboundKey::Digit(1)),
+        KEY_2 => Some(InboundKey::Digit(2)),
+        KEY_3 => Some(InboundKey::Digit(3)),
+        KEY_4 => Some(InboundKey::Digit(4)),
+        KEY_5 => Some(InboundKey::Digit(5)),
+        KEY_6 => Some(InboundKey::Digit(6)),
+        KEY_7 => Some(InboundKey::Digit(7)),
+        KEY_8 => Some(InboundKey::Digit(8)),
+        KEY_9 => Some(InboundKey::Digit(9)),
+        _ => None,
+    }
+}
+
+pub fn parse_evdev_key_event(event: InputEvent) -> Option<InboundKeyEvent> {
+    if event.type_ != EV_KEY {
+        return None;
+    }
+    let action = match event.value {
+        0 => InboundKeyAction::Release,
+        1 => InboundKeyAction::Press,
+        2 => InboundKeyAction::Repeat,
+        _ => return None,
+    };
+    let key = linux_keycode_to_inbound_key(event.code)?;
+    Some(InboundKeyEvent {
+        source: InboundKeySource::Evdev,
+        key,
+        action,
+        raw_code: event.code,
+    })
+}
+
+/// Streaming reader decoding Linux `evdev` `input_event` records into `InboundKeyEvent`s.
+#[derive(Debug)]
+pub struct EvdevKeyReader<R> {
+    reader: R,
+    layout: EvdevEventLayout,
+}
+
+impl EvdevKeyReader<File> {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let file = File::open(path)?;
+        Ok(Self::with_native_layout(file))
+    }
+}
+
+impl<R: Read> EvdevKeyReader<R> {
+    pub fn new(reader: R, layout: EvdevEventLayout) -> Self {
+        Self { reader, layout }
+    }
+
+    pub fn with_native_layout(reader: R) -> Self {
+        Self::new(reader, EvdevEventLayout::native())
+    }
+
+    pub fn read_raw_event(&mut self) -> io::Result<Option<InputEvent>> {
+        let need = self.layout.byte_len();
+        let mut buf = [0u8; 24];
+        let mut read = 0;
+        while read < need {
+            match self.reader.read(&mut buf[read..need]) {
+                Ok(0) if read == 0 => return Ok(None),
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "truncated evdev input_event record",
+                    ));
+                }
+                Ok(n) => read += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        InputEvent::from_le_bytes_with_layout(&buf[..need], self.layout).ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidData, "invalid evdev input_event bytes")
+        })
+        .map(Some)
+    }
+
+    pub fn next_key_event(&mut self) -> io::Result<Option<InboundKeyEvent>> {
+        while let Some(raw) = self.read_raw_event()? {
+            if let Some(ev) = parse_evdev_key_event(raw) {
+                return Ok(Some(ev));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn drain_key_events(&mut self) -> io::Result<Vec<InboundKeyEvent>> {
+        let mut out = Vec::new();
+        while let Some(ev) = self.next_key_event()? {
+            out.push(ev);
+        }
+        Ok(out)
     }
 }
 

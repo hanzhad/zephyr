@@ -1,8 +1,14 @@
+use std::io::{self, BufRead};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 
-use tvos_protocol::CecPowerState;
+use tvos_protocol::{CecPowerState, NavigationKey};
+
+use crate::input::{InboundKey, InboundKeyAction, InboundKeyEvent, InboundKeySource};
+
+pub const CEC_OP_USER_CONTROL_PRESSED: u8 = 0x44;
+pub const CEC_OP_USER_CONTROL_RELEASED: u8 = 0x45;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CecError {
@@ -211,5 +217,219 @@ impl CecController for MockCecController {
         }
         g.history.push("active_source");
         Ok(())
+    }
+}
+
+pub fn cec_ui_code_to_inbound_key(ui_code: u8) -> Option<InboundKey> {
+    match ui_code {
+        0x00 => Some(InboundKey::Navigation(NavigationKey::Ok)),
+        0x01 => Some(InboundKey::Navigation(NavigationKey::Up)),
+        0x02 => Some(InboundKey::Navigation(NavigationKey::Down)),
+        0x03 => Some(InboundKey::Navigation(NavigationKey::Left)),
+        0x04 => Some(InboundKey::Navigation(NavigationKey::Right)),
+        0x09 => Some(InboundKey::Navigation(NavigationKey::Home)),
+        0x0A | 0x0B => Some(InboundKey::Navigation(NavigationKey::Menu)),
+        0x0D => Some(InboundKey::Navigation(NavigationKey::Back)),
+        0x20..=0x29 => Some(InboundKey::Digit(ui_code - 0x20)),
+        0x30 => Some(InboundKey::ChannelUp),
+        0x31 => Some(InboundKey::ChannelDown),
+        0x35 => Some(InboundKey::Navigation(NavigationKey::Info)),
+        0x41 => Some(InboundKey::VolumeUp),
+        0x42 => Some(InboundKey::VolumeDown),
+        0x43 => Some(InboundKey::Navigation(NavigationKey::Mute)),
+        0x44 | 0x60 => Some(InboundKey::Play),
+        0x45 => Some(InboundKey::Stop),
+        0x46 => Some(InboundKey::Pause),
+        0x48 => Some(InboundKey::Rewind),
+        0x49 => Some(InboundKey::FastForward),
+        0x4B => Some(InboundKey::Navigation(NavigationKey::Next)),
+        0x4C => Some(InboundKey::Navigation(NavigationKey::Prev)),
+        0x61 => Some(InboundKey::Navigation(NavigationKey::PlayPause)),
+        _ => None,
+    }
+}
+
+pub fn parse_cec_frame(
+    frame: &[u8],
+    last_pressed: Option<(InboundKey, u8)>,
+) -> Option<InboundKeyEvent> {
+    if frame.len() >= 3 && frame[1] == CEC_OP_USER_CONTROL_PRESSED {
+        let ui_code = frame[2];
+        let key = cec_ui_code_to_inbound_key(ui_code)?;
+        return Some(InboundKeyEvent {
+            source: InboundKeySource::HdmiCec,
+            key,
+            action: InboundKeyAction::Press,
+            raw_code: u16::from(ui_code),
+        });
+    }
+    if frame.len() >= 2 && frame[1] == CEC_OP_USER_CONTROL_RELEASED {
+        let (key, ui_code) = last_pressed?;
+        return Some(InboundKeyEvent {
+            source: InboundKeySource::HdmiCec,
+            key,
+            action: InboundKeyAction::Release,
+            raw_code: u16::from(ui_code),
+        });
+    }
+    None
+}
+
+fn parse_colon_hex_frame(line: &str) -> Option<Vec<u8>> {
+    for token in line.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != ':');
+        if !trimmed.contains(':') {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let mut valid = true;
+        for part in trimmed.split(':') {
+            if part.len() != 2 {
+                valid = false;
+                break;
+            }
+            match u8::from_str_radix(part, 16) {
+                Ok(b) => bytes.push(b),
+                Err(_) => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid && bytes.len() >= 2 {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn parse_paren_u8(text: &str) -> Option<u8> {
+    let start = text.rfind('(')?;
+    let end = text[start + 1..].find(')')? + start + 1;
+    let inner = text[start + 1..end].trim();
+    if let Some(hex) = inner.strip_prefix("0x").or_else(|| inner.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).ok()
+    } else if inner.chars().all(|c| c.is_ascii_hexdigit()) {
+        u8::from_str_radix(inner, 16).ok()
+    } else {
+        None
+    }
+}
+
+pub fn parse_cec_log_line(
+    line: &str,
+    last_pressed: Option<(InboundKey, u8)>,
+) -> Option<InboundKeyEvent> {
+    if let Some(frame) = parse_colon_hex_frame(line)
+        && let Some(ev) = parse_cec_frame(&frame, last_pressed)
+    {
+        return Some(ev);
+    }
+
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("user_control_pressed") {
+        let after = lower.split_once("ui-cmd:").map(|(_, rhs)| rhs).unwrap_or(&lower);
+        let ui_code = parse_paren_u8(after)?;
+        let key = cec_ui_code_to_inbound_key(ui_code)?;
+        return Some(InboundKeyEvent {
+            source: InboundKeySource::HdmiCec,
+            key,
+            action: InboundKeyAction::Press,
+            raw_code: u16::from(ui_code),
+        });
+    }
+    if lower.contains("user_control_released") {
+        let (key, ui_code) = last_pressed?;
+        return Some(InboundKeyEvent {
+            source: InboundKeySource::HdmiCec,
+            key,
+            action: InboundKeyAction::Release,
+            raw_code: u16::from(ui_code),
+        });
+    }
+
+    if let Some((_, rhs)) = lower.split_once("key pressed:") {
+        let ui_code = parse_paren_u8(rhs)?;
+        let key = cec_ui_code_to_inbound_key(ui_code)?;
+        return Some(InboundKeyEvent {
+            source: InboundKeySource::HdmiCec,
+            key,
+            action: InboundKeyAction::Press,
+            raw_code: u16::from(ui_code),
+        });
+    }
+    if let Some((_, rhs)) = lower.split_once("key released:") {
+        if let Some(ui_code) = parse_paren_u8(rhs)
+            && let Some(key) = cec_ui_code_to_inbound_key(ui_code)
+        {
+            return Some(InboundKeyEvent {
+                source: InboundKeySource::HdmiCec,
+                key,
+                action: InboundKeyAction::Release,
+                raw_code: u16::from(ui_code),
+            });
+        }
+        let (key, ui_code) = last_pressed?;
+        return Some(InboundKeyEvent {
+            source: InboundKeySource::HdmiCec,
+            key,
+            action: InboundKeyAction::Release,
+            raw_code: u16::from(ui_code),
+        });
+    }
+
+    None
+}
+
+/// Stateful HDMI-CEC remote key decoder tracking press/repeat/release across frames and log lines.
+#[derive(Debug, Default)]
+pub struct CecKeyDecoder {
+    last_pressed: Option<(InboundKey, u8)>,
+}
+
+impl CecKeyDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn apply_state(&mut self, mut ev: InboundKeyEvent) -> InboundKeyEvent {
+        let code = ev.raw_code as u8;
+        match ev.action {
+            InboundKeyAction::Press => {
+                if self.last_pressed == Some((ev.key, code)) {
+                    ev.action = InboundKeyAction::Repeat;
+                } else {
+                    self.last_pressed = Some((ev.key, code));
+                }
+            }
+            InboundKeyAction::Repeat => {
+                self.last_pressed = Some((ev.key, code));
+            }
+            InboundKeyAction::Release => {
+                self.last_pressed = None;
+            }
+        }
+        ev
+    }
+
+    pub fn decode_frame(&mut self, frame: &[u8]) -> Option<InboundKeyEvent> {
+        let ev = parse_cec_frame(frame, self.last_pressed)?;
+        Some(self.apply_state(ev))
+    }
+
+    pub fn decode_log_line(&mut self, line: &str) -> Option<InboundKeyEvent> {
+        let ev = parse_cec_log_line(line, self.last_pressed)?;
+        Some(self.apply_state(ev))
+    }
+
+    pub fn decode_log_reader<R: BufRead>(&mut self, reader: R) -> io::Result<Vec<InboundKeyEvent>> {
+        let mut events = Vec::new();
+        for line in reader.lines() {
+            let line = line?;
+            if let Some(ev) = self.decode_log_line(&line) {
+                events.push(ev);
+            }
+        }
+        Ok(events)
     }
 }
