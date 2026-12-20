@@ -174,6 +174,13 @@ impl RuntimeDisplayOsExecutor {
             Self::Linux(_) => Vec::new(),
         }
     }
+
+    pub fn recording_executor(&self) -> Option<&RecordingOsExecutor> {
+        match self {
+            Self::Recording(r) => Some(r),
+            Self::Linux(_) => None,
+        }
+    }
 }
 
 impl DisplayOsExecutor for RuntimeDisplayOsExecutor {
@@ -414,7 +421,6 @@ pub struct CoreRuntime {
     player: Arc<DvrPlayerController>,
     cast_manager: Arc<CastReceiverManager>,
     arbitrator: Arc<DisplayStateMachine>,
-    display_os_machine: Mutex<DisplayStateMachine>,
     display_executor: RuntimeDisplayOsExecutor,
     miracast_service: Arc<MiracastService>,
     pipewire: Mutex<PipeWireController<RuntimeAudioBackend>>,
@@ -641,7 +647,6 @@ impl CoreRuntime {
             config.drm_device.clone(),
             scene_actor.drm_fd_cell(),
         );
-        let display_os_machine = Mutex::new(DisplayStateMachine::new());
 
         let (events_tx, _) = broadcast::channel(512);
 
@@ -690,7 +695,6 @@ impl CoreRuntime {
             player,
             cast_manager,
             arbitrator,
-            display_os_machine,
             display_executor,
             miracast_service,
             pipewire,
@@ -1033,19 +1037,33 @@ impl CoreRuntime {
 
     fn apply_display_os_transition(
         &self,
+        from: &CastStateSnapshot,
         target: DisplayState,
-        owner: Option<&str>,
-        device_name: Option<&str>,
         app: Option<WebAppName>,
     ) {
-        let mut machine = self
-            .display_os_machine
-            .lock()
-            .expect("display_os_machine lock");
-        if let Err(err) =
-            machine.apply_transition(target, owner, device_name, app, &self.display_executor)
+        let from_state = DisplayState::from_cast_owner(from.owner);
+        let plan = match self
+            .arbitrator
+            .plan_from(from_state, from.app_name, target, app)
         {
-            tracing::warn!(?target, error = %err, "DisplayStateMachine::apply_transition failed");
+            Ok(plan) => plan,
+            Err(err) => {
+                tracing::warn!(?from_state, ?target, error = %err, "DisplayStateMachine::plan_from failed");
+                return;
+            }
+        };
+        for (step, action) in plan.actions.iter().enumerate() {
+            if let Err(err) = self.display_executor.execute(action) {
+                tracing::warn!(
+                    ?from_state,
+                    ?target,
+                    step,
+                    ?action,
+                    error = %err,
+                    "DisplayOsExecutor::execute failed"
+                );
+                break;
+            }
         }
     }
 
@@ -1166,8 +1184,9 @@ impl CoreRuntime {
                 && prev_kind != kind
             {
                 let _ = self.cast_manager.stop_receiver(prev_kind);
+                let prev_state = self.arbitrator.current_state();
                 let _ = self.arbitrator.release_cast("", true);
-                self.apply_display_os_transition(DisplayState::Shell, None, None, None);
+                self.apply_display_os_transition(&prev_state, DisplayState::Shell, None);
             }
         }
 
@@ -1175,6 +1194,7 @@ impl CoreRuntime {
             .cast_manager
             .start_receiver(kind)
             .map_err(|e| e.to_string())?;
+        let prev_state = self.arbitrator.current_state();
         let arb_snap = match self
             .arbitrator
             .acquire_cast(owner, holder, device_name, None)
@@ -1192,12 +1212,7 @@ impl CoreRuntime {
         }
         cast_snap.since_ms = now_ms;
         self.mutable.lock().expect("mutable lock").active_cast_kind = Some(kind);
-        self.apply_display_os_transition(
-            DisplayState::from_cast_owner(owner),
-            Some(holder),
-            device_name,
-            None,
-        );
+        self.apply_display_os_transition(&prev_state, DisplayState::from_cast_owner(owner), None);
 
         self.pause_and_save_quick_resume(now_ms);
         self.emit_core_event(CoreEvent::CastState {
@@ -1218,6 +1233,7 @@ impl CoreRuntime {
         if let Some(kind) = prev_kind {
             let _ = self.cast_manager.stop_receiver(kind);
         }
+        let prev_state = self.arbitrator.current_state();
         let mut snap = self
             .arbitrator
             .release_cast("shell", true)
@@ -1233,7 +1249,7 @@ impl CoreRuntime {
         snap.pin_code = None;
         snap.app_name = None;
         snap.since_ms = now_ms;
-        self.apply_display_os_transition(DisplayState::Shell, None, None, None);
+        self.apply_display_os_transition(&prev_state, DisplayState::Shell, None);
         self.emit_core_event(CoreEvent::CastState { cast: snap.clone() });
         snap
     }
@@ -1687,16 +1703,12 @@ impl CoreRuntime {
             } => match action {
                 CastControlAction::LaunchWebapp => {
                     let app = app_name.unwrap_or(WebAppName::Netflix);
+                    let prev_state = self.arbitrator.current_state();
                     if let Ok(mut snap) =
                         self.arbitrator
                             .acquire_cast(CastOwner::Webapp, "webapp", None, Some(app))
                     {
-                        self.apply_display_os_transition(
-                            DisplayState::WebApp,
-                            Some("webapp"),
-                            None,
-                            Some(app),
-                        );
+                        self.apply_display_os_transition(&prev_state, DisplayState::WebApp, Some(app));
                         snap.since_ms = now_ms;
                         self.pause_and_save_quick_resume(now_ms);
                         self.record_ack_tx(tx_id, now_ms);
@@ -1731,7 +1743,8 @@ impl CoreRuntime {
                         };
                         match action {
                             CecControlAction::Standby => {
-                                if self.arbitrator.current_state().owner == CastOwner::Shell
+                                let prev_state = self.arbitrator.current_state();
+                                if prev_state.owner == CastOwner::Shell
                                     && let Ok(cast_snap) = self.arbitrator.acquire_cast(
                                         CastOwner::Standby,
                                         "standby",
@@ -1740,9 +1753,8 @@ impl CoreRuntime {
                                     )
                                 {
                                     self.apply_display_os_transition(
+                                        &prev_state,
                                         DisplayState::Standby,
-                                        Some("standby"),
-                                        None,
                                         None,
                                     );
                                     self.emit_core_event(CoreEvent::CastState { cast: cast_snap });
@@ -1923,32 +1935,24 @@ impl CoreRuntime {
                     }
                     CastOwner::Webapp => {
                         let app = app_name.unwrap_or(WebAppName::Netflix);
+                        let prev_state = self.arbitrator.current_state();
                         if let Ok(mut snap) =
                             self.arbitrator
                                 .acquire_cast(CastOwner::Webapp, "webapp", None, Some(app))
                         {
-                            self.apply_display_os_transition(
-                                DisplayState::WebApp,
-                                Some("webapp"),
-                                None,
-                                Some(app),
-                            );
+                            self.apply_display_os_transition(&prev_state, DisplayState::WebApp, Some(app));
                             snap.since_ms = now_ms;
                             self.pause_and_save_quick_resume(now_ms);
                             self.emit_core_event(CoreEvent::CastState { cast: snap });
                         }
                     }
                     CastOwner::Standby => {
+                        let prev_state = self.arbitrator.current_state();
                         if let Ok(mut snap) =
                             self.arbitrator
                                 .acquire_cast(CastOwner::Standby, "standby", None, None)
                         {
-                            self.apply_display_os_transition(
-                                DisplayState::Standby,
-                                Some("standby"),
-                                None,
-                                None,
-                            );
+                            self.apply_display_os_transition(&prev_state, DisplayState::Standby, None);
                             snap.since_ms = now_ms;
                             self.emit_core_event(CoreEvent::CastState { cast: snap });
                         }

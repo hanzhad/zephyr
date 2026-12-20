@@ -169,6 +169,31 @@ impl DisplayStateMachine {
         Self::plan_from_state(&guard, target, owner, device_name, app, playing_override, hotspot_override)
     }
 
+    pub fn plan_from(
+        &self,
+        from_state: DisplayState,
+        from_app: Option<WebAppName>,
+        target: DisplayState,
+        target_app: Option<WebAppName>,
+    ) -> Result<TransitionPlan, ArbitratorError> {
+        let (playing, hotspot_active) = self
+            .inner
+            .lock()
+            .map(|g| (g.playing, g.hotspot_active))
+            .map_err(|_| ArbitratorError::InvalidTransition("arbiter lock poisoned".into()))?;
+        let synthetic = InnerState {
+            state: from_state,
+            owner: None,
+            device_name: None,
+            app: from_app,
+            since_ms: 0,
+            playing,
+            hotspot_active,
+            last_plan: None,
+        };
+        Self::plan_from_state(&synthetic, target, None, None, target_app, None, None)
+    }
+
     fn plan_from_state(
         guard: &InnerState,
         target: DisplayState,

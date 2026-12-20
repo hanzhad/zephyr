@@ -401,3 +401,92 @@ async fn cec_standby_and_wake_execute_display_os_transitions() {
 
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn partial_os_transition_failure_still_recovers_on_return_shell_and_wake() {
+    let runtime = CoreRuntime::new(CoreConfig::default())
+        .await
+        .expect("CoreRuntime::new");
+    let recorder = runtime
+        .display_executor()
+        .recording_executor()
+        .expect("headless recording executor");
+    recorder.fail_on(TransitionAction::P2pPause, "simulated p2p pause failure");
+
+    let launch_err = runtime
+        .handle_command(ClientCommand::CastControl {
+            tx_id: 41,
+            action: CastControlAction::LaunchWebapp,
+            app_name: Some(WebAppName::Netflix),
+        })
+        .await;
+    assert!(launch_err.is_empty(), "LaunchWebapp failed: {launch_err:?}");
+
+    let return_err = runtime
+        .handle_command(ClientCommand::CastControl {
+            tx_id: 42,
+            action: CastControlAction::ReturnShell,
+            app_name: None,
+        })
+        .await;
+    assert!(return_err.is_empty(), "ReturnShell failed: {return_err:?}");
+
+    let webapp_actions = recorder.actions();
+    assert!(
+        webapp_actions.contains(&TransitionAction::ReleaseDrmMaster),
+        "expected ReleaseDrmMaster in {webapp_actions:?}"
+    );
+    assert!(
+        webapp_actions.contains(&TransitionAction::P2pPause),
+        "expected P2pPause attempt in {webapp_actions:?}"
+    );
+    assert!(
+        webapp_actions
+            .iter()
+            .any(|a| matches!(a, TransitionAction::StopUnit(u) if u.contains("netflix"))),
+        "expected StopUnit(netflix) on ReturnShell in {webapp_actions:?}"
+    );
+    assert!(
+        webapp_actions.contains(&TransitionAction::AcquireDrmMaster),
+        "expected AcquireDrmMaster on ReturnShell after P2pPause failure in {webapp_actions:?}"
+    );
+
+    recorder.clear();
+
+    let standby_err = runtime
+        .handle_command(ClientCommand::CecControl {
+            tx_id: 43,
+            action: CecControlAction::Standby,
+        })
+        .await;
+    assert!(standby_err.is_empty(), "Standby failed: {standby_err:?}");
+
+    let wake_err = runtime
+        .handle_command(ClientCommand::CecControl {
+            tx_id: 44,
+            action: CecControlAction::Wake,
+        })
+        .await;
+    assert!(wake_err.is_empty(), "Wake failed: {wake_err:?}");
+
+    let cec_actions = recorder.actions();
+    assert!(
+        cec_actions.contains(&TransitionAction::CecStandby),
+        "expected CecStandby in {cec_actions:?}"
+    );
+    assert!(
+        cec_actions.contains(&TransitionAction::KmsDpms(true)),
+        "expected KmsDpms(true) on Wake after P2pPause failure in {cec_actions:?}"
+    );
+    assert!(
+        cec_actions.contains(&TransitionAction::CecWake),
+        "expected CecWake on Wake after P2pPause failure in {cec_actions:?}"
+    );
+    assert!(
+        cec_actions.contains(&TransitionAction::AcquireDrmMaster),
+        "expected AcquireDrmMaster on Wake after P2pPause failure in {cec_actions:?}"
+    );
+
+    runtime.shutdown().await;
+}
+
