@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -324,6 +324,9 @@ pub async fn pin_auth_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
     let path = req.uri().path();
     if path == "/health" || path == "/auth/pin" {
         return next.run(req).await;

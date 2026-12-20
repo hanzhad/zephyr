@@ -18,6 +18,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
+use tower_http::cors::CorsLayer;
 pub use tvos_protocol::{ClientCommand, CoreEvent};
 
 pub use backend::{BoxFuture, CoreBackend, HealthSnapshot};
@@ -144,6 +145,7 @@ pub fn build_router_with_security(
                 guard,
                 security::pin_auth_middleware,
             ))
+            .layer(CorsLayer::permissive())
     } else {
         router
     }
@@ -163,6 +165,10 @@ pub async fn start_server_with_security(
 ) -> Result<RunningServer, ServerError> {
     if let Some(ref tls) = security.tls {
         tls.validate()?;
+        return Err(ServerError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "TLS listener is not supported by this server build; refusing plaintext HTTP fallback",
+        )));
     }
     let listener = TcpListener::bind(config.bind_addr)
         .await

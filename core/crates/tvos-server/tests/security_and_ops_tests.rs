@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use tokio::sync::broadcast;
@@ -23,7 +23,7 @@ use tvos_server::security::{
     validate_pin_format,
 };
 use tvos_server::{
-    BoxFuture, CoreBackend, HealthSnapshot, ServerConfig, build_router_with_security,
+    BoxFuture, CoreBackend, HealthSnapshot, ServerConfig, ServerError, build_router_with_security,
     start_server_with_security,
 };
 
@@ -544,4 +544,122 @@ async fn ota_update_script_stages_verifies_checksum_swaps_and_rolls_back_on_heal
     );
 
     let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn start_server_with_security_refuses_plaintext_fallback_when_tls_is_configured() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(StubBackend::new());
+    let dir = temp_test_dir("zephyr-tls-start-test");
+    let cert_path = dir.join("server.crt");
+    let key_path = dir.join("server.key");
+
+    let cfg = ServerConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        playback_tick_interval: Duration::from_secs(60),
+        ..Default::default()
+    };
+
+    // Missing PEM files fail TLS validation before startup.
+    let invalid_res = start_server_with_security(
+        Arc::clone(&backend),
+        cfg.clone(),
+        SecurityConfig {
+            pin_guard: None,
+            tls: Some(TlsConfig {
+                cert_path: cert_path.clone(),
+                key_path: key_path.clone(),
+            }),
+        },
+    )
+    .await;
+    assert!(
+        matches!(invalid_res, Err(ServerError::Security(SecurityError::InvalidTlsConfig(_)))),
+        "invalid TLS config must fail validation"
+    );
+
+    // Valid PEM files must still refuse silent plaintext HTTP fallback.
+    std::fs::write(
+        &cert_path,
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write pem cert");
+    std::fs::write(
+        &key_path,
+        "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n",
+    )
+    .expect("write pem key");
+
+    let tls_res = start_server_with_security(
+        backend,
+        cfg,
+        SecurityConfig {
+            pin_guard: None,
+            tls: Some(TlsConfig {
+                cert_path,
+                key_path,
+            }),
+        },
+    )
+    .await;
+    match tls_res {
+        Err(ServerError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        }
+        Err(other) => panic!("expected Unsupported IO error refusing plaintext fallback, got {other:?}"),
+        Ok(server) => {
+            server.shutdown().await;
+            panic!("start_server_with_security must not silently serve plaintext HTTP when TLS is set");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pin_protected_router_allows_unauthenticated_cors_preflight() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(StubBackend::new());
+    let guard = Arc::new(PinGuard::new("4242", PinPolicy::default()).expect("create pin guard"));
+    let router = build_router_with_security(backend, &ServerConfig::default(), Some(guard));
+
+    let preflight = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/cache/logo/ch_1")
+                .header(header::ORIGIN, "http://192.168.1.42:5173")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("cors preflight request");
+    assert_eq!(preflight.status(), StatusCode::OK);
+    assert!(
+        preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_some(),
+        "CORS preflight response must include Access-Control-Allow-Origin"
+    );
+
+    let unauth_get = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/cache/logo/ch_1")
+                .header(header::ORIGIN, "http://192.168.1.42:5173")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("unauth GET request");
+    assert_eq!(unauth_get.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        unauth_get
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_some(),
+        "401 response must still include Access-Control-Allow-Origin"
+    );
 }
