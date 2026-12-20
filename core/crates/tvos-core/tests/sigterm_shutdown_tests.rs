@@ -33,6 +33,12 @@ fn free_local_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
+fn wait_poll_interval(dur: Duration) {
+    let pair = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+    let guard = pair.0.lock().expect("poll mutex");
+    let _ = pair.1.wait_timeout(guard, dur);
+}
+
 fn wait_for_health(port: u16, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -48,7 +54,7 @@ fn wait_for_health(port: u16, timeout: Duration) -> bool {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_poll_interval(Duration::from_millis(50));
     }
     false
 }
@@ -102,7 +108,7 @@ fn sigterm_triggers_graceful_exit_zero_and_wal_checkpoint() {
             let _ = fs::remove_dir_all(&data_dir);
             panic!("tvos-core did not exit within 10s after SIGTERM");
         }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_poll_interval(Duration::from_millis(50));
     };
 
     assert_eq!(

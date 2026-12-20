@@ -1,3 +1,9 @@
-# Cargo workspace build configuration for WSL2 / Linux targets.
+# Cargo workspace build configuration for WSL2 / Linux and Raspberry Pi 3B+ targets.
 [net]
 retry = 3
+
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
+
+[target.armv7-unknown-linux-gnueabihf]
+linker = "arm-linux-gnueabihf-gcc"

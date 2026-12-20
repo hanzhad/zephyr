@@ -1,0 +1,27 @@
+[Unit]
+Description=Zephyr tvOS Core Daemon
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zephyr
+Group=zephyr
+SupplementaryGroups=video render input audio
+PAMName=login
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+WorkingDirectory=/opt/zephyr
+ExecStart=/opt/zephyr/tvos-core --drm /dev/dri/card0 --bind 0.0.0.0:8080 --data-dir /var/lib/zephyr --tv-shell /opt/zephyr/tv-shell.js --remote-dist /opt/zephyr/phone-remote
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=15
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

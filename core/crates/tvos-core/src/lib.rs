@@ -50,14 +50,43 @@ pub async fn run_daemon(cli: Cli) -> Result<(), String> {
 
     tracing::info!(addr = %server.local_addr(), "tvos-core daemon listening");
 
-    tokio::signal::ctrl_c()
-        .await
-        .map_err(|e| format!("ctrl_c handler: {e}"))?;
+    wait_for_shutdown_signal().await?;
 
     tracing::info!("shutting down tvos-core daemon");
     server.shutdown().await;
     runtime.shutdown().await;
+    if let Err(err) = runtime.quick_resume_store().flush() {
+        tracing::warn!(error = %err, "quick_resume WAL flush failed during shutdown");
+    }
+    drop(runtime);
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm =
+            signal(SignalKind::terminate()).map_err(|e| format!("sigterm handler: {e}"))?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.map_err(|e| format!("ctrl_c handler: {e}"))?;
+                tracing::info!("received SIGINT");
+            }
+            _ = sigterm.recv() => {
+                tracing::info!("received SIGTERM");
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|e| format!("ctrl_c handler: {e}"))?;
+        tracing::info!("received SIGINT");
+        Ok(())
+    }
 }
 
 pub async fn run_smoke_e2e(cli: Cli) -> Result<(), String> {
