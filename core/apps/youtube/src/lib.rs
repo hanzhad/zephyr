@@ -3,6 +3,7 @@
 pub mod error;
 pub mod live_client;
 pub mod service;
+pub mod stream_extractor;
 
 pub use error::ServiceError;
 pub use live_client::LiveYouTubeClient;

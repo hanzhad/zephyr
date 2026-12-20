@@ -10,6 +10,10 @@ use crate::service::{
     YouTubeAccountContext, YouTubeApiClient, YouTubeApiRequest, YouTubeClientError,
     YouTubePageResponse, clean_youtube_text,
 };
+use crate::stream_extractor::{
+    InnertubePlayerHttp, ResolvedYouTubeStream, StreamExtractError, StreamPreferences,
+    extract_stream,
+};
 
 const INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
 const DATA_API_BASE: &str = "https://www.googleapis.com/youtube/v3";
@@ -123,6 +127,21 @@ impl LiveYouTubeClient {
             });
         }
         parse_data_api_v3_response(&json_body)
+    }
+
+    pub fn resolve_stream(
+        &self,
+        video_id: &str,
+        prefs: StreamPreferences,
+    ) -> Result<ResolvedYouTubeStream, StreamExtractError> {
+        extract_stream(self, video_id, prefs)
+    }
+}
+
+impl InnertubePlayerHttp for LiveYouTubeClient {
+    fn post_player(&self, url: &str, body: &Value) -> Result<(u16, Value), StreamExtractError> {
+        curl_json_post(url, body, self.oauth_token.as_deref())
+            .map_err(|e| StreamExtractError::Http(e.to_string()))
     }
 }
 
