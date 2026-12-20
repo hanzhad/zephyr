@@ -1,7 +1,14 @@
 use std::ffi::{CStr, CString};
+use std::net::SocketAddr;
 use std::os::raw::{c_int, c_void};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tvos_protocol::CastReceiverKind;
+
+use crate::airplay::{AirplayTransportHandle, CastDecoderSink, CastMediaStream, spawn_accept_loop};
 use crate::ffi;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -16,6 +23,8 @@ pub enum MiracastError {
     InvalidRtsp,
     #[error("invalid RTP packet")]
     InvalidRtp,
+    #[error("miracast transport I/O error: {0}")]
+    Io(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,6 +355,10 @@ impl RtspSink {
     pub fn playing_count(&self) -> u32 {
         self.callbacks.playing_count
     }
+
+    pub fn rtp_port(&self) -> u16 {
+        self.inner.rtp_port
+    }
 }
 
 impl Drop for RtspSink {
@@ -519,4 +532,106 @@ impl MiracastReceiver {
         self.peer_name = None;
         self.peer_rtsp_port = None;
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WpaP2pGoConfig {
+    pub interface: String,
+    pub device_name: String,
+    pub go_intent: u8,
+    pub rtsp_port: u16,
+    pub wfd_subelems_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WpaP2pEvent {
+    GroupStarted { interface: String, role: String, ssid: String, go_dev_addr: String },
+    GroupRemoved { interface: String, reason: String },
+    PeerConnected { peer_mac: String },
+    PeerDisconnected { peer_mac: String },
+}
+
+pub fn build_wpa_cli_p2p_go_commands(c: &WpaP2pGoConfig) -> Vec<Vec<String>> {
+    let sub = if c.wfd_subelems_hex.is_empty() { format!("00060011{:04x}0032", c.rtsp_port) } else { c.wfd_subelems_hex.clone() };
+    let intent = c.go_intent.min(15).to_string();
+    let cmd = |a: &[&str]| {
+        let mut v = vec!["wpa_cli".into(), "-i".into(), c.interface.clone()];
+        v.extend(a.iter().map(|s| (*s).into()));
+        v
+    };
+    vec![
+        cmd(&["SET", "device_name", &c.device_name]), cmd(&["SET", "p2p_go_intent", &intent]),
+        cmd(&["SET", "wifi_display", "1"]), cmd(&["WFD_SUBELEM_SET", "0", &sub]),
+        cmd(&["P2P_GROUP_ADD", "persistent=0"]), cmd(&["WPS_PBC"]),
+    ]
+}
+
+fn kv(line: &str, key: &str) -> String {
+    let p = format!("{key}=");
+    line.split_whitespace().find_map(|t| t.strip_prefix(&p)).map(|v| v.trim_matches('"').into()).unwrap_or_default()
+}
+
+pub fn parse_wpa_p2p_event(line: &str) -> Option<WpaP2pEvent> {
+    let t = line.trim();
+    let mut it = t.split_whitespace();
+    match it.next()? {
+        "P2P-GROUP-STARTED" => Some(WpaP2pEvent::GroupStarted {
+            interface: it.next()?.into(), role: it.next()?.into(),
+            ssid: kv(t, "ssid"), go_dev_addr: kv(t, "go_dev_addr"),
+        }),
+        "P2P-GROUP-REMOVED" => Some(WpaP2pEvent::GroupRemoved { interface: it.next()?.into(), reason: kv(t, "reason") }),
+        "AP-STA-CONNECTED" => Some(WpaP2pEvent::PeerConnected { peer_mac: it.next()?.into() }),
+        "AP-STA-DISCONNECTED" => Some(WpaP2pEvent::PeerDisconnected { peer_mac: it.next()?.into() }),
+        _ => None,
+    }
+}
+
+pub struct MiracastTransportHandle {
+    inner: AirplayTransportHandle,
+    rtp_port: u16,
+}
+
+impl MiracastTransportHandle {
+    pub fn local_addr(&self) -> SocketAddr { self.inner.local_addr() }
+    pub fn rtp_port(&self) -> u16 { self.rtp_port }
+    pub async fn stop(self) { self.inner.stop().await; }
+}
+
+async fn handle_wfd_conn(mut s: TcpStream, rx: Arc<Mutex<MiracastReceiver>>, sink: Option<Arc<dyn CastDecoderSink>>) {
+    let (mut tmp, mut started) = ([0u8; 4096], false);
+    while let Ok(n) = s.read(&mut tmp).await {
+        if n == 0 { break; }
+        let step = {
+            let Ok(mut g) = rx.lock() else { return; };
+            g.rtsp.feed(&tmp[..n]).ok().map(|_| (g.rtsp.drain_outgoing(), g.rtsp.is_playing(), g.rtsp.is_ended(), g.rtsp.rtp_port()))
+        };
+        let Some((out, playing, ended, rtp_port)) = step else {
+            let _ = s.write_all(b"RTSP/1.0 400 Bad Request\r\nConnection: close\r\n\r\n").await;
+            break;
+        };
+        if !out.is_empty() {
+            let buf: Vec<u8> = out.into_iter().flatten().collect();
+            if s.write_all(&buf).await.is_err() || s.flush().await.is_err() { break; }
+        }
+        if playing && !started {
+            started = true;
+            if let Some(ref sk) = sink { sk.on_stream_started(CastMediaStream::MiracastMpegTs { rtp_port }); }
+        }
+        if ended {
+            if let Some(ref sk) = sink { sk.on_stream_stopped(CastReceiverKind::Miracast); }
+            break;
+        }
+    }
+}
+
+pub async fn spawn_miracast_rtsp_listener(
+    bind: SocketAddr,
+    rx: Arc<Mutex<MiracastReceiver>>,
+    sink: Option<Arc<dyn CastDecoderSink>>,
+) -> Result<MiracastTransportHandle, MiracastError> {
+    let rtp_port = rx.lock().map(|r| r.rtsp.rtp_port()).map_err(|_| MiracastError::Io("miracast lock poisoned".into()))?;
+    let inner = spawn_accept_loop(bind, move |st| handle_wfd_conn(st, Arc::clone(&rx), sink.clone()))
+        .await
+        .map_err(|e| MiracastError::Io(e.to_string()))?;
+    Ok(MiracastTransportHandle { inner, rtp_port })
 }

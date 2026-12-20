@@ -1,5 +1,12 @@
 use std::ffi::{CStr, CString};
+use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tvos_protocol::CastReceiverKind;
 
 use crate::ffi;
 
@@ -84,6 +91,8 @@ pub enum AirplayError {
     FairPlayFailed,
     #[error("airplay PIN verification failed")]
     PinRejected,
+    #[error("airplay transport I/O error: {0}")]
+    Io(String),
 }
 
 /// Safe Rust wrapper around the C `tvos_airplay_relay_t` 8 MiB SPS-anchored ring buffer.
@@ -213,6 +222,14 @@ impl AirplayReceiver {
 
     pub fn fairplay_stage(&self) -> i32 {
         self.inner.fairplay_stage
+    }
+
+    pub fn video_port(&self) -> u16 {
+        self.inner.video_port
+    }
+
+    pub fn audio_port(&self) -> u16 {
+        self.inner.audio_port
     }
 
     pub fn verify_pin(&mut self, pin: &str) -> Result<(), AirplayError> {
@@ -353,3 +370,183 @@ impl Drop for AirplayReceiver {
 }
 
 unsafe impl Send for AirplayReceiver {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CastMediaStream {
+    AirplayAudio { rtp_port: u16 },
+    AirplayMirroring { video_port: u16 },
+    MiracastMpegTs { rtp_port: u16 },
+}
+
+pub trait CastDecoderSink: Send + Sync {
+    fn on_stream_started(&self, stream: CastMediaStream);
+    fn on_media_packet(&self, kind: CastReceiverKind, data: &[u8]);
+    fn on_stream_stopped(&self, kind: CastReceiverKind);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdnsServiceRecord {
+    pub service_type: String,
+    pub instance_name: String,
+    pub port: u16,
+    pub txt: Vec<(String, String)>,
+}
+
+impl MdnsServiceRecord {
+    pub fn encode_txt_wire(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (k, v) in &self.txt {
+            let e = format!("{k}={v}");
+            let len = e.len().min(u8::MAX as usize);
+            out.push(len as u8);
+            out.extend_from_slice(&e.as_bytes()[..len]);
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AirplayMdnsConfig {
+    pub device_name: String,
+    pub device_id: String,
+    pub model: String,
+    pub airplay_port: u16,
+    pub raop_port: u16,
+    pub pin_required: bool,
+}
+
+pub fn build_airplay_mdns_records(c: &AirplayMdnsConfig) -> (MdnsServiceRecord, MdnsServiceRecord) {
+    let (pw, flags) = if c.pin_required { ("true", "0x44") } else { ("false", "0x4") };
+    let kv = |p: &[(&str, &str)]| p.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+    let ap = MdnsServiceRecord {
+        service_type: "_airplay._tcp".into(),
+        instance_name: c.device_name.clone(),
+        port: c.airplay_port,
+        txt: kv(&[
+            ("deviceid", &c.device_id), ("features", "0x5A7FFFF7,0x1E"), ("flags", flags),
+            ("model", &c.model), ("pw", pw), ("srcvers", "220.68"), ("vv", "2"),
+        ]),
+    };
+    let raop = MdnsServiceRecord {
+        service_type: "_raop._tcp".into(),
+        instance_name: format!("{}@{}", c.device_id.replace(':', ""), c.device_name),
+        port: c.raop_port,
+        txt: kv(&[
+            ("txtvers", "1"), ("ch", "2"), ("cn", "0,1,2,3"), ("et", "0,3,5"), ("md", "0,1,2"),
+            ("pw", pw), ("sr", "44100"), ("ss", "16"), ("tp", "UDP"), ("vs", "220.68"), ("am", &c.model),
+        ]),
+    };
+    (ap, raop)
+}
+
+pub struct AirplayTransportHandle {
+    pub(crate) addr: SocketAddr,
+    pub(crate) tx: Option<oneshot::Sender<()>>,
+    pub(crate) task: tokio::task::JoinHandle<()>,
+    pub(crate) conns: Arc<Mutex<(bool, Vec<tokio::task::JoinHandle<()>>)>>,
+}
+
+impl AirplayTransportHandle {
+    pub fn local_addr(&self) -> SocketAddr { self.addr }
+    pub async fn stop(mut self) {
+        if let Some(tx) = self.tx.take() { let _ = tx.send(()); }
+        let _ = (&mut self.task).await;
+        let handles = self.conns.lock().map(|mut g| { g.0 = true; std::mem::take(&mut g.1) }).unwrap_or_default();
+        for h in handles {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+}
+
+impl Drop for AirplayTransportHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() { let _ = tx.send(()); }
+        self.task.abort();
+        if let Ok(mut g) = self.conns.lock() {
+            g.0 = true;
+            for h in g.1.drain(..) { h.abort(); }
+        }
+    }
+}
+
+pub(crate) async fn spawn_accept_loop<F, Fut>(bind: SocketAddr, mut on_conn: F) -> std::io::Result<AirplayTransportHandle>
+where
+    F: FnMut(TcpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let l = TcpListener::bind(bind).await?;
+    let addr = l.local_addr()?;
+    let (tx, mut stop) = oneshot::channel();
+    let conns = Arc::new(Mutex::new((false, Vec::<tokio::task::JoinHandle<()>>::new())));
+    let conns_bg = Arc::clone(&conns);
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                a = l.accept() => {
+                    let Ok((st, _)) = a else { break };
+                    if let Ok(mut g) = conns_bg.lock() {
+                        if g.0 { break; }
+                        g.1.retain(|j| !j.is_finished());
+                        g.1.push(tokio::spawn(on_conn(st)));
+                    }
+                }
+            }
+        }
+    });
+    Ok(AirplayTransportHandle { addr, tx: Some(tx), task, conns })
+}
+
+fn info_resp(cseq: &str, m: &AirplayMdnsConfig) -> Vec<u8> {
+    let body = format!("deviceid={}\r\nmodel={}\r\nname={}\r\nfeatures=0x5A7FFFF7,0x1E\r\nsrcvers=220.68\r\n", m.device_id, m.model, m.device_name);
+    let cs = if cseq.is_empty() { String::new() } else { format!("CSeq: {cseq}\r\n") };
+    format!("HTTP/1.1 200 OK\r\n{cs}Content-Type: text/plain\r\nContent-Length: {}\r\nServer: AirTunes/220.68\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+async fn handle_ap_conn(mut s: TcpStream, rx: Arc<Mutex<AirplayReceiver>>, m: AirplayMdnsConfig, sink: Option<Arc<dyn CastDecoderSink>>) {
+    let (mut buf, mut tmp, mut started) = (Vec::with_capacity(4096), [0u8; 2048], false);
+    while let Ok(n) = s.read(&mut tmp).await {
+        if n == 0 { break; }
+        buf.extend_from_slice(&tmp[..n]);
+        loop {
+            let res = {
+                let Ok(mut g) = rx.lock() else { return; };
+                g.feed_rtsp(&buf).map(|o| o.map(|out| (out, g.video_port(), g.audio_port())))
+            };
+            let (out, vp, ap) = match res {
+                Ok(Some(v)) => v,
+                Ok(None) => break,
+                Err(_) => { let _ = s.write_all(b"RTSP/1.0 400 Bad Request\r\nConnection: close\r\n\r\n").await; return; }
+            };
+            buf.drain(..out.consumed);
+            let resp = if out.request.method == "GET" && out.request.uri == "/info" { info_resp(&out.request.cseq, &m) } else { out.response };
+            if s.write_all(&resp).await.is_err() || s.flush().await.is_err() { return; }
+            if out.state == AirplayState::Recording && !started {
+                started = true;
+                if let Some(ref sk) = sink {
+                    sk.on_stream_started(if out.mode == AirplayMode::Mirroring {
+                        CastMediaStream::AirplayMirroring { video_port: vp }
+                    } else {
+                        CastMediaStream::AirplayAudio { rtp_port: ap }
+                    });
+                }
+            } else if out.state == AirplayState::Teardown {
+                started = false;
+                if let Some(ref sk) = sink { sk.on_stream_stopped(CastReceiverKind::Airplay); }
+                break;
+            }
+        }
+    }
+}
+
+pub async fn spawn_airplay_listener(
+    bind: SocketAddr,
+    rx: Arc<Mutex<AirplayReceiver>>,
+    mdns: AirplayMdnsConfig,
+    sink: Option<Arc<dyn CastDecoderSink>>,
+) -> Result<AirplayTransportHandle, AirplayError> {
+    spawn_accept_loop(bind, move |st| handle_ap_conn(st, Arc::clone(&rx), mdns.clone(), sink.clone()))
+        .await
+        .map_err(|e| AirplayError::Io(e.to_string()))
+}
