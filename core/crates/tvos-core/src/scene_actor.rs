@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -44,10 +45,18 @@ pub enum SceneActorMsg {
     },
 }
 
+struct DrmFdGuard(Arc<AtomicI32>);
+
+impl Drop for DrmFdGuard {
+    fn drop(&mut self) {
+        self.0.store(-1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub struct SceneActorHandle {
     tx: std_mpsc::Sender<SceneActorMsg>,
-    drm_fd: Option<i32>,
+    drm_fd: Arc<AtomicI32>,
 }
 
 impl SceneActorHandle {
@@ -63,8 +72,10 @@ impl SceneActorHandle {
         async_cmd_tx: tokio_mpsc::UnboundedSender<ClientCommand>,
         drm_device: Option<PathBuf>,
     ) -> Result<(Self, JoinHandle<()>), SceneError> {
+        let drm_fd_cell = Arc::new(AtomicI32::new(-1));
+        let actor_drm_fd = Arc::clone(&drm_fd_cell);
         let (init_tx, init_rx) =
-            std_mpsc::channel::<Result<(std_mpsc::Sender<SceneActorMsg>, Option<i32>), SceneError>>();
+            std_mpsc::channel::<Result<std_mpsc::Sender<SceneActorMsg>, SceneError>>();
 
         let thread_handle = thread::Builder::new()
             .name("tvos-scene-actor".to_owned())
@@ -90,20 +101,13 @@ impl SceneActorHandle {
                         return;
                     }
                 };
-                #[cfg(unix)]
-                let (_drm_file, drm_fd) = {
-                    use std::os::fd::AsRawFd;
-                    let file = drm_device.as_ref().and_then(|p| {
-                        std::fs::OpenOptions::new().read(true).write(true).open(p).ok()
-                    });
-                    let fd = file.as_ref().map(AsRawFd::as_raw_fd);
-                    (file, fd)
-                };
-                #[cfg(not(unix))]
-                let drm_fd: Option<i32> = None;
+                if let Some(fd) = engine.renderer.drm_fd() {
+                    actor_drm_fd.store(fd, Ordering::SeqCst);
+                }
+                let _drm_fd_guard = DrmFdGuard(actor_drm_fd);
 
                 let (actor_tx, actor_rx) = std_mpsc::channel::<SceneActorMsg>();
-                if init_tx.send(Ok((actor_tx, drm_fd))).is_err() {
+                if init_tx.send(Ok(actor_tx)).is_err() {
                     return;
                 }
                 let mut video_frame_hook: Option<VideoFrameRenderHook> = None;
@@ -223,15 +227,26 @@ impl SceneActorHandle {
             })
             .map_err(|e| SceneError::QuickJs(format!("spawn scene actor thread: {e}")))?;
 
-        let (tx, drm_fd) = init_rx
+        let tx = init_rx
             .recv()
             .map_err(|e| SceneError::QuickJs(format!("scene actor init recv: {e}")))??;
 
-        Ok((Self { tx, drm_fd }, thread_handle))
+        Ok((
+            Self {
+                tx,
+                drm_fd: drm_fd_cell,
+            },
+            thread_handle,
+        ))
     }
 
-    pub const fn drm_fd(&self) -> Option<i32> {
-        self.drm_fd
+    pub fn drm_fd(&self) -> Option<i32> {
+        let fd = self.drm_fd.load(Ordering::SeqCst);
+        (fd >= 0).then_some(fd)
+    }
+
+    pub fn drm_fd_cell(&self) -> Arc<AtomicI32> {
+        Arc::clone(&self.drm_fd)
     }
 
     pub fn set_video_frame_hook(&self, hook: Option<VideoFrameRenderHook>) {

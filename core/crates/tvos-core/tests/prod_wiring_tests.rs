@@ -12,8 +12,8 @@ use tvos_core::runtime::{
 };
 use tvos_core::{CoreConfig, CoreRuntime};
 use tvos_protocol::{
-    CastControlAction, CastReceiverKind, ChannelSummary, ClientCommand, ContentSource,
-    NavigationKey, PlaybackMode, PlayerController, WebAppName,
+    CastControlAction, CastOwner, CastReceiverKind, CecControlAction, ChannelSummary,
+    ClientCommand, ContentSource, NavigationKey, PlaybackMode, PlayerController, WebAppName,
 };
 use tvos_server::CoreBackend;
 
@@ -324,6 +324,80 @@ async fn inbound_key_adapter_maps_evdev_and_cec_events_and_dispatches_to_runtime
         })
     );
     assert_eq!(runtime.dispatch_inbound_key(ev_release), None);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn cec_standby_and_wake_execute_display_os_transitions() {
+    let runtime = CoreRuntime::new(CoreConfig::default())
+        .await
+        .expect("CoreRuntime::new");
+
+    let standby_err = runtime
+        .handle_command(ClientCommand::CecControl {
+            tx_id: 31,
+            action: CecControlAction::Standby,
+        })
+        .await;
+    assert!(standby_err.is_empty(), "Standby failed: {standby_err:?}");
+
+    let wake_err = runtime
+        .handle_command(ClientCommand::CecControl {
+            tx_id: 32,
+            action: CecControlAction::Wake,
+        })
+        .await;
+    assert!(wake_err.is_empty(), "Wake failed: {wake_err:?}");
+
+    let actions = runtime.display_executor().recorded_actions();
+    let standby_idx = actions
+        .iter()
+        .position(|a| matches!(a, TransitionAction::CecStandby))
+        .unwrap_or_else(|| panic!("expected CecStandby in {actions:?}"));
+    let wake_idx = actions
+        .iter()
+        .position(|a| matches!(a, TransitionAction::CecWake))
+        .unwrap_or_else(|| panic!("expected CecWake in {actions:?}"));
+    assert!(
+        standby_idx < wake_idx,
+        "expected CecStandby before CecWake in {actions:?}"
+    );
+    assert!(
+        actions.contains(&TransitionAction::KmsDpms(false)),
+        "expected KmsDpms(false) in {actions:?}"
+    );
+    assert!(
+        actions.contains(&TransitionAction::KmsDpms(true)),
+        "expected KmsDpms(true) in {actions:?}"
+    );
+
+    let mock_standby_err = runtime
+        .handle_command(ClientCommand::MockSimulateCast {
+            owner: CastOwner::Standby,
+            app_name: None,
+        })
+        .await;
+    assert!(mock_standby_err.is_empty());
+    let mock_wake_err = runtime
+        .handle_command(ClientCommand::MockSimulateCast {
+            owner: CastOwner::Shell,
+            app_name: None,
+        })
+        .await;
+    assert!(mock_wake_err.is_empty());
+
+    let after_mock = runtime.display_executor().recorded_actions();
+    let standby_count = after_mock
+        .iter()
+        .filter(|a| matches!(a, TransitionAction::CecStandby))
+        .count();
+    let wake_count = after_mock
+        .iter()
+        .filter(|a| matches!(a, TransitionAction::CecWake))
+        .count();
+    assert_eq!(standby_count, 2, "expected 2 CecStandby in {after_mock:?}");
+    assert_eq!(wake_count, 2, "expected 2 CecWake in {after_mock:?}");
 
     runtime.shutdown().await;
 }

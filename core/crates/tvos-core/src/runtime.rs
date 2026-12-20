@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -121,6 +121,40 @@ impl RuntimeDisplayOsExecutor {
             }
             if let Some(fd) = drm_fd {
                 exec = exec.with_drm_fd(fd);
+            }
+            Self::Linux(exec)
+        }
+    }
+
+    pub fn for_mode_with_live_drm_fd(
+        headless: bool,
+        drm_device: Option<PathBuf>,
+        drm_fd_cell: Arc<AtomicI32>,
+    ) -> Self {
+        if headless {
+            Self::Recording(RecordingOsExecutor::new())
+        } else {
+            let mut exec = LinuxDisplayOsExecutor::new();
+            if let Some(dev) = drm_device {
+                exec = exec.with_drm_device(dev);
+            }
+            if drm_fd_cell.load(Ordering::SeqCst) >= 0 {
+                exec = exec.with_drm_master_hook(move |acquire| {
+                    let fd = drm_fd_cell.load(Ordering::SeqCst);
+                    if fd < 0 {
+                        return Err(DisplayOsError::DrmMaster(
+                            "scene actor DRM fd is closed".to_owned(),
+                        ));
+                    }
+                    let action = if acquire {
+                        TransitionAction::AcquireDrmMaster
+                    } else {
+                        TransitionAction::ReleaseDrmMaster
+                    };
+                    LinuxDisplayOsExecutor::new()
+                        .with_drm_fd(fd)
+                        .execute(&action)
+                });
             }
             Self::Linux(exec)
         }
@@ -602,10 +636,10 @@ impl CoreRuntime {
         let (scene_actor, scene_thread) =
             SceneActorHandle::spawn_with_drm(image_provider, js_cmd_tx, config.drm_device.clone())
                 .map_err(|e| format!("SceneActor: {e}"))?;
-        let display_executor = RuntimeDisplayOsExecutor::for_mode(
+        let display_executor = RuntimeDisplayOsExecutor::for_mode_with_live_drm_fd(
             config.headless,
             config.drm_device.clone(),
-            scene_actor.drm_fd(),
+            scene_actor.drm_fd_cell(),
         );
         let display_os_machine = Mutex::new(DisplayStateMachine::new());
 
@@ -1133,6 +1167,7 @@ impl CoreRuntime {
             {
                 let _ = self.cast_manager.stop_receiver(prev_kind);
                 let _ = self.arbitrator.release_cast("", true);
+                self.apply_display_os_transition(DisplayState::Shell, None, None, None);
             }
         }
 
@@ -1704,6 +1739,12 @@ impl CoreRuntime {
                                         None,
                                     )
                                 {
+                                    self.apply_display_os_transition(
+                                        DisplayState::Standby,
+                                        Some("standby"),
+                                        None,
+                                        None,
+                                    );
                                     self.emit_core_event(CoreEvent::CastState { cast: cast_snap });
                                 }
                             }
@@ -1902,6 +1943,12 @@ impl CoreRuntime {
                             self.arbitrator
                                 .acquire_cast(CastOwner::Standby, "standby", None, None)
                         {
+                            self.apply_display_os_transition(
+                                DisplayState::Standby,
+                                Some("standby"),
+                                None,
+                                None,
+                            );
                             snap.since_ms = now_ms;
                             self.emit_core_event(CoreEvent::CastState { cast: snap });
                         }
