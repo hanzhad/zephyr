@@ -69,6 +69,61 @@ static EGLDisplay open_surfaceless_or_default_display(int *out_surfaceless) {
     return EGL_NO_DISPLAY;
 }
 
+static int choose_headless_config(
+    EGLDisplay dpy,
+    int surfaceless,
+    EGLint renderable_bit,
+    EGLConfig *out_config
+) {
+    EGLConfig cfg = NULL;
+    EGLint num_configs = 0;
+    if (surfaceless) {
+        const EGLint full_attribs[] = {
+            EGL_RENDERABLE_TYPE, renderable_bit,
+            EGL_RED_SIZE, 8,
+            EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, 8,
+            EGL_STENCIL_SIZE, 8,
+            EGL_NONE
+        };
+        if (eglChooseConfig(dpy, full_attribs, &cfg, 1, &num_configs) && num_configs > 0) {
+            *out_config = cfg;
+            return 1;
+        }
+        const EGLint minimal_attribs[] = {
+            EGL_RENDERABLE_TYPE, renderable_bit,
+            EGL_RED_SIZE, 8,
+            EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, 8,
+            EGL_NONE
+        };
+        num_configs = 0;
+        if (eglChooseConfig(dpy, minimal_attribs, &cfg, 1, &num_configs) && num_configs > 0) {
+            *out_config = cfg;
+            return 1;
+        }
+        return 0;
+    }
+
+    const EGLint pbuffer_attribs[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_RENDERABLE_TYPE, renderable_bit,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_STENCIL_SIZE, 8,
+        EGL_NONE
+    };
+    if (eglChooseConfig(dpy, pbuffer_attribs, &cfg, 1, &num_configs) && num_configs > 0) {
+        *out_config = cfg;
+        return 1;
+    }
+    return 0;
+}
+
 int tvos_egl_create_headless(TvosEglContext **out_ctx, int *out_err) {
     if (!out_ctx) {
         if (out_err) *out_err = EGL_BAD_PARAMETER;
@@ -93,55 +148,41 @@ int tvos_egl_create_headless(TvosEglContext **out_ctx, int *out_err) {
     int supports_surfaceless_ctx = has_extension(dpy_exts, "EGL_KHR_surfaceless_context");
 
     EGLConfig config = NULL;
-    EGLint num_configs = 0;
+    EGLSurface surface = EGL_NO_SURFACE;
+    EGLint gles_version = 3;
+    int used_surfaceless = 0;
+    int has_config = 0;
 
     if (supports_surfaceless_ctx) {
-        const EGLint cfg_attribs_surfaceless[] = {
-            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-            EGL_RED_SIZE, 8,
-            EGL_GREEN_SIZE, 8,
-            EGL_BLUE_SIZE, 8,
-            EGL_ALPHA_SIZE, 8,
-            EGL_STENCIL_SIZE, 8,
-            EGL_NONE
-        };
-        if (!eglChooseConfig(dpy, cfg_attribs_surfaceless, &config, 1, &num_configs) || num_configs == 0) {
-            const EGLint cfg_attribs_minimal[] = {
-                EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-                EGL_RED_SIZE, 8,
-                EGL_GREEN_SIZE, 8,
-                EGL_BLUE_SIZE, 8,
-                EGL_ALPHA_SIZE, 8,
-                EGL_NONE
-            };
-            eglChooseConfig(dpy, cfg_attribs_minimal, &config, 1, &num_configs);
+        if (choose_headless_config(dpy, 1, EGL_OPENGL_ES3_BIT, &config)) {
+            used_surfaceless = 1;
+            has_config = 1;
+            gles_version = 3;
+        } else if (choose_headless_config(dpy, 1, EGL_OPENGL_ES2_BIT, &config)) {
+            used_surfaceless = 1;
+            has_config = 1;
+            gles_version = 2;
         }
     }
 
-    EGLSurface surface = EGL_NO_SURFACE;
-    if (!supports_surfaceless_ctx || num_configs == 0) {
-        const EGLint cfg_attribs_pbuffer[] = {
-            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-            EGL_RED_SIZE, 8,
-            EGL_GREEN_SIZE, 8,
-            EGL_BLUE_SIZE, 8,
-            EGL_ALPHA_SIZE, 8,
-            EGL_STENCIL_SIZE, 8,
-            EGL_NONE
-        };
-        num_configs = 0;
-        if (!eglChooseConfig(dpy, cfg_attribs_pbuffer, &config, 1, &num_configs) || num_configs == 0) {
+    if (!has_config) {
+        if (choose_headless_config(dpy, 0, EGL_OPENGL_ES3_BIT, &config)) {
+            has_config = 1;
+            gles_version = 3;
+        } else if (choose_headless_config(dpy, 0, EGL_OPENGL_ES2_BIT, &config)) {
+            has_config = 1;
+            gles_version = 2;
+        } else {
             if (out_err) *out_err = (int)eglGetError();
             eglTerminate(dpy);
             return -4;
         }
-        const EGLint pbuffer_attribs[] = {
+        const EGLint pbuffer_surface_attribs[] = {
             EGL_WIDTH, 16,
             EGL_HEIGHT, 16,
             EGL_NONE
         };
-        surface = eglCreatePbufferSurface(dpy, config, pbuffer_attribs);
+        surface = eglCreatePbufferSurface(dpy, config, pbuffer_surface_attribs);
         if (surface == EGL_NO_SURFACE) {
             if (out_err) *out_err = (int)eglGetError();
             eglTerminate(dpy);
@@ -149,11 +190,35 @@ int tvos_egl_create_headless(TvosEglContext **out_ctx, int *out_err) {
         }
     }
 
-    const EGLint ctx_attribs[] = {
-        EGL_CONTEXT_CLIENT_VERSION, 3,
-        EGL_NONE
-    };
-    EGLContext ctx = eglCreateContext(dpy, config, EGL_NO_CONTEXT, ctx_attribs);
+    const EGLint ctx_attribs_es3[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+    const EGLint ctx_attribs_es2[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    EGLContext ctx = eglCreateContext(
+        dpy, config, EGL_NO_CONTEXT,
+        gles_version == 3 ? ctx_attribs_es3 : ctx_attribs_es2
+    );
+    if (ctx == EGL_NO_CONTEXT && gles_version == 3) {
+        EGLConfig es2_config = NULL;
+        if (choose_headless_config(dpy, used_surfaceless, EGL_OPENGL_ES2_BIT, &es2_config)) {
+            if (!used_surfaceless) {
+                if (surface != EGL_NO_SURFACE) {
+                    eglDestroySurface(dpy, surface);
+                }
+                const EGLint pbuffer_surface_attribs[] = {
+                    EGL_WIDTH, 16,
+                    EGL_HEIGHT, 16,
+                    EGL_NONE
+                };
+                surface = eglCreatePbufferSurface(dpy, es2_config, pbuffer_surface_attribs);
+                if (surface == EGL_NO_SURFACE) {
+                    if (out_err) *out_err = (int)eglGetError();
+                    eglTerminate(dpy);
+                    return -5;
+                }
+            }
+            config = es2_config;
+            ctx = eglCreateContext(dpy, config, EGL_NO_CONTEXT, ctx_attribs_es2);
+        }
+    }
     if (ctx == EGL_NO_CONTEXT) {
         if (out_err) *out_err = (int)eglGetError();
         if (surface != EGL_NO_SURFACE) {
