@@ -470,6 +470,24 @@ pub fn sd_notify(state: &str) -> Result<bool, DiagnosticsError> {
     SdNotifier::from_env().notify(state)
 }
 
+/// Collect a hardware health report and emit `STATUS=...` + `WATCHDOG=1` via `sd_notify`.
+pub fn publish_health_watchdog(notifier: &SdNotifier, probe: &dyn HardwareProbe, thresholds: &HealthThresholds) -> DeviceHealthReport {
+    let report = collect_health_report(probe, thresholds);
+    let temp = report.temp_celsius.map_or_else(|| "n/a".into(), |t| format!("{t:.1}C"));
+    let mem = report.memory.map_or_else(|| "n/a".into(), |m| format!("{:.0}%", m.mem_available_pct()));
+    let status = format!("temp={temp} mem_avail={mem} warnings={}", report.warnings.len());
+    if !report.is_healthy() {
+        tracing::warn!(warnings = ?report.warnings, %status, "hardware health warnings");
+    }
+    if let Err(err) = notifier.notify_status(&status) {
+        tracing::warn!(error = %err, "sd_notify STATUS failed");
+    }
+    if let Err(err) = notifier.notify_watchdog() {
+        tracing::warn!(error = %err, "sd_notify WATCHDOG=1 failed");
+    }
+    report
+}
+
 #[cfg(unix)]
 fn send_sd_notify_datagram(addr: &str, state: &str) -> Result<(), DiagnosticsError> {
     use std::os::unix::net::UnixDatagram;

@@ -4,7 +4,7 @@ use std::time::Duration;
 use tvos_core::diagnostics::{
     DeviceHealthReport, DiagnosticsError, FakeHardwareProbe, HealthThresholds, HealthWarning,
     SdNotifier, ThrottleFlags, collect_health_report, parse_get_throttled, parse_measure_temp,
-    parse_meminfo,
+    parse_meminfo, publish_health_watchdog,
 };
 
 #[test]
@@ -220,4 +220,44 @@ fn sd_notify_delivers_datagrams_over_abstract_unix_socket() {
 
     let n2 = receiver.recv(&mut buf).unwrap();
     assert_eq!(&buf[..n2], b"WATCHDOG=1");
+}
+
+#[test]
+fn publish_health_watchdog_emits_status_and_watchdog_over_unix_socket() {
+    let dir = std::env::temp_dir().join(format!(
+        "zephyr-sd-watchdog-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("watchdog.sock");
+
+    let receiver = UnixDatagram::bind(&sock_path).unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let notifier = SdNotifier::from_socket(Some(sock_path.to_string_lossy().into_owned()));
+    let probe = FakeHardwareProbe::from_outputs(
+        "temp=51.2'C\n",
+        "throttled=0x0\n",
+        "MemTotal: 1000000 kB\nMemAvailable: 500000 kB\nSwapTotal: 524288 kB\nSwapFree: 400000 kB\n",
+    );
+
+    let report = publish_health_watchdog(&notifier, &probe, &HealthThresholds::default());
+    assert!(report.is_healthy());
+    assert_eq!(report.temp_celsius, Some(51.2));
+
+    let mut buf = [0u8; 256];
+    let n1 = receiver.recv(&mut buf).unwrap();
+    let status = std::str::from_utf8(&buf[..n1]).unwrap();
+    assert!(status.starts_with("STATUS="), "unexpected status: {status}");
+    assert!(status.contains("temp=51.2C"), "missing temp in {status}");
+    assert!(status.contains("mem_avail=50%"), "missing mem_avail in {status}");
+    assert!(status.contains("warnings=0"), "missing warnings in {status}");
+
+    let n2 = receiver.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n2], b"WATCHDOG=1");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -57,8 +57,24 @@ pub async fn run_daemon(cli: Cli) -> Result<(), String> {
         tracing::warn!(error = %err, "sd_notify READY=1 failed");
     }
 
+    let watchdog_task = notifier.is_enabled().then(|| {
+        let wd = notifier.clone();
+        tokio::spawn(async move {
+            let (probe, thresholds) = (diagnostics::LinuxHardwareProbe::new(), diagnostics::HealthThresholds::default());
+            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                ticker.tick().await;
+                let (p, n) = (probe.clone(), wd.clone());
+                let _ = tokio::task::spawn_blocking(move || diagnostics::publish_health_watchdog(&n, &p, &thresholds)).await;
+            }
+        })
+    });
+
     wait_for_shutdown_signal().await?;
 
+    if let Some(task) = watchdog_task {
+        task.abort();
+    }
     if let Err(err) = notifier.notify_stopping() {
         tracing::warn!(error = %err, "sd_notify STOPPING=1 failed");
     }
