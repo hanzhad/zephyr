@@ -1,6 +1,7 @@
 //! `tvos-core` — Single-process daemon wiring all tvOS subsystems and HTTP/WebSocket transport.
 
 pub mod cli;
+pub mod diagnostics;
 pub mod runtime;
 pub mod scene_actor;
 pub mod seed;
@@ -51,8 +52,32 @@ pub async fn run_daemon(cli: Cli) -> Result<(), String> {
 
     tracing::info!(addr = %server.local_addr(), "tvos-core daemon listening");
 
+    let notifier = diagnostics::SdNotifier::from_env();
+    if let Err(err) = notifier.notify_ready() {
+        tracing::warn!(error = %err, "sd_notify READY=1 failed");
+    }
+
+    let watchdog_task = notifier.is_enabled().then(|| {
+        let wd = notifier.clone();
+        tokio::spawn(async move {
+            let (probe, thresholds) = (diagnostics::LinuxHardwareProbe::new(), diagnostics::HealthThresholds::default());
+            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                ticker.tick().await;
+                let (p, n) = (probe.clone(), wd.clone());
+                let _ = tokio::task::spawn_blocking(move || diagnostics::publish_health_watchdog(&n, &p, &thresholds)).await;
+            }
+        })
+    });
+
     wait_for_shutdown_signal().await?;
 
+    if let Some(task) = watchdog_task {
+        task.abort();
+    }
+    if let Err(err) = notifier.notify_stopping() {
+        tracing::warn!(error = %err, "sd_notify STOPPING=1 failed");
+    }
     tracing::info!("shutting down tvos-core daemon");
     server.shutdown().await;
     runtime.shutdown().await;
