@@ -4,6 +4,7 @@ pub mod error;
 pub mod ram_store;
 pub mod snapshot;
 pub mod state_store;
+pub mod token_store;
 pub mod webp;
 
 pub use error::StoreError;
@@ -16,6 +17,9 @@ pub use snapshot::{CatalogSnapshot, load_catalog_snapshot_file, save_catalog_sna
 pub use state_store::{
     FavouriteRecord, MAX_SNAPSHOT_BYTES, MAX_THUMBNAIL_BYTES, QuickResumeEntry, QuickResumeStore,
     ResumeRecord, StateStore,
+};
+pub use token_store::{
+    ApiCredentials, AuthTokens, ServiceTokens, TOKEN_STORE_SCHEMA_VERSION, TokenStore,
 };
 pub use tvos_protocol::ImageProvider;
 pub use webp::{
