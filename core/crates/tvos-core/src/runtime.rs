@@ -339,6 +339,7 @@ pub struct CoreConfig {
     pub sweettv_live: bool,
     pub sweettv_settings: Option<PathBuf>,
     pub youtube_live: bool,
+    pub idle_standby_secs: u64,
 }
 
 impl Default for CoreConfig {
@@ -352,6 +353,7 @@ impl Default for CoreConfig {
             sweettv_live: false,
             sweettv_settings: None,
             youtube_live: false,
+            idle_standby_secs: crate::cli::DEFAULT_IDLE_STANDBY_SECS,
         }
     }
 }
@@ -441,11 +443,14 @@ pub struct CoreRuntime {
     js_cmd_task: Mutex<Option<TokioJoinHandle<()>>>,
     input_task: Mutex<Option<TokioJoinHandle<()>>>,
     purge_task: Mutex<Option<TokioJoinHandle<()>>>,
+    idle_standby_task: Mutex<Option<TokioJoinHandle<()>>>,
     events_tx: broadcast::Sender<CoreEvent>,
     mutable: Arc<Mutex<CoreMutableState>>,
     bg_semaphore: Arc<Semaphore>,
     last_ack_tx_id: Arc<AtomicU64>,
     server_time_ms: Arc<AtomicI64>,
+    last_activity_ms: Arc<AtomicI64>,
+    idle_standby_ms: i64,
     boot_instant: Instant,
 }
 
@@ -715,6 +720,7 @@ impl CoreRuntime {
             js_cmd_task: Mutex::new(None),
             input_task: Mutex::new(None),
             purge_task: Mutex::new(None),
+            idle_standby_task: Mutex::new(None),
             events_tx,
             mutable: Arc::new(Mutex::new(CoreMutableState {
                 system,
@@ -729,6 +735,10 @@ impl CoreRuntime {
             bg_semaphore: Arc::new(Semaphore::new(3)),
             last_ack_tx_id: Arc::new(AtomicU64::new(0)),
             server_time_ms: Arc::new(AtomicI64::new(now_ms)),
+            last_activity_ms: Arc::new(AtomicI64::new(now_ms)),
+            idle_standby_ms: i64::try_from(config.idle_standby_secs)
+                .unwrap_or(i64::MAX / 1000)
+                .saturating_mul(1000),
             boot_instant: Instant::now(),
         });
 
@@ -797,6 +807,32 @@ impl CoreRuntime {
             }
         });
         *runtime.purge_task.lock().expect("purge_task lock") = Some(purge_task);
+
+        // Periodic inactivity check for automatic TV + stick standby (default 30 min)
+        if runtime.idle_standby_ms > 0 {
+            let rt_idle = Arc::downgrade(&runtime);
+            let idle_task = tokio::spawn(async move {
+                let mut iv = tokio::time::interval(Duration::from_secs(30));
+                iv.tick().await;
+                loop {
+                    iv.tick().await;
+                    let Some(rt) = rt_idle.upgrade() else {
+                        break;
+                    };
+                    let now = rt.monotonic_now_ms();
+                    if rt.check_idle_standby(now) {
+                        tracing::info!(
+                            idle_standby_ms = rt.idle_standby_ms,
+                            "entered auto-standby after inactivity timeout"
+                        );
+                    }
+                }
+            });
+            *runtime
+                .idle_standby_task
+                .lock()
+                .expect("idle_standby_task lock") = Some(idle_task);
+        }
 
         if !config.headless {
             runtime.install_stream_resolver(live_yt_stream);
@@ -1260,6 +1296,15 @@ impl CoreRuntime {
             task.abort();
             let _ = task.await;
         }
+        let idle_task = self
+            .idle_standby_task
+            .lock()
+            .expect("idle_standby_task lock")
+            .take();
+        if let Some(task) = idle_task {
+            task.abort();
+            let _ = task.await;
+        }
         let purge_task = self.purge_task.lock().expect("purge_task lock").take();
         if let Some(task) = purge_task {
             task.abort();
@@ -1461,8 +1506,116 @@ impl CoreRuntime {
         true
     }
 
+    pub fn last_activity_ms(&self) -> i64 {
+        self.last_activity_ms.load(Ordering::SeqCst)
+    }
+
+    pub fn record_activity(&self, now_ms: i64) {
+        self.last_activity_ms.fetch_max(now_ms, Ordering::SeqCst);
+    }
+
+    fn is_user_activity_command(cmd: &ClientCommand) -> bool {
+        !matches!(
+            cmd,
+            ClientCommand::CecControl {
+                action: CecControlAction::Standby,
+                ..
+            } | ClientCommand::SubscribeEpg { .. }
+                | ClientCommand::LoadCatalog { .. }
+                | ClientCommand::InjectMockFault { .. }
+        )
+    }
+
+    fn wake_from_standby_if_needed(&self) {
+        if self.arbitrator.current_state().owner != CastOwner::Standby {
+            return;
+        }
+        match self.cec.wake() {
+            Ok(new_cec) => {
+                let sys = {
+                    let mut guard = self.mutable.lock().expect("mutable lock");
+                    guard.system.cec_state = new_cec;
+                    guard.system.clone()
+                };
+                let _ = self.release_cast_to_shell();
+                self.emit_core_event(CoreEvent::SystemState { system: sys });
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "auto-wake CEC command failed; restoring shell");
+                let _ = self.release_cast_to_shell();
+            }
+        }
+    }
+
+    /// Evaluates inactivity timeout and transitions to `Standby` + HDMI-CEC TV sleep if idle.
+    pub fn check_idle_standby(&self, now_ms: i64) -> bool {
+        if self.idle_standby_ms <= 0 {
+            return false;
+        }
+        let prev_state = self.arbitrator.current_state();
+        if prev_state.owner != CastOwner::Shell {
+            return false;
+        }
+        let snap = self.player.snapshot();
+        if snap.mode != PlaybackMode::Idle && !snap.paused {
+            self.record_activity(now_ms);
+            return false;
+        }
+        let idle_for_ms = now_ms.saturating_sub(self.last_activity_ms());
+        if idle_for_ms < self.idle_standby_ms {
+            return false;
+        }
+
+        if snap.mode != PlaybackMode::Idle
+            && let Ok(stopped) = self
+                .player
+                .execute_command(&ClientCommand::StopPlayback { tx_id: 0 }, now_ms)
+        {
+            self.arbitrator.set_playing(false);
+            let synced = self.sync_player_snapshot(stopped);
+            self.emit_core_event(CoreEvent::PlayerState { player: synced });
+        }
+
+        if let Ok(cast_snap) = self.arbitrator.acquire_cast(
+            CastOwner::Standby,
+            "idle-standby",
+            None,
+            None,
+        ) {
+            match self.cec.standby() {
+                Ok(new_cec) => {
+                    let sys = {
+                        let mut guard = self.mutable.lock().expect("mutable lock");
+                        guard.system.cec_state = new_cec;
+                        guard.system.clone()
+                    };
+                    self.emit_core_event(CoreEvent::SystemState { system: sys });
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "auto-standby CEC command failed");
+                }
+            }
+            self.apply_display_os_transition(&prev_state, DisplayState::Standby, None);
+            self.emit_core_event(CoreEvent::CastState { cast: cast_snap });
+            return true;
+        }
+        false
+    }
+
     async fn execute_command(&self, cmd: ClientCommand) -> Vec<CoreEvent> {
         let now_ms = self.monotonic_now_ms();
+        if Self::is_user_activity_command(&cmd) {
+            self.record_activity(now_ms);
+            if !matches!(
+                cmd,
+                ClientCommand::CecControl {
+                    action: CecControlAction::Wake,
+                    ..
+                }
+            ) {
+                self.wake_from_standby_if_needed();
+            }
+        }
 
         // Check INJECT_MOCK_FAULT on tx-bearing commands
         if let Some(tx_id) = cmd.tx_id() {
