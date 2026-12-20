@@ -27,4 +27,10 @@ pub enum PluginError {
     InvalidUrl(String),
     #[error("invalid HTTP header: {0}")]
     InvalidHeader(String),
+    #[error("host fetch denied: {0}")]
+    HostFetchDenied(String),
+    #[error("host fetch failed: {0}")]
+    HostFetchFailed(String),
+    #[error("plugin not found: {0}")]
+    PluginNotFound(String),
 }
