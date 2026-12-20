@@ -60,7 +60,7 @@ import {
   type GuideRow,
 } from '../utils/channels.js';
 import { useTimelineEngine, type TimelineEngineApi } from './useTimelineEngine.js';
-import { LANGUAGE_CATALOG, resolveLanguageOption } from '@tvos/ui-kit';
+import { KEYBOARD_ROWS, LANGUAGE_CATALOG, resolveLanguageOption } from '@tvos/ui-kit';
 
 export interface ToastNotice {
   id: number;
@@ -282,7 +282,7 @@ function normalizeSweetTvGenreChips(
 
 const SORT_CYCLE = ['popular', 'imdb', 'newest', 'alpha'] as const;
 
-const SEARCH_PRESETS = ['', 'Дюна', 'Кайдаша', 'Холостяк', 'Карпати', 'МастерШеф'] as const;
+const SEARCH_PRESETS = ['Дюна', 'Кайдаша', 'Холостяк', 'Карпати', 'МастерШеф'] as const;
 
 export interface TvShellStore {
   locale: LocaleCode;
@@ -2064,18 +2064,22 @@ export function useTvShellStore(
               txId: timeline.allocateTxId(),
               service: 'sweettv',
               flow: 'signin',
-              action: 'start',
+              action: system.sweettvSignedIn ? 'sign_out' : 'start',
             });
-            setFocus((p) => closeTopModalFocus(p));
+            if (!system.sweettvSignedIn) {
+              setFocus((p) => closeTopModalFocus(p));
+            }
           } else if (idx === 7) {
             bridge.sendCommand({
               type: 'ONBOARDING_ACTION',
               txId: timeline.allocateTxId(),
               service: 'youtube',
               flow: 'signin',
-              action: 'start',
+              action: system.ytSignedIn ? 'sign_out' : 'start',
             });
-            setFocus((p) => closeTopModalFocus(p));
+            if (!system.ytSignedIn) {
+              setFocus((p) => closeTopModalFocus(p));
+            }
           } else if (idx === 8) {
             bridge.sendCommand({
               type: 'ONBOARDING_ACTION',
@@ -2139,18 +2143,22 @@ export function useTvShellStore(
               txId: timeline.allocateTxId(),
               service: 'sweettv',
               flow: 'signin',
-              action: 'start',
+              action: system.sweettvSignedIn ? 'sign_out' : 'start',
             });
-            setFocus((p) => closeTopModalFocus(p));
+            if (!system.sweettvSignedIn) {
+              setFocus((p) => closeTopModalFocus(p));
+            }
           } else if (curFocus.modalIndex === 1) {
             bridge.sendCommand({
               type: 'ONBOARDING_ACTION',
               txId: timeline.allocateTxId(),
               service: 'youtube',
               flow: 'signin',
-              action: 'start',
+              action: system.ytSignedIn ? 'sign_out' : 'start',
             });
-            setFocus((p) => closeTopModalFocus(p));
+            if (!system.ytSignedIn) {
+              setFocus((p) => closeTopModalFocus(p));
+            }
           } else if (curFocus.modalIndex === 2) {
             bridge.sendCommand({
               type: 'ONBOARDING_ACTION',
@@ -2183,8 +2191,19 @@ export function useTvShellStore(
         }
 
         if (modal === 'search_input') {
+          let nextQ: string | null = null;
           if (curFocus.modalIndex < SEARCH_PRESETS.length) {
-            const nextQ = SEARCH_PRESETS[curFocus.modalIndex];
+            nextQ = SEARCH_PRESETS[curFocus.modalIndex];
+          } else if (curFocus.modalIndex >= 5 && curFocus.modalIndex < 34) {
+            const m = curFocus.modalIndex;
+            const rows = KEYBOARD_ROWS[locale === 'en' ? 'qwerty' : 'cyrillic'];
+            const token = m < 15 ? rows[0]?.[m - 5] : m < 25 ? rows[1]?.[m - 15] : rows[2]?.[m - 25];
+            if (token === 'GO') nextQ = searchDraft;
+            else if (token === 'DEL') { setSearchDraft((p) => p.slice(0, -1)); return; }
+            else if (token === 'SPACE') { setSearchDraft((p) => `${p} `); return; }
+            else if (token) { setSearchDraft((p) => `${p}${token}`); return; }
+          }
+          if (nextQ !== null) {
             setSearchDraft(nextQ);
             if (searchInputTarget === 'sweettv') {
               setSweettvQuery(nextQ);
@@ -2920,7 +2939,7 @@ export function useTvShellStore(
         if (activeModalNow === 'accounts') return { tabs: 0, actions: 0, list: 4 };
         if (activeModalNow === 'webapps') return { tabs: 0, actions: 0, list: 5 };
         if (activeModalNow === 'search_input') {
-          return { tabs: 0, actions: 0, list: SEARCH_PRESETS.length + 1 };
+          return { tabs: 0, actions: 0, list: 35 };
         }
         return { tabs: 0, actions: 1, list: 0 };
       })();
@@ -2957,6 +2976,16 @@ export function useTvShellStore(
       };
 
       let outcome = stepFocus(cur, key, ctx);
+
+      if (outcome.effect?.type === 'CANCEL_ONBOARDING' && activeOnboardingDoc) {
+        bridge.sendCommand({
+          type: 'ONBOARDING_ACTION',
+          txId: timeline.allocateTxId(),
+          service: activeOnboardingDoc.service,
+          flow: activeOnboardingDoc.flow,
+          action: 'cancel',
+        });
+      }
 
       if (outcome.effect?.type === 'NAVIGATE_HOME' || outcome.effect?.type === 'NAVIGATE_BACK_APP') {
         if (cur.screen === 'sweettv' || cur.screen === 'youtube') {

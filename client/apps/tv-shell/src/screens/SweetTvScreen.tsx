@@ -24,7 +24,11 @@ import {
   type LiveChannelItem,
   type ThemeMode,
 } from '@tvos/ui-kit';
-import type { FocusState, SweetTvSectionId } from '../focus-engine.js';
+import {
+  getSweetTvGridGeometry,
+  type FocusState,
+  type SweetTvSectionId,
+} from '../focus-engine.js';
 import type { TvShellStore } from '../hooks/useTvShellStore.js';
 import {
   buildSplitEpgProgramRows,
@@ -61,8 +65,6 @@ const SORT_LABEL_KEY: Record<string, Parameters<typeof t>[1]> = {
 
 const LIVE_VISIBLE_ROWS = 7;
 const LIVE_MAX_VISIBLE_CHIPS = 4;
-const CATALOG_COLUMNS = 6;
-const CATALOG_VISIBLE_ROWS = 2;
 
 function getLiveNavLabel(locale: LocaleCode): string {
   if (locale === 'uk') return 'Ефір';
@@ -367,6 +369,8 @@ export function SweetTvScreen({
     label: chip.label,
   }));
 
+  const { cols: CATALOG_COLUMNS, visibleRows: CATALOG_VISIBLE_ROWS } =
+    getSweetTvGridGeometry(focus.sweettvSection, store.miniPlayerActive);
   const totalRows = Math.ceil(sweettvItems.length / CATALOG_COLUMNS);
   const maxCatalogScroll = Math.max(0, totalRows - CATALOG_VISIBLE_ROWS);
   const safeCatalogScrollRow =

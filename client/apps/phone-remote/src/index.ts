@@ -26,6 +26,8 @@ export {
   pickScrubReleasePosition,
   resolveNextUpForPhone,
   resolvePhoneImageUrl,
+  resolvePhoneRemoteLocation,
   type CatalogCacheKeyParams,
   type ImagePrefetchLoader,
+  type PhoneRemoteLocationConfig,
 } from './utils.js';

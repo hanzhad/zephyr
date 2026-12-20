@@ -17,7 +17,7 @@ import {
 
 export type KeyboardLayoutId = 'qwerty' | 'cyrillic' | 'numeric';
 
-const KEYBOARD_ROWS: Record<KeyboardLayoutId, readonly (readonly string[])[]> = {
+export const KEYBOARD_ROWS: Record<KeyboardLayoutId, readonly (readonly string[])[]> = {
   qwerty: [
     ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'],
     ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', 'DEL'],

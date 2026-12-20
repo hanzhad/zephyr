@@ -1,7 +1,6 @@
 import type { ReactElement } from 'react';
 import { t } from '@tvos/protocol';
 import {
-  BaseInput,
   Box,
   COLORS,
   GlassButton,
@@ -9,7 +8,6 @@ import {
   GlassModal,
   GlassToast,
   Icon,
-  OptionRow,
   QrPairingCard,
   RADII,
   SAFE_MARGIN_H,
@@ -21,6 +19,7 @@ import {
   TV_HEIGHT,
   TV_WIDTH,
   Text,
+  TvKeyboard,
   TvOsSystemTemplate,
   type ThemeMode,
 } from '@tvos/ui-kit';
@@ -33,7 +32,7 @@ export interface SystemOverlaysProps {
   theme?: ThemeMode;
 }
 
-const SEARCH_PRESETS = ['', 'Дюна', 'Кайдаша', 'Холостяк', 'Карпати', 'МастерШеф'] as const;
+const SEARCH_PRESETS = ['Дюна', 'Кайдаша', 'Холостяк', 'Карпати', 'МастерШеф'] as const;
 
 export function SystemOverlays({ store, theme = 'light' }: SystemOverlaysProps): ReactElement | null {
   const { activeModal, cast, locale, focus, system, toast, timeline, searchDraft } = store;
@@ -216,36 +215,33 @@ export function SystemOverlays({ store, theme = 'light' }: SystemOverlaysProps):
         <GlassModal
           title={t(locale, 'common.search')}
           subtitle={t(locale, 'sweettv.searchPrompt')}
-          width={880}
+          width={920}
           secondaryActions={[
             {
               id: 'close',
               label: t(locale, 'common.close'),
               icon: 'close',
               variant: 'ghost',
-              focused: focus.modalIndex === SEARCH_PRESETS.length,
+              focused: focus.modalIndex === 34,
             },
           ]}
           theme={theme}
         >
-          <Stack direction="column" gap={SPACING.sm}>
-            <BaseInput
-              value={searchDraft}
-              placeholder={t(locale, 'sweettv.searchPrompt')}
-              leading={<Icon name="search" size={18} color={COLORS.textSecondary} />}
-              focused={false}
-              theme={theme}
-            />
-            {SEARCH_PRESETS.map((preset, idx) => (
-              <OptionRow
-                key={preset || '__clear__'}
-                label={preset || t(locale, 'common.clear')}
-                icon="search"
-                focused={focus.modalIndex === idx}
-                theme={theme}
-              />
-            ))}
-          </Stack>
+          <TvKeyboard
+            value={searchDraft}
+            placeholder={t(locale, 'sweettv.searchPrompt')}
+            layout={locale === 'en' ? 'qwerty' : 'cyrillic'}
+            presets={SEARCH_PRESETS}
+            focusedPresetIndex={focus.modalIndex < 5 ? focus.modalIndex : -1}
+            focusedRow={
+              focus.modalIndex >= 5 && focus.modalIndex < 15 ? 0 : focus.modalIndex >= 15 && focus.modalIndex < 25 ? 1 : focus.modalIndex >= 25 && focus.modalIndex < 34 ? 2 : -1
+            }
+            focusedCol={
+              focus.modalIndex >= 5 && focus.modalIndex < 15 ? focus.modalIndex - 5 : focus.modalIndex >= 15 && focus.modalIndex < 25 ? focus.modalIndex - 15 : focus.modalIndex >= 25 && focus.modalIndex < 34 ? focus.modalIndex - 25 : -1
+            }
+            submitLabel={t(locale, 'common.search')}
+            theme={theme}
+          />
         </GlassModal>
       ) : null}
 

@@ -465,6 +465,7 @@ impl OnboardingService {
                     "key wizard actions are not valid for signin flow".to_owned(),
                 ));
             }
+            (_, OnboardingActionKind::SignOut) => { guard.docs.remove(&key); return Ok(CoreEvent::OnboardingState { docs: guard.docs.values().cloned().collect() }); }
         };
 
         guard_doc_no_secrets(&doc)?;

@@ -59,15 +59,29 @@ export interface CreateTransportOptions {
   locationProtocol?: string;
 }
 
-export function parseTransportOptions(search: string): ParsedTransportOptions {
+export function parseTransportOptions(
+  search: string,
+  defaults?: { defaultHost?: string }
+): ParsedTransportOptions {
   const query = search.startsWith('?') ? search.slice(1) : search;
   const params = new URLSearchParams(query);
 
   const rawHost = params.get('host')?.trim();
-  const host = rawHost && rawHost.length > 0 ? rawHost : undefined;
+  const fallbackHost = defaults?.defaultHost?.trim();
+  const host =
+    rawHost && rawHost.length > 0
+      ? rawHost
+      : fallbackHost && fallbackHost.length > 0
+        ? fallbackHost
+        : undefined;
 
   const rawDemo = params.get('demo')?.trim().toLowerCase();
-  const explicitDemo = rawDemo === '1' || rawDemo === 'true';
+  const rawMock = params.get('mock')?.trim().toLowerCase();
+  const explicitDemo =
+    rawDemo === '1' ||
+    rawDemo === 'true' ||
+    rawMock === '1' ||
+    rawMock === 'true';
   const demo = host ? explicitDemo : true;
 
   const rawLang = params.get('lang')?.trim().toLowerCase();

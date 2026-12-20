@@ -802,6 +802,17 @@ pub enum OnboardingActionKind {
     StepNext,
     TickToggle,
     KeysValidated,
+    #[serde(rename = "sign_out")] SignOut,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingCredentials { pub api_key: String, pub client_id: String, pub client_secret: String }
+
+impl std::fmt::Debug for OnboardingCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnboardingCredentials([REDACTED])")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -928,6 +939,7 @@ pub enum ClientCommand {
         tick_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checks: Option<YtKeyChecks>,
+        #[serde(default)] credentials: Option<OnboardingCredentials>,
     },
     #[serde(rename_all = "camelCase")]
     SetSystemPref {

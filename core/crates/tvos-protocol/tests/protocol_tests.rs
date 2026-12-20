@@ -375,6 +375,7 @@ fn all_client_commands_and_navigation_keys_round_trip() {
                 client_id: true,
                 secret: true,
             }),
+            credentials: None,
         },
         ClientCommand::SetSystemPref {
             tx_id: 13,

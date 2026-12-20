@@ -384,4 +384,106 @@ describe('TvShellApp zero-sleep integration flows', () => {
     expect(h.getTexts()).not.toContain('Language (28)');
     h.unmount();
   });
+
+  it('allows moving between OnboardingOverlay buttons and cancelling via BACK', async () => {
+    const h = createShellHarness('en');
+    await h.boot();
+
+    await h.emit({
+      type: 'ONBOARDING_STATE',
+      docs: [
+        {
+          v: 1,
+          service: 'sweettv',
+          flow: 'signin',
+          state: 'active',
+          step: 0,
+          title: { tv: 'Sign in to SWEET.TV', phone: 'Sign in' },
+          steps: [{ id: 's1', tv: 'Enter code', phone: 'Enter code' }],
+          code: 'ABCD-1234',
+          expiresMs: FIXED_NOW_MS + 600_000,
+        },
+      ],
+    });
+
+    // Move to Renew button (index 1) and press OK -> action: 'renew'
+    await h.press('RIGHT', 'OK');
+    const renewCmd = h.sentCommands.find(
+      (c): c is Extract<ClientCommand, { type: 'ONBOARDING_ACTION' }> =>
+        c.type === 'ONBOARDING_ACTION' && c.action === 'renew'
+    );
+    expect(renewCmd).toBeDefined();
+    expect(renewCmd?.service).toBe('sweettv');
+
+    // Press BACK -> action: 'cancel'
+    await h.press('BACK');
+    const cancelCmd = h.sentCommands.find(
+      (c): c is Extract<ClientCommand, { type: 'ONBOARDING_ACTION' }> =>
+        c.type === 'ONBOARDING_ACTION' && c.action === 'cancel'
+    );
+    expect(cancelCmd).toBeDefined();
+    expect(cancelCmd?.service).toBe('sweettv');
+    h.unmount();
+  });
+
+  it('mounts TvKeyboard in TV search overlay and submits typed query', async () => {
+    const h = createShellHarness('en');
+    await h.boot();
+
+    // Home -> SWEET.TV -> MENU -> LEFT (movies) -> settle -> DOWN (chips) -> UP (header[0] Search) -> OK
+    await h.press('OK', 'MENU', 'LEFT');
+    await h.advance(320);
+    await h.press('DOWN', 'UP', 'OK');
+    expect(h.getTexts()).toContain('QWERTY');
+    expect(h.getTexts()).toContain('Q');
+
+    // Move DOWN from presets row to keyboard row 0 ('Q'), press OK to type 'Q',
+    // then move to 'GO' (row 2 col 8) and press OK to submit
+    await h.press('DOWN', 'OK');
+    expect(h.getTexts()).toContain('Q');
+
+    await h.press('DOWN', 'DOWN', 'RIGHT', 'RIGHT', 'RIGHT', 'RIGHT', 'RIGHT', 'RIGHT', 'RIGHT', 'RIGHT', 'OK');
+    const searchLoad = h.sentCommands.find(
+      (c): c is Extract<ClientCommand, { type: 'LOAD_CATALOG' }> =>
+        c.type === 'LOAD_CATALOG' && c.query === 'Q'
+    );
+    expect(searchLoad).toBeDefined();
+    h.unmount();
+  });
+
+  it('dispatches sign_out from TV Settings when account is signed in and start when signed out', async () => {
+    const h = createShellHarness('en');
+    await h.boot({ sweettvSignedIn: true, ytSignedIn: true });
+
+    // Open Settings (index 3 on Home)
+    await h.press('RIGHT', 'RIGHT', 'RIGHT', 'OK');
+    // Navigate down from row 0 (Language) -> row 1 (Audio) -> row 2 (Quality) -> row 3 (SWEET.TV account, idx 6)
+    await h.press('DOWN', 'DOWN', 'DOWN', 'OK');
+    const sweetSignOut = h.sentCommands.find(
+      (c): c is Extract<ClientCommand, { type: 'ONBOARDING_ACTION' }> =>
+        c.type === 'ONBOARDING_ACTION' && c.service === 'sweettv'
+    );
+    expect(sweetSignOut?.action).toBe('sign_out');
+
+    // Navigate down to row 4 (YouTube account, idx 7) and press OK
+    await h.press('DOWN', 'OK');
+    const ytSignOut = h.sentCommands.find(
+      (c): c is Extract<ClientCommand, { type: 'ONBOARDING_ACTION' }> =>
+        c.type === 'ONBOARDING_ACTION' && c.service === 'youtube'
+    );
+    expect(ytSignOut?.action).toBe('sign_out');
+
+    // When signed out, activating SWEET.TV dispatches action: 'start'
+    await h.emit({
+      type: 'SYSTEM_STATE',
+      system: makeSystem({ sweettvSignedIn: false, ytSignedIn: false }),
+    });
+    await h.press('UP', 'OK');
+    const sweetStart = h.sentCommands.filter(
+      (c): c is Extract<ClientCommand, { type: 'ONBOARDING_ACTION' }> =>
+        c.type === 'ONBOARDING_ACTION' && c.service === 'sweettv' && c.action === 'start'
+    );
+    expect(sweetStart).toHaveLength(1);
+    h.unmount();
+  });
 });

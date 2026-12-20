@@ -329,10 +329,12 @@ export type ClientCommand =
         | 'renew'
         | 'step_next'
         | 'tick_toggle'
-        | 'keys_validated';
+        | 'keys_validated'
+        | 'sign_out';
       step?: number;
       tickId?: string;
       checks?: { key: boolean; clientId: boolean; secret: boolean };
+      credentials?: { apiKey: string; clientId: string; clientSecret: string };
     }
   | {
       type: 'SET_SYSTEM_PREF';

@@ -1,19 +1,19 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { createTransport, parseTransportOptions } from '@tvos/mock-core';
+import { createTransport } from '@tvos/mock-core';
 import { PhoneRemoteApp } from './PhoneRemoteApp.js';
+import { resolvePhoneRemoteLocation } from './utils.js';
 
-const options = parseTransportOptions(window.location.search);
+const options = resolvePhoneRemoteLocation(window.location.search, window.location);
 const transport = createTransport({
   host: options.host,
   demo: options.demo,
   initialLang: options.lang,
   latencyMs: options.latencyMs,
+  locationProtocol: options.locationProtocol,
 });
 
-const baseHttpUrl = options.host
-  ? `${window.location.protocol === 'https:' ? 'https:' : 'http:'}//${options.host}`
-  : undefined;
+const baseHttpUrl = options.baseHttpUrl;
 
 const params = new URLSearchParams(window.location.search);
 const tabParam = params.get('tab');
