@@ -57,3 +57,17 @@ fn tvos_cast_uses_portable_c_char_buffers_for_aarch64() {
         "miracast.rs must use std::ffi::c_char instead of i8 for aarch64 compatibility"
     );
 }
+
+#[test]
+fn egl_headless_surfaceless_and_es3_ctx_failure_reselect_es2_config() {
+    let path = repo_core_dir().join("crates/tvos-scene/csrc/egl_headless.c");
+    let src = fs::read_to_string(&path).expect("read egl_headless.c");
+    assert!(
+        src.contains("choose_headless_config(dpy, 1, EGL_OPENGL_ES2_BIT"),
+        "surfaceless path must fall back to EGL_OPENGL_ES2_BIT before attempting pbuffer"
+    );
+    assert!(
+        src.contains("choose_headless_config(dpy, used_surfaceless, EGL_OPENGL_ES2_BIT"),
+        "ES3 eglCreateContext fallback must re-select an EGL_OPENGL_ES2_BIT config"
+    );
+}
