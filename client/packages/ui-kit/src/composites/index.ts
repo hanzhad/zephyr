@@ -58,6 +58,7 @@ export {
 } from './StatusPill.js';
 export { KeycapHint, type KeycapHintProps } from './KeycapHint.js';
 export {
+  KEYBOARD_ROWS,
   TvKeyboard,
   type TvKeyboardProps,
   type KeyboardLayoutId,

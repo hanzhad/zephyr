@@ -51,8 +51,16 @@ export function getSweetTvGridGeometry(
   if (section === 'channels') {
     return { cols: 1, visibleRows: 7 };
   }
-  return { cols: miniPlayerActive ? 3 : 5, visibleRows: 1 };
+  return { cols: miniPlayerActive ? 4 : 6, visibleRows: 2 };
 }
+
+export const SEARCH_MODAL_ROW_MAP: readonly (readonly number[])[] = [
+  [0, 1, 2, 3, 4],
+  [5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+  [15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
+  [25, 26, 27, 28, 29, 30, 31, 32, 33],
+  [34],
+];
 
 export const SETTINGS_ROW_MAP: readonly (readonly number[])[] = [
   [0], // Row 0: Language selector (28-language vertical scroll)
@@ -387,6 +395,7 @@ export interface FocusStepOutcome {
     | { type: 'OPEN_MINI_PLAYER' }
     | { type: 'MINIMIZE_PLAYER' }
     | { type: 'CLOSE_MODAL'; modal: ActiveModalType }
+    | { type: 'CANCEL_ONBOARDING' }
     | { type: 'NAVIGATE_HOME' }
     | { type: 'NAVIGATE_BACK_APP' };
 }
@@ -430,8 +439,29 @@ export function stepFocus(
     };
   }
 
-  // Cast/Onboarding overlays intercept BACK/OK directly
-  if (ctx.castBlocking || ctx.onboardingActive) {
+  // Cast overlay intercepts BACK/OK directly
+  if (ctx.castBlocking) {
+    return { state };
+  }
+
+  // Onboarding overlay: cycle 3 action buttons (0=Next, 1=Renew, 2=Cancel) and cancel on BACK
+  if (ctx.onboardingActive) {
+    if (key === 'LEFT' || key === 'UP') {
+      return {
+        state: { ...state, modalIndex: Math.max(0, state.modalIndex - 1) },
+      };
+    }
+    if (key === 'RIGHT' || key === 'DOWN') {
+      return {
+        state: { ...state, modalIndex: Math.min(2, state.modalIndex + 1) },
+      };
+    }
+    if (key === 'BACK') {
+      return {
+        state: { ...state, modalIndex: 0 },
+        effect: { type: 'CANCEL_ONBOARDING' },
+      };
+    }
     return { state };
   }
 
@@ -541,6 +571,22 @@ export function stepFocus(
         };
       }
       return stepSettingsModalFocus(state, key);
+    }
+    if (activeModal === 'search_input') {
+      if (key === 'BACK') {
+        return {
+          state: closeTopModalFocus(state),
+          effect: { type: 'CLOSE_MODAL', modal: activeModal },
+        };
+      }
+      const r = SEARCH_MODAL_ROW_MAP.findIndex((row) => row.includes(state.modalIndex));
+      const rowIdx = r >= 0 ? r : 0;
+      const colIdx = Math.max(0, SEARCH_MODAL_ROW_MAP[rowIdx].indexOf(state.modalIndex));
+      if (key === 'LEFT' && colIdx > 0) return { state: { ...state, modalIndex: SEARCH_MODAL_ROW_MAP[rowIdx][colIdx - 1] } };
+      if (key === 'RIGHT' && colIdx + 1 < SEARCH_MODAL_ROW_MAP[rowIdx].length) return { state: { ...state, modalIndex: SEARCH_MODAL_ROW_MAP[rowIdx][colIdx + 1] } };
+      if (key === 'UP' && rowIdx > 0) { const tr = SEARCH_MODAL_ROW_MAP[rowIdx - 1]; return { state: { ...state, modalIndex: tr[Math.min(colIdx, tr.length - 1)] } }; }
+      if (key === 'DOWN' && rowIdx + 1 < SEARCH_MODAL_ROW_MAP.length) { const tr = SEARCH_MODAL_ROW_MAP[rowIdx + 1]; return { state: { ...state, modalIndex: tr[Math.min(colIdx, tr.length - 1)] } }; }
+      return { state };
     }
     if (key === 'BACK') {
       return {

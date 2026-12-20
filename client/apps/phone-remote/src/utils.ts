@@ -9,6 +9,7 @@ import {
   type LocaleCode,
   type VodCatalogItem,
 } from '@tvos/protocol';
+import { parseTransportOptions } from '@tvos/mock-core';
 
 export interface ScrubSample {
   timeMs: number;
@@ -611,4 +612,30 @@ export function needsVodDetailHydration(
     return false;
   }
   return !item.description;
+}
+
+export interface PhoneRemoteLocationConfig {
+  host?: string;
+  demo: boolean;
+  lang?: LocaleCode;
+  latencyMs?: number;
+  baseHttpUrl?: string;
+  locationProtocol?: string;
+}
+
+export function resolvePhoneRemoteLocation(
+  search: string,
+  location: { host?: string; protocol?: string }
+): PhoneRemoteLocationConfig {
+  const options = parseTransportOptions(search, {
+    defaultHost: location.host,
+  });
+  const scheme = location.protocol === 'https:' ? 'https:' : 'http:';
+  const baseHttpUrl =
+    !options.demo && options.host ? `${scheme}//${options.host}` : undefined;
+  return {
+    ...options,
+    baseHttpUrl,
+    locationProtocol: location.protocol,
+  };
 }

@@ -1904,6 +1904,23 @@ export class MockCoreEngine implements CoreTransport {
         ? cmd.tickId
         : undefined;
 
+    if (cmd.action === 'sign_out') {
+      if (cmd.service === 'sweettv') {
+        this.system.sweettvSignedIn = false;
+      } else if (cmd.service === 'youtube') {
+        this.system.ytSignedIn = false;
+      }
+      this.emitEvent({
+        type: 'SYSTEM_STATE',
+        system: cloneSystem(this.system),
+      });
+      this.emitEvent({
+        type: 'ONBOARDING_STATE',
+        docs: this.onboardingDocs.map(cloneOnboardingDoc),
+      });
+      return;
+    }
+
     let docIndex = this.onboardingDocs.findIndex(
       (d) => d.service === cmd.service && d.flow === cmd.flow
     );
