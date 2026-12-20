@@ -3,10 +3,15 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ClientCommand, CoreEvent, CoreTransport } from '@tvos/protocol';
-import { MockCoreEngine } from '@tvos/mock-core';
+import {
+  MockCoreEngine,
+  WebSocketTransport,
+  createTransport,
+} from '@tvos/mock-core';
 import {
   PhoneImageCache,
   PhoneRemoteApp,
+  resolvePhoneRemoteLocation,
 } from '../src/index.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -412,7 +417,7 @@ describe('PhoneRemoteApp', () => {
     expect(byTestId(container, 'nav-tab-watch').textContent).toContain('Смотреть');
   });
 
-  it('validates YouTube Key Wizard locally and never transmits AIza or GOCSPX secrets', () => {
+  it('validates YouTube Key Wizard and dispatches credentials to core without leaking them in events or logs', () => {
     const { sentCommands, receivedEvents } = mountApp();
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
@@ -446,17 +451,20 @@ describe('PhoneRemoteApp', () => {
       clientId: true,
       secret: true,
     });
+    expect(onboardingCmds[0].credentials).toEqual({
+      apiKey: fakeKey,
+      clientId: fakeClientId,
+      clientSecret: fakeSecret,
+    });
 
-    const serializedCmds = JSON.stringify(sentCommands);
     const serializedEvents = JSON.stringify(receivedEvents);
-    expect(serializedCmds).not.toContain('AIza');
-    expect(serializedCmds).not.toContain('GOCSPX');
     expect(serializedEvents).not.toContain('AIza');
     expect(serializedEvents).not.toContain('GOCSPX');
     expect(logSpy).not.toHaveBeenCalled();
 
-    // Inputs cleared immediately after validation
+    // Inputs cleared immediately after dispatch
     expect(keyInput.value).toBe('');
+    expect(clientInput.value).toBe('');
     expect(secretInput.value).toBe('');
     logSpy.mockRestore();
   });
@@ -1321,5 +1329,76 @@ describe('PhoneRemoteApp', () => {
     const qrSvg = obSheet.querySelector('[data-testid="qr-code-svg"] svg');
     expect(qrSvg).toBeTruthy();
     expect(qrSvg?.querySelector('path')).toBeTruthy();
+  });
+
+  it('defaults Phone Remote transport to same-origin ws/wss when ?host= is omitted and supports ?mock=1', () => {
+    const httpCfg = resolvePhoneRemoteLocation('', {
+      host: '192.168.1.50:8080',
+      protocol: 'http:',
+    });
+    expect(httpCfg.demo).toBe(false);
+    expect(httpCfg.host).toBe('192.168.1.50:8080');
+    expect(httpCfg.baseHttpUrl).toBe('http://192.168.1.50:8080');
+
+    const openedUrls: string[] = [];
+    class FakeWs {
+      readyState = 0;
+      onopen: ((ev: unknown) => void) | null = null;
+      onclose: ((ev: { code?: number; reason?: string }) => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      constructor(url: string) {
+        openedUrls.push(url);
+      }
+      send(): void {}
+      close(): void {}
+    }
+
+    const wsHttp = createTransport({
+      host: httpCfg.host,
+      demo: httpCfg.demo,
+      locationProtocol: httpCfg.locationProtocol,
+      WebSocketImpl: FakeWs,
+    });
+    expect(wsHttp).toBeInstanceOf(WebSocketTransport);
+    wsHttp.connect();
+    expect(openedUrls[0]).toBe('ws://192.168.1.50:8080/ws');
+    wsHttp.disconnect();
+
+    const httpsCfg = resolvePhoneRemoteLocation('', {
+      host: 'zephyr.local',
+      protocol: 'https:',
+    });
+    expect(httpsCfg.demo).toBe(false);
+    expect(httpsCfg.baseHttpUrl).toBe('https://zephyr.local');
+    const wsHttps = createTransport({
+      host: httpsCfg.host,
+      demo: httpsCfg.demo,
+      locationProtocol: httpsCfg.locationProtocol,
+      WebSocketImpl: FakeWs,
+    });
+    expect(wsHttps).toBeInstanceOf(WebSocketTransport);
+    wsHttps.connect();
+    expect(openedUrls[1]).toBe('wss://zephyr.local/ws');
+    wsHttps.disconnect();
+
+    const mockCfg = resolvePhoneRemoteLocation('?mock=1', {
+      host: '192.168.1.50:8080',
+      protocol: 'http:',
+    });
+    expect(mockCfg.demo).toBe(true);
+    expect(mockCfg.baseHttpUrl).toBeUndefined();
+    const mockTransport = createTransport({
+      host: mockCfg.host,
+      demo: mockCfg.demo,
+      autoStartTimers: false,
+    });
+    expect(mockTransport).toBeInstanceOf(MockCoreEngine);
+
+    const demoCfg = resolvePhoneRemoteLocation('?demo=1', {
+      host: '192.168.1.50:8080',
+      protocol: 'http:',
+    });
+    expect(demoCfg.demo).toBe(true);
   });
 });

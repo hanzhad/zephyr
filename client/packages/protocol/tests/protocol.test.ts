@@ -85,6 +85,7 @@ const ONBOARDING_ACTIONS = new Set([
   'step_next',
   'tick_toggle',
   'keys_validated',
+  'sign_out',
 ]);
 const MOCK_FAULTS = new Set(['next_command_error', 'latency_ms', 'clear']);
 
@@ -821,7 +822,17 @@ function parseClientCommandWire(raw: string): ClientCommand {
     case 'ONBOARDING_ACTION':
       assertAllowedKeys(
         obj,
-        new Set(['type', 'txId', 'service', 'flow', 'action', 'step', 'tickId', 'checks']),
+        new Set([
+          'type',
+          'txId',
+          'service',
+          'flow',
+          'action',
+          'step',
+          'tickId',
+          'checks',
+          'credentials',
+        ]),
         '$'
       );
       assertNonNegInt(obj.txId, '$.txId');
@@ -839,6 +850,18 @@ function parseClientCommandWire(raw: string): ClientCommand {
           assertBoolean(c.key, `${p}.key`);
           assertBoolean(c.clientId, `${p}.clientId`);
           assertBoolean(c.secret, `${p}.secret`);
+        },
+        '$'
+      );
+      assertOptional(
+        obj,
+        'credentials',
+        (v, p) => {
+          const c = assertObject(v, p);
+          assertAllowedKeys(c, new Set(['apiKey', 'clientId', 'clientSecret']), p);
+          assertString(c.apiKey, `${p}.apiKey`);
+          assertString(c.clientId, `${p}.clientId`);
+          assertString(c.clientSecret, `${p}.clientSecret`);
         },
         '$'
       );

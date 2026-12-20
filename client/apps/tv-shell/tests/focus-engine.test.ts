@@ -330,8 +330,8 @@ describe('focus-engine', () => {
     expect(hdr.zone).toBe('sweettv_header');
     expect(hdr.index).toBe(3);
 
-    // VodCinemaTemplate (movies, inactive): cols = 5, visibleRows = 1 -> DOWN scrolls row
-    const cinemaCtx = makeCtx({ miniPlayerActive: false });
+    // SweetTvScreen catalog (movies, inactive): cols = 6, visibleRows = 2 -> DOWN moves by 6
+    const cinemaCtx = makeCtx({ miniPlayerActive: false, sweettvCardsCount: 18 });
     let vod: FocusState = {
       ...createInitialFocusState(),
       screen: 'sweettv',
@@ -341,11 +341,14 @@ describe('focus-engine', () => {
       gridScrollRow: 0,
     };
     vod = stepFocus(vod, 'DOWN', cinemaCtx).state;
-    expect(vod.index).toBe(5);
+    expect(vod.index).toBe(6);
+    expect(vod.gridScrollRow).toBe(0);
+    vod = stepFocus(vod, 'DOWN', cinemaCtx).state;
+    expect(vod.index).toBe(12);
     expect(vod.gridScrollRow).toBe(1);
 
-    // VodCinemaTemplate (movies, active MiniPlayer): cols = 3, visibleRows = 1 -> DOWN scrolls row
-    const cinemaMiniCtx = makeCtx({ miniPlayerActive: true });
+    // SweetTvScreen catalog (movies, active MiniPlayer): cols = 4, visibleRows = 2 -> DOWN moves by 4
+    const cinemaMiniCtx = makeCtx({ miniPlayerActive: true, sweettvCardsCount: 12 });
     let vodMini: FocusState = {
       ...createInitialFocusState(),
       screen: 'sweettv',
@@ -355,7 +358,10 @@ describe('focus-engine', () => {
       gridScrollRow: 0,
     };
     vodMini = stepFocus(vodMini, 'DOWN', cinemaMiniCtx).state;
-    expect(vodMini.index).toBe(3);
+    expect(vodMini.index).toBe(4);
+    expect(vodMini.gridScrollRow).toBe(0);
+    vodMini = stepFocus(vodMini, 'DOWN', cinemaMiniCtx).state;
+    expect(vodMini.index).toBe(8);
     expect(vodMini.gridScrollRow).toBe(1);
 
     // PlayerOsd player_speed index 6 when playerSpeedCount = 7
@@ -501,7 +507,7 @@ describe('focus-engine', () => {
       expect(outcome.effect).toEqual(expectedEffect);
     });
 
-    it('blocks background grid navigation while onboardingActive is true', () => {
+    it('blocks background grid navigation while onboardingActive is true, cycles onboarding buttons, and cancels on BACK', () => {
       const start: FocusState = {
         ...createInitialFocusState(),
         screen: 'sweettv',
@@ -510,13 +516,51 @@ describe('focus-engine', () => {
         modalIndex: 0,
       };
       const ctx = makeCtx({ onboardingActive: true });
-      const right = stepFocus(start, 'RIGHT', ctx);
-      expect(right.state.zone).toBe('sweettv_grid');
-      expect(right.state.index).toBe(2);
-      expect(right.effect).toBeUndefined();
+      const right1 = stepFocus(start, 'RIGHT', ctx);
+      expect(right1.state.zone).toBe('sweettv_grid');
+      expect(right1.state.index).toBe(2);
+      expect(right1.state.modalIndex).toBe(1);
+      expect(right1.effect).toBeUndefined();
 
-      const home = stepFocus(right.state, 'HOME', ctx);
+      const right2 = stepFocus(right1.state, 'RIGHT', ctx);
+      expect(right2.state.modalIndex).toBe(2);
+
+      const clampedRight = stepFocus(right2.state, 'RIGHT', ctx);
+      expect(clampedRight.state.modalIndex).toBe(2);
+
+      const left = stepFocus(clampedRight.state, 'LEFT', ctx);
+      expect(left.state.modalIndex).toBe(1);
+
+      const back = stepFocus(left.state, 'BACK', ctx);
+      expect(back.state.modalIndex).toBe(0);
+      expect(back.effect).toEqual({ type: 'CANCEL_ONBOARDING' });
+
+      const home = stepFocus(right1.state, 'HOME', ctx);
       expect(home.effect).toEqual({ type: 'NAVIGATE_HOME' });
+    });
+
+    it('navigates 2D rows inside search_input modal across presets, TvKeyboard rows, and close action', () => {
+      const base = openModalFocus(createInitialFocusState(), 'search_input', 'list', 0);
+      const ctx = makeCtx({ modalListCount: 35 });
+
+      // Row 0 (presets 0..4) -> DOWN to Row 1 (keyboard row 0: 5..14)
+      const kbRow0 = stepFocus(base, 'DOWN', ctx).state;
+      expect(kbRow0.modalIndex).toBe(5);
+
+      const kbRow0Col1 = stepFocus(kbRow0, 'RIGHT', ctx).state;
+      expect(kbRow0Col1.modalIndex).toBe(6);
+
+      // DOWN to Row 2 (keyboard row 1: 15..24) preserving column 1 -> index 16
+      const kbRow1Col1 = stepFocus(kbRow0Col1, 'DOWN', ctx).state;
+      expect(kbRow1Col1.modalIndex).toBe(16);
+
+      // DOWN to Row 3 (keyboard row 2: 25..33) preserving column 1 -> index 26
+      const kbRow2Col1 = stepFocus(kbRow1Col1, 'DOWN', ctx).state;
+      expect(kbRow2Col1.modalIndex).toBe(26);
+
+      // DOWN to Row 4 (Close button: index 34)
+      const closeBtn = stepFocus(kbRow2Col1, 'DOWN', ctx).state;
+      expect(closeBtn.modalIndex).toBe(34);
     });
 
     it('supports nested modal stack push/pop restoring prior modal then underlying grid', () => {
