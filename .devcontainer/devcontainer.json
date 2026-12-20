@@ -1,0 +1,19 @@
+{
+  "name": "zephyr-dev",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "customizations": {
+    "agentDevcontainer": {
+      "allowedHosts": [
+        "crates.io",
+        "static.crates.io",
+        "index.crates.io",
+        "static.rust-lang.org",
+        "registry.npmjs.org",
+        "deb.debian.org",
+        "security.debian.org"
+      ]
+    }
+  }
+}
