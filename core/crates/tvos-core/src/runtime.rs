@@ -1335,6 +1335,7 @@ impl CoreRuntime {
                 step,
                 tick_id,
                 checks,
+                credentials,
             } => {
                 if let Some(ref tid) = tick_id
                     && contains_secret_pattern(tid)
@@ -1345,6 +1346,21 @@ impl CoreRuntime {
                         message: "secret pattern refused in tickId".to_owned(),
                     }];
                 }
+                if action == tvos_protocol::OnboardingActionKind::SignOut {
+                    self.record_ack_tx(tx_id, now_ms);
+                    let mut g = self.mutable.lock().expect("mutable lock");
+                    match service {
+                        SourceApp::Sweettv => { g.system.sweettv_signed_in = false; self.sweettv.invalidate_for_locale_change(); }
+                        SourceApp::Youtube => { g.system.yt_signed_in = false; self.youtube.invalidate_all(); }
+                    }
+                    let sys = g.system.clone(); drop(g);
+                    self.emit_core_event(CoreEvent::SystemState { system: sys });
+                    return Vec::new();
+                }
+                if let Some(ref c) = credentials && (c.api_key.trim().is_empty() || c.client_id.trim().is_empty() || c.client_secret.trim().is_empty()) {
+                    return vec![CoreEvent::CommandError { tx_id, code: CommandErrorCode::InvalidCommand, message: "empty credentials".into() }];
+                }
+                let checks = checks.or_else(|| credentials.as_ref().map(|_| tvos_protocol::YtKeyChecks { key: true, client_id: true, secret: true }));
                 let input = OnboardingActionInput {
                     service,
                     flow,

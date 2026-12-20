@@ -28,7 +28,7 @@ export const OnboardingSheet: React.FC<OnboardingSheetProps> = ({
   const [minimized, setMinimized] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  // Local-only secret inputs for 4-step YouTube Key Wizard; NEVER transmitted or logged
+  // Secret inputs for YouTube Key Wizard: sent only to local TV daemon via ONBOARDING_ACTION (keys_validated), cleared on submit, never logged
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [clientIdInput, setClientIdInput] = useState('');
   const [clientSecretInput, setClientSecretInput] = useState('');
