@@ -1,6 +1,7 @@
 //! `tvos-core` — Single-process daemon wiring all tvOS subsystems and HTTP/WebSocket transport.
 
 pub mod cli;
+pub mod diagnostics;
 pub mod runtime;
 pub mod scene_actor;
 pub mod seed;
@@ -51,8 +52,16 @@ pub async fn run_daemon(cli: Cli) -> Result<(), String> {
 
     tracing::info!(addr = %server.local_addr(), "tvos-core daemon listening");
 
+    let notifier = diagnostics::SdNotifier::from_env();
+    if let Err(err) = notifier.notify_ready() {
+        tracing::warn!(error = %err, "sd_notify READY=1 failed");
+    }
+
     wait_for_shutdown_signal().await?;
 
+    if let Err(err) = notifier.notify_stopping() {
+        tracing::warn!(error = %err, "sd_notify STOPPING=1 failed");
+    }
     tracing::info!("shutting down tvos-core daemon");
     server.shutdown().await;
     runtime.shutdown().await;
