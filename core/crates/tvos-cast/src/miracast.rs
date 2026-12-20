@@ -174,7 +174,7 @@ pub fn build_edid_1080p60() -> [u8; 128] {
 
 /// Formats an EDID block as `"<4-hex block count> <hex>"` for `wfd_display_edid`.
 pub fn format_edid_wfd(edid: &[u8]) -> Result<String, MiracastError> {
-    let mut out = vec![0i8; edid.len() * 2 + 16];
+    let mut out = vec![0 as std::ffi::c_char; edid.len() * 2 + 16];
     let rc = unsafe {
         ffi::tvos_miracast_format_edid_wfd(
             edid.as_ptr(),

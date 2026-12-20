@@ -193,7 +193,7 @@ impl AirplayReceiver {
     }
 
     pub fn generate_pin(entropy: u32) -> String {
-        let mut buf = [0i8; 5];
+        let mut buf = [0 as std::ffi::c_char; 5];
         unsafe {
             ffi::tvos_airplay_generate_pin(entropy, buf.as_mut_ptr());
             CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()

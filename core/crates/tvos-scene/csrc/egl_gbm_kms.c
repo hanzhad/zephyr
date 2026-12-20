@@ -263,7 +263,7 @@ int tvos_gbm_kms_create(
         return -7;
     }
 
-    const EGLint cfg_attribs[] = {
+    const EGLint cfg_attribs_es3[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
         EGL_RED_SIZE, 8,
@@ -273,22 +273,44 @@ int tvos_gbm_kms_create(
         EGL_STENCIL_SIZE, 8,
         EGL_NONE
     };
-    EGLConfig config = NULL;
-    EGLint num_configs = 0;
-    if (!eglChooseConfig(dpy, cfg_attribs, &config, 1, &num_configs) || num_configs == 0) {
-        if (out_errno) *out_errno = (int)eglGetError();
-        eglTerminate(dpy);
-        gbm_surface_destroy(gbm_surf);
-        gbm_device_destroy(gbm_dev);
-        close(fd);
-        return -8;
-    }
-
-    const EGLint ctx_attribs[] = {
-        EGL_CONTEXT_CLIENT_VERSION, 3,
+    const EGLint cfg_attribs_es2[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_STENCIL_SIZE, 8,
         EGL_NONE
     };
-    EGLContext ctx = eglCreateContext(dpy, config, EGL_NO_CONTEXT, ctx_attribs);
+    EGLConfig config = NULL;
+    EGLint num_configs = 0;
+    EGLint gles_version = 3;
+    if (!eglChooseConfig(dpy, cfg_attribs_es3, &config, 1, &num_configs) || num_configs == 0) {
+        gles_version = 2;
+        num_configs = 0;
+        if (!eglChooseConfig(dpy, cfg_attribs_es2, &config, 1, &num_configs) || num_configs == 0) {
+            if (out_errno) *out_errno = (int)eglGetError();
+            eglTerminate(dpy);
+            gbm_surface_destroy(gbm_surf);
+            gbm_device_destroy(gbm_dev);
+            close(fd);
+            return -8;
+        }
+    }
+
+    const EGLint ctx_attribs_es3[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+    const EGLint ctx_attribs_es2[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    EGLContext ctx = eglCreateContext(
+        dpy, config, EGL_NO_CONTEXT,
+        gles_version == 3 ? ctx_attribs_es3 : ctx_attribs_es2
+    );
+    if (ctx == EGL_NO_CONTEXT && gles_version == 3) {
+        num_configs = 0;
+        if (eglChooseConfig(dpy, cfg_attribs_es2, &config, 1, &num_configs) && num_configs > 0) {
+            ctx = eglCreateContext(dpy, config, EGL_NO_CONTEXT, ctx_attribs_es2);
+        }
+    }
     if (ctx == EGL_NO_CONTEXT) {
         if (out_errno) *out_errno = (int)eglGetError();
         eglTerminate(dpy);

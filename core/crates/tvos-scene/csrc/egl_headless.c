@@ -132,9 +132,22 @@ int tvos_egl_create_headless(TvosEglContext **out_ctx, int *out_err) {
         };
         num_configs = 0;
         if (!eglChooseConfig(dpy, cfg_attribs_pbuffer, &config, 1, &num_configs) || num_configs == 0) {
-            if (out_err) *out_err = (int)eglGetError();
-            eglTerminate(dpy);
-            return -4;
+            const EGLint cfg_attribs_pbuffer_es2[] = {
+                EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+                EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                EGL_RED_SIZE, 8,
+                EGL_GREEN_SIZE, 8,
+                EGL_BLUE_SIZE, 8,
+                EGL_ALPHA_SIZE, 8,
+                EGL_STENCIL_SIZE, 8,
+                EGL_NONE
+            };
+            num_configs = 0;
+            if (!eglChooseConfig(dpy, cfg_attribs_pbuffer_es2, &config, 1, &num_configs) || num_configs == 0) {
+                if (out_err) *out_err = (int)eglGetError();
+                eglTerminate(dpy);
+                return -4;
+            }
         }
         const EGLint pbuffer_attribs[] = {
             EGL_WIDTH, 16,
@@ -149,11 +162,12 @@ int tvos_egl_create_headless(TvosEglContext **out_ctx, int *out_err) {
         }
     }
 
-    const EGLint ctx_attribs[] = {
-        EGL_CONTEXT_CLIENT_VERSION, 3,
-        EGL_NONE
-    };
-    EGLContext ctx = eglCreateContext(dpy, config, EGL_NO_CONTEXT, ctx_attribs);
+    const EGLint ctx_attribs_es3[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+    const EGLint ctx_attribs_es2[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    EGLContext ctx = eglCreateContext(dpy, config, EGL_NO_CONTEXT, ctx_attribs_es3);
+    if (ctx == EGL_NO_CONTEXT) {
+        ctx = eglCreateContext(dpy, config, EGL_NO_CONTEXT, ctx_attribs_es2);
+    }
     if (ctx == EGL_NO_CONTEXT) {
         if (out_err) *out_err = (int)eglGetError();
         if (surface != EGL_NO_SURFACE) {
