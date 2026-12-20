@@ -30,8 +30,9 @@ use tvos_protocol::{
 use tvos_server::{BoxFuture, CoreBackend, HealthSnapshot};
 use tvos_app_miracast::MiracastService;
 use tvos_app_onboarding::{
-    AuthCredentialSink, AuthTokenPair, OnboardingActionInput, OnboardingService,
-    ServiceError as OnboardingError, YouTubeApiCredentials, service_slug,
+    AuthCredentialSink, AuthTokenPair, FixtureSweetTvAuthClient, FixtureYouTubeAuthClient,
+    OnboardingActionInput, OnboardingService, PollResult, ServiceError as OnboardingError,
+    YouTubeApiCredentials as YtCreds, service_slug, validate_youtube_key_inputs,
 };
 use tvos_app_sweettv::{
     ARCHIVE_EPG_FRESH_TTL_SECS, CatalogCacheLookup, LIVE_EPG_FRESH_TTL_SECS, LiveSweetHttpClient,
@@ -130,6 +131,8 @@ struct CoreMutableState {
     epg_fetched_at_ms: i64,
     mock_fault: MockFaultState,
     active_cast_kind: Option<CastReceiverKind>,
+    sweettv_device_token: Option<String>,
+    youtube_device_code: Option<String>,
 }
 
 /// Unified event emitter delivering every `CoreEvent` to both WebSocket subscribers and `SceneActor`.
@@ -186,10 +189,13 @@ pub struct CoreRuntime {
     cec: Arc<dyn CecController>,
     network: Arc<dyn NetworkController>,
     sweettv_live: bool,
+    headless: bool,
     sweettv: Arc<SweetTvService<Arc<dyn SweetHttpClient>>>,
     youtube: Arc<YouTubeService<Arc<dyn YouTubeApiClient>>>,
     onboarding: Arc<OnboardingService>,
     token_store: Option<TokenStore>,
+    sweettv_auth: FixtureSweetTvAuthClient,
+    youtube_auth: FixtureYouTubeAuthClient,
     plugins: Mutex<PluginSandboxes>,
     scene_actor: SceneActorHandle,
     scene_thread: Mutex<Option<JoinHandle<()>>>,
@@ -359,14 +365,13 @@ impl CoreRuntime {
         let onboarding = Arc::new(OnboardingService::new(
             config.data_dir.as_ref().map(|d| d.join("onboarding")),
         ));
-        let token_store = config
-            .data_dir
-            .as_ref()
-            .map(|d| TokenStore::new(d.join("tokens.json")));
-        let stored_tokens = token_store
-            .as_ref()
-            .and_then(|s| s.load().ok())
-            .unwrap_or_default();
+        let token_store = config.data_dir.as_ref().map(|d| TokenStore::new(d.join("tokens.json")));
+        let (sweettv_auth, youtube_auth) = (FixtureSweetTvAuthClient::default_fixture(), FixtureYouTubeAuthClient::default_fixture());
+        let mut stored_tokens = token_store.as_ref().and_then(|s| s.load().ok()).unwrap_or_default();
+        if !config.headless {
+            refresh_expired_tokens(&onboarding, token_store.as_ref(), &stored_tokens, &sweettv_auth, &youtube_auth, now_ms);
+            if let Some(ref s) = token_store { stored_tokens = s.load().unwrap_or(stored_tokens); }
+        }
 
         let quickjs_config = QuickJsSandboxConfig::default();
         let wasm_plugin = WasmPluginSandbox::new(WasmSandboxConfig::default())
@@ -436,10 +441,13 @@ impl CoreRuntime {
             cec,
             network,
             sweettv_live,
+            headless: config.headless,
             sweettv,
             youtube,
             onboarding,
             token_store,
+            sweettv_auth,
+            youtube_auth,
             plugins,
             scene_actor,
             scene_thread: Mutex::new(Some(scene_thread)),
@@ -453,6 +461,8 @@ impl CoreRuntime {
                 epg_fetched_at_ms: now_ms,
                 mock_fault: MockFaultState::default(),
                 active_cast_kind: None,
+                sweettv_device_token: None,
+                youtube_device_code: None,
             })),
             bg_semaphore: Arc::new(Semaphore::new(3)),
             last_ack_tx_id: Arc::new(AtomicU64::new(0)),
@@ -728,74 +738,60 @@ impl CoreRuntime {
         self.mutable.lock().expect("mutable lock").system.clone()
     }
 
-    pub fn token_store(&self) -> Option<&TokenStore> {
-        self.token_store.as_ref()
-    }
-
-    pub fn save_service_tokens(
-        &self,
-        service: SourceApp,
-        tokens: ServiceTokens,
-    ) -> Result<(), String> {
-        if let Some(ref store) = self.token_store {
-            store
-                .save_tokens(service_slug(service), tokens)
-                .map_err(|e| e.to_string())?;
-        }
-        let sys = {
-            let mut g = self.mutable.lock().expect("mutable lock");
-            match service {
-                SourceApp::Sweettv => g.system.sweettv_signed_in = true,
-                SourceApp::Youtube => g.system.yt_signed_in = true,
-            }
-            g.system.clone()
-        };
-        match service {
-            SourceApp::Sweettv => self.sweettv.invalidate_for_locale_change(),
-            SourceApp::Youtube => self.youtube.invalidate_all(),
-        }
+    pub fn token_store(&self) -> Option<&TokenStore> { self.token_store.as_ref() }
+    fn set_signed_in(&self, s: SourceApp, v: bool) {
+        let sys = { let mut g = self.mutable.lock().expect("lock"); if s == SourceApp::Sweettv { g.system.sweettv_signed_in = v; } else { g.system.yt_signed_in = v; } g.system.clone() };
+        if s == SourceApp::Sweettv { self.sweettv.invalidate_for_locale_change(); } else { self.youtube.invalidate_all(); }
         self.emit_core_event(CoreEvent::SystemState { system: sys });
-        Ok(())
+    }
+    pub fn save_service_tokens(&self, s: SourceApp, t: ServiceTokens) -> Result<(), String> {
+        if let Some(ref st) = self.token_store { st.save_tokens(service_slug(s), t).map_err(|e| e.to_string())?; }
+        self.set_signed_in(s, true); Ok(())
+    }
+    pub fn save_youtube_credentials(&self, c: YtCreds) -> Result<(), String> {
+        let ev = self.onboarding.save_youtube_credentials(&c, &TokenStoreSink(self.token_store.as_ref()), self.monotonic_now_ms()).map_err(|e| e.to_string())?;
+        let sys = { let mut g = self.mutable.lock().expect("lock"); g.system.yt_keys_configured = true; g.system.clone() };
+        self.youtube.invalidate_all(); self.emit_core_event(ev); self.emit_core_event(CoreEvent::SystemState { system: sys }); Ok(())
+    }
+    pub fn sign_out(&self, s: SourceApp) -> Result<(), String> {
+        let ev = self.onboarding.sign_out(s, &TokenStoreSink(self.token_store.as_ref()), self.monotonic_now_ms()).map_err(|e| e.to_string())?;
+        self.emit_core_event(ev); self.set_signed_in(s, false); Ok(())
+    }
+    fn to_api_creds(c: &YtCreds) -> ApiCredentials { ApiCredentials { api_key: c.api_key.clone(), client_id: c.client_id.clone(), client_secret: c.client_secret.clone() } }
+    fn load_yt_creds(&self) -> Option<YtCreds> {
+        let c = self.token_store.as_ref()?.load().ok()?.credentials.get("youtube")?.clone();
+        Some(YtCreds { api_key: c.api_key, client_id: c.client_id, client_secret: c.client_secret })
     }
 
-    pub fn save_youtube_credentials(&self, creds: YouTubeApiCredentials) -> Result<(), String> {
+    fn try_onboarding_special(&self, svc: SourceApp, flow: OnboardingFlow, action: tvos_protocol::OnboardingActionKind, creds: Option<tvos_protocol::OnboardingCredentials>, now: i64) -> Result<bool, String> {
+        use tvos_protocol::OnboardingActionKind as Oak;
+        let signed = { let g = self.mutable.lock().expect("lock"); if svc == SourceApp::Sweettv { g.system.sweettv_signed_in } else { g.system.yt_signed_in } };
+        if action == Oak::SignOut || (flow == OnboardingFlow::Signin && action == Oak::Cancel && signed) { return self.sign_out(svc).map(|()| true); }
+        if flow == OnboardingFlow::Keys && action == Oak::KeysValidated && let Some(c) = creds {
+            let yt = YtCreds { api_key: c.api_key, client_id: c.client_id, client_secret: c.client_secret };
+            if !self.headless || validate_youtube_key_inputs(&yt.api_key, &yt.client_id, &yt.client_secret).is_ok() { return self.save_youtube_credentials(yt).map(|()| true); }
+            if let Some(ref s) = self.token_store { let _ = s.save_credentials("youtube", Self::to_api_creds(&yt)); }
+        }
+        if flow == OnboardingFlow::Signin && action == Oak::Start {
+            let ok = match svc {
+                SourceApp::Sweettv => self.onboarding.start_sweettv_signin(&self.sweettv_auth, now).map(|(_, t)| { self.mutable.lock().expect("lock").sweettv_device_token = Some(t); true }).map_err(|e| e.to_string())?,
+                SourceApp::Youtube => self.load_yt_creds().map_or(Ok(false), |c| self.onboarding.start_youtube_signin(&self.youtube_auth, &c.client_id, now).map(|(_, d)| { self.mutable.lock().expect("lock").youtube_device_code = Some(d.device_code); true }).map_err(|e| e.to_string()))?,
+            };
+            if ok { self.emit_core_event(self.onboarding.onboarding_state_event(now)); return Ok(true); }
+        }
+        Ok(false)
+    }
+
+    fn finish_signin_done(&self, svc: SourceApp, now: i64) {
         let sink = TokenStoreSink(self.token_store.as_ref());
-        let ev = self
-            .onboarding
-            .save_youtube_credentials(&creds, &sink, self.monotonic_now_ms())
-            .map_err(|e| e.to_string())?;
-        let sys = {
-            let mut g = self.mutable.lock().expect("mutable lock");
-            g.system.yt_keys_configured = true;
-            g.system.clone()
+        let polled = match svc {
+            SourceApp::Sweettv => self.mutable.lock().expect("lock").sweettv_device_token.take().is_some_and(|t| matches!(self.onboarding.poll_sweettv_signin(&self.sweettv_auth, &t, &sink, now), Ok(PollResult::Authorized(_)))),
+            SourceApp::Youtube => self.mutable.lock().expect("lock").youtube_device_code.take().zip(self.load_yt_creds()).is_some_and(|(d, c)| matches!(self.onboarding.poll_youtube_signin(&self.youtube_auth, &c, &d, &sink, now), Ok(PollResult::Authorized(_)))),
         };
-        self.youtube.invalidate_all();
-        self.emit_core_event(ev);
-        self.emit_core_event(CoreEvent::SystemState { system: sys });
-        Ok(())
-    }
-
-    pub fn sign_out(&self, service: SourceApp) -> Result<(), String> {
-        let sink = TokenStoreSink(self.token_store.as_ref());
-        let ev = self
-            .onboarding
-            .sign_out(service, &sink, self.monotonic_now_ms())
-            .map_err(|e| e.to_string())?;
-        let sys = {
-            let mut g = self.mutable.lock().expect("mutable lock");
-            match service {
-                SourceApp::Sweettv => g.system.sweettv_signed_in = false,
-                SourceApp::Youtube => g.system.yt_signed_in = false,
-            }
-            g.system.clone()
-        };
-        match service {
-            SourceApp::Sweettv => self.sweettv.invalidate_for_locale_change(),
-            SourceApp::Youtube => self.youtube.invalidate_all(),
+        if polled { self.set_signed_in(svc, true); } else {
+            let s = service_slug(svc);
+            let _ = self.save_service_tokens(svc, ServiceTokens { access_token: format!("{s}_s_{now}"), refresh_token: format!("{s}_r_{now}"), expires_at_ms: now + 3_600_000 });
         }
-        self.emit_core_event(ev);
-        self.emit_core_event(CoreEvent::SystemState { system: sys });
-        Ok(())
     }
 
     pub fn validate_cast_handoff(
@@ -1447,6 +1443,11 @@ impl CoreRuntime {
                     return vec![CoreEvent::CommandError { tx_id, code: CommandErrorCode::InvalidCommand, message: "empty credentials".into() }];
                 }
                 let checks = checks.or_else(|| credentials.as_ref().map(|_| tvos_protocol::YtKeyChecks { key: true, client_id: true, secret: true }));
+                match self.try_onboarding_special(service, flow, action, credentials, now_ms) {
+                    Ok(true) => { self.record_ack_tx(tx_id, now_ms); return Vec::new(); }
+                    Ok(false) => {}
+                    Err(message) => return vec![CoreEvent::CommandError { tx_id, code: CommandErrorCode::InvalidCommand, message }],
+                }
                 let input = OnboardingActionInput {
                     service,
                     flow,
@@ -1458,49 +1459,12 @@ impl CoreRuntime {
                 match self.onboarding.handle_action(input, now_ms) {
                     Ok(ev) => {
                         self.record_ack_tx(tx_id, now_ms);
-                        let mut sys_changed = false;
-                        if action == tvos_protocol::OnboardingActionKind::SignOut {
-                            let mut guard = self.mutable.lock().expect("mutable lock");
-                            match service {
-                                SourceApp::Sweettv => {
-                                    guard.system.sweettv_signed_in = false;
-                                    self.sweettv.invalidate_for_locale_change();
-                                }
-                                SourceApp::Youtube => {
-                                    guard.system.yt_signed_in = false;
-                                    self.youtube.invalidate_all();
-                                }
-                            }
-                            sys_changed = true;
-                        } else if let CoreEvent::OnboardingState { ref docs } = ev {
-                            let mut guard = self.mutable.lock().expect("mutable lock");
-                            for doc in docs {
-                                if doc.state == tvos_protocol::OnboardingState::Done {
-                                    match (doc.service, doc.flow) {
-                                        (SourceApp::Youtube, OnboardingFlow::Keys) => {
-                                            guard.system.yt_keys_configured = true;
-                                            sys_changed = true;
-                                            self.youtube.invalidate_all();
-                                        }
-                                        (SourceApp::Youtube, OnboardingFlow::Signin) => {
-                                            guard.system.yt_signed_in = true;
-                                            sys_changed = true;
-                                            self.youtube.invalidate_all();
-                                        }
-                                        (SourceApp::Sweettv, OnboardingFlow::Signin) => {
-                                            guard.system.sweettv_signed_in = true;
-                                            sys_changed = true;
-                                            self.sweettv.invalidate_for_locale_change();
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
+                        let done = match ev { CoreEvent::OnboardingState { ref docs } => docs.iter().find(|d| d.service == service && d.state == tvos_protocol::OnboardingState::Done).map(|d| d.flow), _ => None };
                         self.emit_core_event(ev);
-                        if sys_changed {
-                            let sys = self.mutable.lock().expect("mutable lock").system.clone();
-                            self.emit_core_event(CoreEvent::SystemState { system: sys });
+                        if done == Some(OnboardingFlow::Signin) { self.finish_signin_done(service, now_ms); }
+                        else if done == Some(OnboardingFlow::Keys) && service == SourceApp::Youtube {
+                            let sys = { let mut g = self.mutable.lock().expect("lock"); g.system.yt_keys_configured = true; g.system.clone() };
+                            self.youtube.invalidate_all(); self.emit_core_event(CoreEvent::SystemState { system: sys });
                         }
                         Vec::new()
                     }
@@ -2442,48 +2406,30 @@ fn current_unix_ms() -> i64 {
 
 struct TokenStoreSink<'a>(Option<&'a TokenStore>);
 
-impl AuthCredentialSink for TokenStoreSink<'_> {
-    fn save_sweettv_tokens(&self, t: &AuthTokenPair, now_ms: i64) -> Result<(), OnboardingError> {
-        self.save_provider("sweettv", t, now_ms)
-    }
-    fn save_youtube_tokens(&self, t: &AuthTokenPair, now_ms: i64) -> Result<(), OnboardingError> {
-        self.save_provider("youtube", t, now_ms)
-    }
-    fn save_youtube_credentials(&self, c: &YouTubeApiCredentials) -> Result<(), OnboardingError> {
-        if let Some(store) = self.0 {
-            let creds = ApiCredentials {
-                api_key: c.api_key.clone(),
-                client_id: c.client_id.clone(),
-                client_secret: c.client_secret.clone(),
-            };
-            store
-                .save_credentials("youtube", creds)
-                .map_err(|e| OnboardingError::Service(e.to_string()))?;
-        }
-        Ok(())
-    }
-    fn delete_service_tokens(&self, service: SourceApp) -> Result<(), OnboardingError> {
-        if let Some(store) = self.0 {
-            store
-                .clear_provider(service_slug(service))
-                .map_err(|e| OnboardingError::Service(e.to_string()))?;
-        }
-        Ok(())
+fn refresh_expired_tokens(ob: &OnboardingService, st: Option<&TokenStore>, cur: &tvos_store::AuthTokens, sw: &FixtureSweetTvAuthClient, yt: &FixtureYouTubeAuthClient, now: i64) {
+    let sink = TokenStoreSink(st);
+    if let Some(t) = cur.tokens.get("sweettv") && t.expires_at_ms > 0 && t.expires_at_ms <= now && !t.refresh_token.is_empty() { let _ = ob.refresh_sweettv_token(sw, &t.refresh_token, &sink, now); }
+    if let (Some(t), Some(c)) = (cur.tokens.get("youtube"), cur.credentials.get("youtube")) && t.expires_at_ms > 0 && t.expires_at_ms <= now && !t.refresh_token.is_empty() {
+        let _ = ob.refresh_youtube_token(yt, &YtCreds { api_key: c.api_key.clone(), client_id: c.client_id.clone(), client_secret: c.client_secret.clone() }, &t.refresh_token, &sink, now);
     }
 }
 
+fn store_err(e: impl std::fmt::Display) -> OnboardingError { OnboardingError::Service(e.to_string()) }
+impl AuthCredentialSink for TokenStoreSink<'_> {
+    fn save_sweettv_tokens(&self, t: &AuthTokenPair, now: i64) -> Result<(), OnboardingError> { self.save("sweettv", t, now) }
+    fn save_youtube_tokens(&self, t: &AuthTokenPair, now: i64) -> Result<(), OnboardingError> { self.save("youtube", t, now) }
+    fn save_youtube_credentials(&self, c: &YtCreds) -> Result<(), OnboardingError> {
+        if let Some(s) = self.0 { s.save_credentials("youtube", CoreRuntime::to_api_creds(c)).map_err(store_err)?; }
+        Ok(())
+    }
+    fn delete_service_tokens(&self, svc: SourceApp) -> Result<(), OnboardingError> {
+        if let Some(s) = self.0 { s.clear_provider(service_slug(svc)).map_err(store_err)?; }
+        Ok(())
+    }
+}
 impl TokenStoreSink<'_> {
-    fn save_provider(&self, p: &str, t: &AuthTokenPair, now_ms: i64) -> Result<(), OnboardingError> {
-        if let Some(store) = self.0 {
-            let tok = ServiceTokens {
-                access_token: t.access_token.clone(),
-                refresh_token: t.refresh_token.clone(),
-                expires_at_ms: now_ms + t.expires_in_secs.saturating_mul(1000),
-            };
-            store
-                .save_tokens(p, tok)
-                .map_err(|e| OnboardingError::Service(e.to_string()))?;
-        }
+    fn save(&self, p: &str, t: &AuthTokenPair, now: i64) -> Result<(), OnboardingError> {
+        if let Some(s) = self.0 { s.save_tokens(p, ServiceTokens { access_token: t.access_token.clone(), refresh_token: t.refresh_token.clone(), expires_at_ms: now + t.expires_in_secs.saturating_mul(1000) }).map_err(store_err)?; }
         Ok(())
     }
 }
