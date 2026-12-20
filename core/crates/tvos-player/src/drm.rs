@@ -13,11 +13,28 @@ const TVOS_WV_ERR_INVALID_KEY: c_int = -4;
 const TVOS_WV_ERR_INVALID_IV: c_int = -5;
 const TVOS_WV_ERR_KEY_NOT_SET: c_int = -6;
 const TVOS_WV_ERR_INVALID_BUFFER: c_int = -7;
+const TVOS_WV_ERR_NO_SESSION: c_int = -9;
+const TVOS_WV_ERR_LICENSE_REQUIRED: c_int = -10;
+const TVOS_WV_ERR_INVALID_SUBSAMPLE: c_int = -11;
+const TVOS_WV_ERR_CALLBACK_MISSING: c_int = -12;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CencSubsample {
+    pub clear_bytes: u32,
+    pub cipher_bytes: u32,
+}
 
 #[repr(C)]
 struct TvosWvContext {
     _private: [u8; 0],
 }
+
+pub type TvosWvDecryptCb = unsafe extern "C" fn(
+    *mut std::ffi::c_void, *const u8, usize, *const u8, usize, *const u8, usize,
+    *const CencSubsample, usize, *mut u8, usize, *mut usize, *mut c_char, usize,
+) -> c_int;
+pub type TvosWvDestroyCb = unsafe extern "C" fn(*mut std::ffi::c_void);
 
 unsafe extern "C" {
     fn tvos_wv_open_widevine(cdm_path: *const c_char, out_err: *mut c_int) -> *mut TvosWvContext;
@@ -36,6 +53,13 @@ unsafe extern "C" {
         out_buf: *mut u8,
         out_cap: usize,
         out_written: *mut usize,
+    ) -> c_int;
+    fn tvos_wv_set_cdm_callbacks(ctx: *mut TvosWvContext, d: Option<TvosWvDecryptCb>, f: Option<TvosWvDestroyCb>, u: *mut std::ffi::c_void) -> c_int;
+    fn tvos_wv_set_session_state(ctx: *mut TvosWvContext, has_session: c_int, has_license: c_int) -> c_int;
+    fn tvos_wv_decrypt_cenc(
+        ctx: *mut TvosWvContext, kid: *const u8, kid_len: usize, iv: *const u8, iv_len: usize,
+        in_b: *const u8, in_len: usize, subs: *const CencSubsample, sub_n: usize,
+        out_b: *mut u8, out_cap: usize, out_w: *mut usize,
     ) -> c_int;
     fn tvos_wv_has_cdm(ctx: *const TvosWvContext) -> c_int;
     fn tvos_wv_last_error(ctx: *const TvosWvContext) -> *const c_char;
@@ -62,6 +86,14 @@ pub enum WvError {
     KeyNotSet,
     #[error("invalid DRM buffer: {0}")]
     InvalidBuffer(String),
+    #[error("Widevine CDM session not created")]
+    NoSession,
+    #[error("Widevine CDM license not updated")]
+    LicenseRequired,
+    #[error("invalid CENC subsample layout: {0}")]
+    InvalidSubsample(String),
+    #[error("Widevine CDM decrypt callback not bound")]
+    CallbackMissing,
     #[error("DRM decryption failed: {0}")]
     DecryptFailed(String),
 }
@@ -143,6 +175,10 @@ impl WvDecrypter {
             TVOS_WV_ERR_INVALID_IV => WvError::InvalidIv(detail),
             TVOS_WV_ERR_KEY_NOT_SET => WvError::KeyNotSet,
             TVOS_WV_ERR_INVALID_BUFFER => WvError::InvalidBuffer(detail),
+            TVOS_WV_ERR_NO_SESSION => WvError::NoSession,
+            TVOS_WV_ERR_LICENSE_REQUIRED => WvError::LicenseRequired,
+            TVOS_WV_ERR_INVALID_SUBSAMPLE => WvError::InvalidSubsample(detail),
+            TVOS_WV_ERR_CALLBACK_MISSING => WvError::CallbackMissing,
             TVOS_WV_ERR_CDM_NOT_FOUND => WvError::CdmNotFound(detail),
             TVOS_WV_ERR_CDM_SYMBOL_MISSING => WvError::CdmSymbolMissing,
             TVOS_WV_ERR_INVALID_ARG => WvError::DecryptFailed("invalid argument".to_owned()),
@@ -207,6 +243,33 @@ impl WvDecrypter {
         } else {
             Err(self.map_rc(rc))
         }
+    }
+
+    pub fn set_session_state(&mut self, has_session: bool, has_license: bool) -> Result<(), WvError> {
+        let rc = unsafe { tvos_wv_set_session_state(self.ctx, c_int::from(has_session), c_int::from(has_license)) };
+        if rc == TVOS_WV_OK { Ok(()) } else { Err(self.map_rc(rc)) }
+    }
+
+    /// # Safety
+    /// `user_data` must remain valid until callbacks are replaced or `WvDecrypter` is dropped.
+    pub unsafe fn set_cdm_callbacks(&mut self, decrypt_cb: Option<TvosWvDecryptCb>, destroy_cb: Option<TvosWvDestroyCb>, user_data: *mut std::ffi::c_void) -> Result<(), WvError> {
+        let rc = unsafe { tvos_wv_set_cdm_callbacks(self.ctx, decrypt_cb, destroy_cb, user_data) };
+        if rc == TVOS_WV_OK { Ok(()) } else { Err(self.map_rc(rc)) }
+    }
+
+    pub fn decrypt_cenc(&mut self, key_id: &[u8], iv: &[u8], input: &[u8], subsamples: &[CencSubsample]) -> Result<Vec<u8>, WvError> {
+        let (mut out, mut written) = (vec![0u8; input.len()], 0usize);
+        let rc = unsafe {
+            tvos_wv_decrypt_cenc(
+                self.ctx,
+                if key_id.is_empty() { ptr::null() } else { key_id.as_ptr() }, key_id.len(),
+                if iv.is_empty() { ptr::null() } else { iv.as_ptr() }, iv.len(),
+                if input.is_empty() { ptr::null() } else { input.as_ptr() }, input.len(),
+                if subsamples.is_empty() { ptr::null() } else { subsamples.as_ptr() }, subsamples.len(),
+                if out.is_empty() { ptr::null_mut() } else { out.as_mut_ptr() }, out.len(), &mut written,
+            )
+        };
+        if rc == TVOS_WV_OK { out.truncate(written); Ok(out) } else { Err(self.map_rc(rc)) }
     }
 }
 
