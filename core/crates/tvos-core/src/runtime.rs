@@ -1107,18 +1107,6 @@ impl CoreRuntime {
         self.network.status()
     }
 
-    pub fn cast_snapshot(&self) -> CastStateSnapshot {
-        self.arbitrator.current_state()
-    }
-
-    pub fn player_snapshot(&self) -> PlayerSnapshot {
-        self.player.snapshot()
-    }
-
-    pub fn system_snapshot(&self) -> SystemStateSnapshot {
-        self.system_state()
-    }
-
     pub fn system_state(&self) -> SystemStateSnapshot {
         self.mutable.lock().expect("mutable lock").system.clone()
     }

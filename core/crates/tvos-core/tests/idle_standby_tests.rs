@@ -2,9 +2,30 @@ use clap::Parser;
 use tvos_core::cli::{Cli, DEFAULT_IDLE_STANDBY_SECS};
 use tvos_core::{CoreConfig, CoreRuntime};
 use tvos_protocol::{
-    CastControlAction, CastOwner, CecPowerState, ClientCommand, NavigationKey, PlaybackMode,
+    CastControlAction, CastOwner, CecPowerState, ClientCommand, CoreEvent,
+    NavigationKey, PlaybackMode, PlayerSnapshot,
 };
 use tvos_server::CoreBackend;
+
+fn cast_owner(rt: &CoreRuntime) -> CastOwner {
+    rt.initial_connect_events()
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CastState { cast } => Some(cast.owner),
+            _ => None,
+        })
+        .expect("initial_connect_events must include CastState")
+}
+
+fn player_state(rt: &CoreRuntime) -> PlayerSnapshot {
+    rt.initial_connect_events()
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::Welcome { player, .. } => Some(player),
+            _ => None,
+        })
+        .expect("initial_connect_events must include Welcome with player snapshot")
+}
 
 #[test]
 fn cli_idle_standby_defaults_to_30_minutes_and_accepts_overrides() {
@@ -31,11 +52,11 @@ async fn idle_standby_triggers_after_timeout_and_auto_wakes_on_input() {
 
     let base = runtime.last_activity_ms();
     assert!(!runtime.check_idle_standby(base + 1_799_999));
-    assert_eq!(runtime.cast_snapshot().owner, CastOwner::Shell);
+    assert_eq!(cast_owner(&runtime), CastOwner::Shell);
 
     assert!(runtime.check_idle_standby(base + 1_800_000));
-    assert_eq!(runtime.cast_snapshot().owner, CastOwner::Standby);
-    assert_eq!(runtime.system_snapshot().cec_state, CecPowerState::Standby);
+    assert_eq!(cast_owner(&runtime), CastOwner::Standby);
+    assert_eq!(runtime.system_state().cec_state, CecPowerState::Standby);
 
     // Second check while already in Standby is a no-op
     assert!(!runtime.check_idle_standby(base + 3_600_000));
@@ -47,8 +68,8 @@ async fn idle_standby_triggers_after_timeout_and_auto_wakes_on_input() {
             repeat: false,
         })
         .await;
-    assert_eq!(runtime.cast_snapshot().owner, CastOwner::Shell);
-    assert_eq!(runtime.system_snapshot().cec_state, CecPowerState::On);
+    assert_eq!(cast_owner(&runtime), CastOwner::Shell);
+    assert_eq!(runtime.system_state().cec_state, CecPowerState::On);
 
     runtime.shutdown().await;
 }
@@ -69,13 +90,13 @@ async fn idle_standby_blocked_during_active_playback_and_triggers_after_pause() 
             start_timestamp_ms: None,
         })
         .await;
-    assert_ne!(runtime.player_snapshot().mode, PlaybackMode::Idle);
-    assert!(!runtime.player_snapshot().paused);
+    assert_ne!(player_state(&runtime).mode, PlaybackMode::Idle);
+    assert!(!player_state(&runtime).paused);
 
     // Active unpaused playback must never trigger standby and must refresh activity timestamp
     let t_playing = runtime.last_activity_ms() + 2_500_000;
     assert!(!runtime.check_idle_standby(t_playing));
-    assert_eq!(runtime.cast_snapshot().owner, CastOwner::Shell);
+    assert_eq!(cast_owner(&runtime), CastOwner::Shell);
     assert!(runtime.last_activity_ms() >= t_playing);
 
     // Pausing playback starts the 30-minute countdown from the pause moment
@@ -85,13 +106,13 @@ async fn idle_standby_blocked_during_active_playback_and_triggers_after_pause() 
             paused: true,
         })
         .await;
-    assert!(runtime.player_snapshot().paused);
+    assert!(player_state(&runtime).paused);
 
     let paused_at = runtime.last_activity_ms();
     assert!(!runtime.check_idle_standby(paused_at + 1_799_999));
     assert!(runtime.check_idle_standby(paused_at + 1_800_000));
-    assert_eq!(runtime.cast_snapshot().owner, CastOwner::Standby);
-    assert_eq!(runtime.player_snapshot().mode, PlaybackMode::Idle);
+    assert_eq!(cast_owner(&runtime), CastOwner::Standby);
+    assert_eq!(player_state(&runtime).mode, PlaybackMode::Idle);
 
     runtime.shutdown().await;
 }
@@ -106,7 +127,7 @@ async fn idle_standby_disabled_when_zero_and_skipped_during_active_cast() {
     .expect("create disabled runtime");
     let base = disabled.last_activity_ms();
     assert!(!disabled.check_idle_standby(base + 10_000_000));
-    assert_eq!(disabled.cast_snapshot().owner, CastOwner::Shell);
+    assert_eq!(cast_owner(&disabled), CastOwner::Shell);
     disabled.shutdown().await;
 
     let casting = CoreRuntime::new(CoreConfig {
@@ -122,9 +143,9 @@ async fn idle_standby_disabled_when_zero_and_skipped_during_active_cast() {
             app_name: Some(tvos_protocol::WebAppName::Netflix),
         })
         .await;
-    assert_eq!(casting.cast_snapshot().owner, CastOwner::Webapp);
+    assert_eq!(cast_owner(&casting), CastOwner::Webapp);
     let cast_base = casting.last_activity_ms();
     assert!(!casting.check_idle_standby(cast_base + 3_600_000));
-    assert_eq!(casting.cast_snapshot().owner, CastOwner::Webapp);
+    assert_eq!(cast_owner(&casting), CastOwner::Webapp);
     casting.shutdown().await;
 }
