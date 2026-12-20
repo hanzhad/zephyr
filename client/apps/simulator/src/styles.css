@@ -369,7 +369,7 @@ body,
   height: 100%;
   border-radius: 26px;
   overflow: hidden;
-  background: #121620;
+  background: #f9f9ff;
 }
 
 @media (max-width: 1024px) {

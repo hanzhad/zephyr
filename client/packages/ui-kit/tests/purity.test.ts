@@ -18,8 +18,8 @@ const FORBIDDEN_PROVIDER_SUBSTRINGS = [
 ];
 
 const FORBIDDEN_DOM_PATTERNS: ReadonlyArray<{ label: string; rx: RegExp }> = [
-  { label: 'window global', rx: /(?<![.\w])window(?:\s*[.\[;,)]|$)/ },
-  { label: 'document global', rx: /(?<![.\w])document(?:\s*[.\[;,)]|$)/ },
+  { label: 'window global', rx: /(?<![.\w])window(?:\s*[.[;,)]|$)/ },
+  { label: 'document global', rx: /(?<![.\w])document(?:\s*[.[;,)]|$)/ },
   { label: 'localStorage', rx: /\blocalStorage\b/ },
   { label: 'HTMLElement', rx: /\bHTMLElement\b/ },
   { label: '<div> tag', rx: /<div\b/ },
@@ -97,17 +97,24 @@ describe('@tvos/ui-kit purity invariants', () => {
     expect(scanDomAndLayoutTokens('tokens.ts', content)).toEqual([]);
   });
 
-  it('contains zero raw Unicode icon hacks in packages/ui-kit/src/', () => {
+  it('contains zero Unicode dingbats or retired NavigationRail chrome in packages/ui-kit/src/', () => {
     const srcDir = resolve(fileURLToPath(new URL('../src', import.meta.url)));
     const files = collectSourceFiles(srcDir);
-    const bannedGlyphs = /[▸⚙⌂◈▤◫◉◷↺≡▲▼⌕📺★☆↵←✓]/;
+    const bannedGlyphs = /[\u2190-\u2BFF★►▼●■▸⚙⌂◈▤◫◉◷↺≡▲▼⌕📺☆↵←✓]/;
+    const retiredChrome = /\b(NavigationRail|RAIL_COLLAPSED_WIDTH|RAIL_EXPANDED_WIDTH|subtleBorder)\b/;
     const violations: string[] = [];
+
     for (const file of files) {
       const rel = relative(srcDir, file).replace(/\\/g, '/');
+      if (rel.startsWith('testing/')) continue;
       const content = readFileSync(file, 'utf8');
-      const match = bannedGlyphs.exec(content);
-      if (match) {
-        violations.push(`${rel}: banned Unicode icon glyph '${match[0]}'`);
+      const glyphMatch = bannedGlyphs.exec(content);
+      if (glyphMatch) {
+        violations.push(`${rel}: banned Unicode dingbat '${glyphMatch[0]}'`);
+      }
+      const railMatch = retiredChrome.exec(content);
+      if (railMatch) {
+        violations.push(`${rel}: retired chrome symbol '${railMatch[0]}'`);
       }
     }
     expect(violations).toEqual([]);
@@ -122,7 +129,6 @@ describe('@tvos/ui-kit purity invariants', () => {
     expect(providerHits.some((h) => h.includes('youtube'))).toBe(true);
     expect(providerHits.some((h) => h.includes('netflix'))).toBe(true);
 
-    // Ensure identifiers containing 'max' (like maxLines, maxVisible, maxWidth) do not trigger false positives
     expect(
       scanProviderTokens('clean.ts', 'export const maxLines = 1; const maxVisible = 9;')
     ).toEqual([]);

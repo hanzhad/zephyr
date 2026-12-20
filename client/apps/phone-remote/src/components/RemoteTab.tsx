@@ -8,7 +8,6 @@ import {
   type PreviewFrame,
   type TouchDeltaFrame,
 } from '@tvos/protocol';
-import { CSS_COLORS } from '@tvos/ui-kit/tokens';
 import {
   getLocalizedChannelTabs,
   getLocalizedSectionLabel,
@@ -540,36 +539,10 @@ export const RemoteTab: React.FC<RemoteTabProps> = ({
         </div>
       )}
 
-      {/* Central Stage: Circular SVG D-Pad or 0x01 Touchpad */}
+      {/* Central Stage: Sculpted Frosted-Glass Capacitive Touchpad / D-Pad */}
       <div className="pr-remote-stage">
         {padMode === 'dpad' ? (
-          <div className="pr-dpad" data-testid="svg-dpad">
-            <svg viewBox="0 0 240 240" className="pr-dpad__svg" aria-hidden="true">
-              <circle
-                cx="120"
-                cy="120"
-                r="114"
-                fill={CSS_COLORS.surface}
-              />
-              <circle
-                cx="120"
-                cy="120"
-                r="82"
-                fill="none"
-                stroke={CSS_COLORS.surfaceHover}
-                strokeWidth="1.5"
-                opacity="0.7"
-              />
-              <circle
-                cx="120"
-                cy="120"
-                r="46"
-                fill={CSS_COLORS.surfaceHover}
-                stroke={CSS_COLORS.accentIce}
-                strokeWidth="1.5"
-                strokeOpacity="0.55"
-              />
-            </svg>
+          <div className="pr-dpad pr-dpad--squircle" data-testid="svg-dpad">
             <button
               type="button"
               className="pr-dpad__btn pr-dpad__btn--up"
@@ -577,7 +550,7 @@ export const RemoteTab: React.FC<RemoteTabProps> = ({
               aria-label="UP"
               onClick={() => onSendKey('UP')}
             >
-              <SvgIcon name="chevron-up" size={22} />
+              <SvgIcon name="chevron-up" size={26} />
             </button>
             <button
               type="button"
@@ -586,7 +559,7 @@ export const RemoteTab: React.FC<RemoteTabProps> = ({
               aria-label="DOWN"
               onClick={() => onSendKey('DOWN')}
             >
-              <SvgIcon name="chevron-down" size={22} />
+              <SvgIcon name="chevron-down" size={26} />
             </button>
             <button
               type="button"
@@ -595,7 +568,7 @@ export const RemoteTab: React.FC<RemoteTabProps> = ({
               aria-label="LEFT"
               onClick={() => onSendKey('LEFT')}
             >
-              <SvgIcon name="chevron-left" size={22} />
+              <SvgIcon name="chevron-left" size={26} />
             </button>
             <button
               type="button"
@@ -604,7 +577,7 @@ export const RemoteTab: React.FC<RemoteTabProps> = ({
               aria-label="RIGHT"
               onClick={() => onSendKey('RIGHT')}
             >
-              <SvgIcon name="chevron-right" size={22} />
+              <SvgIcon name="chevron-right" size={26} />
             </button>
             <button
               type="button"

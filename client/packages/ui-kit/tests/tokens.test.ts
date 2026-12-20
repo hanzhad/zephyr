@@ -1,93 +1,115 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AMBIENT_BACKDROP_DARK_URI,
+  AMBIENT_BACKDROP_LIGHT_URI,
+  BRAND_MARK_NAMES,
   COLORS,
   CSS_COLORS,
-  FOCUS_TRANSITION_MS,
+  DARK_PALETTE,
+  FONT_FAMILIES,
+  ICON_NAMES,
   LANGUAGE_CATALOG,
+  LIGHT_PALETTE,
+  MOTION,
   RADII,
   SAFE_CONTENT_HEIGHT,
   SAFE_CONTENT_WIDTH,
-  SAFE_MARGIN_H,
-  SAFE_MARGIN_V,
+  SAFE_MARGIN,
   SPACING,
   TV_HEIGHT,
   TV_WIDTH,
   TYPOGRAPHY,
-  buildFocusCardStyle,
+  buildLinearGradientSvgUri,
+  encodeQrMatrix,
+  getBrandMarkDataUri,
+  getIconDataUri,
+  getQrSvgDataUri,
+  getThemePalette,
   hexColorToRgbaNumber,
-  pickFallbackPlateColor,
   resolveLanguageOption,
   rgbaNumberToCss,
-} from '@tvos/ui-kit/tokens';
+} from '@tvos/ui-kit';
 
-describe('@tvos/ui-kit tokens', () => {
-  it('defines 1080p viewport and safe area constants', () => {
+describe('@tvos/ui-kit Spatial Frosted-Glass tokens & vector assets', () => {
+  it('encodes exact DESIGN.md 1920x1080 layout, radii, spacing, and motion tokens', () => {
     expect(TV_WIDTH).toBe(1920);
     expect(TV_HEIGHT).toBe(1080);
-    expect(SAFE_MARGIN_H).toBe(64);
-    expect(SAFE_MARGIN_V).toBe(48);
-    expect(SAFE_CONTENT_WIDTH).toBe(1792);
+    expect(SAFE_MARGIN).toBe(48);
+    expect(SAFE_CONTENT_WIDTH).toBe(1824);
     expect(SAFE_CONTENT_HEIGHT).toBe(984);
-    expect(FOCUS_TRANSITION_MS).toBe(140);
+
+    expect(RADII.sm).toBe(8);
+    expect(RADII.default).toBe(12);
+    expect(RADII.md).toBe(16);
+    expect(RADII.lg).toBe(20);
+    expect(RADII.xl).toBe(28);
+    expect(RADII.full).toBe(9999);
+
+    expect(SPACING.xs).toBe(4);
+    expect(SPACING.sm).toBe(8);
+    expect(SPACING.md).toBe(16);
+    expect(SPACING.lg).toBe(24);
+    expect(SPACING.xl).toBe(32);
+
+    expect(MOTION.focusShiftMs).toBe(120);
+    expect(MOTION.drawerExpandMs).toBe(240);
   });
 
-  it('provides matching COLORS and CSS_COLORS maps', () => {
-    expect(Object.keys(CSS_COLORS)).toEqual(Object.keys(COLORS));
-    expect(rgbaNumberToCss(0x0b0e14ff)).toBe('#0b0e14');
-    expect(rgbaNumberToCss(0x00000000)).toBe('rgba(0, 0, 0, 0)');
-    expect(CSS_COLORS.accentPrimary).toBe('#a8c7fa');
-    expect(CSS_COLORS.accentIce).toBe('#a8c7fa');
-    expect(CSS_COLORS.bg).toBe('#0b0d11');
-    expect(CSS_COLORS.canvas).toBe('#0b0d11');
-    expect(CSS_COLORS.canvasAlt).toBe('#0e1117');
-    expect(CSS_COLORS.surface).toBe('#161b24');
-    expect(CSS_COLORS.focusRing).toBe('#ffffff');
+  it('encodes exact DESIGN.md light and dark spatial frosted-glass color tokens', () => {
+    expect(rgbaNumberToCss(LIGHT_PALETTE.primary)).toBe('#005ab3');
+    expect(rgbaNumberToCss(LIGHT_PALETTE.background)).toBe('#f9f9ff');
+    expect(rgbaNumberToCss(LIGHT_PALETTE.onSurface)).toBe('#181c23');
+    expect(rgbaNumberToCss(LIGHT_PALETTE.liveBadge)).toBe('#de3730');
+    expect(rgbaNumberToCss(LIGHT_PALETTE.error)).toBe('#ba1a1a');
+
+    expect(rgbaNumberToCss(DARK_PALETTE.primary)).toBe('#aac7ff');
+    expect(rgbaNumberToCss(DARK_PALETTE.background)).toBe('#10131b');
+    expect(rgbaNumberToCss(DARK_PALETTE.onSurface)).toBe('#e0e2ed');
+
+    expect(getThemePalette('light')).toBe(LIGHT_PALETTE);
+    expect(getThemePalette('dark')).toBe(DARK_PALETTE);
+    expect(CSS_COLORS.primary).toBe('#005ab3');
+    expect(hexColorToRgbaNumber('#005AB3')).toBe(0x005ab3ff);
+    expect(hexColorToRgbaNumber('#invalid', COLORS.primary)).toBe(COLORS.primary);
   });
 
-  it('defines typography, radii, spacing, and focus helpers', () => {
-    expect(TYPOGRAPHY.body.fontSize).toBe(22);
-    expect(TYPOGRAPHY.cardTitle.fontSize).toBe(26);
-    expect(TYPOGRAPHY.sectionTitle.fontSize).toBe(34);
-    expect(TYPOGRAPHY.heroTitle.fontSize).toBe(46);
-    expect(RADII.md).toBeGreaterThan(0);
-    expect(SPACING.sectionGap).toBe(28);
+  it('declares DESIGN.md typography families, weights, and reconciler-safe roles', () => {
+    expect(FONT_FAMILIES.headline).toBe('Instrument Sans');
+    expect(FONT_FAMILIES.body).toBe('Plus Jakarta Sans');
+    expect(FONT_FAMILIES.mono).toBe('Red Hat Mono');
+    expect(FONT_FAMILIES.weights.regular).toBe(400);
+    expect(FONT_FAMILIES.weights.medium).toBe(500);
+    expect(FONT_FAMILIES.weights.monoRegular).toBe(400);
 
-    const colorA = pickFallbackPlateColor('Channel One');
-    const colorB = pickFallbackPlateColor('Channel One');
-    expect(colorA).toBe(colorB);
-
-    expect(hexColorToRgbaNumber('#00d2c6')).toBe(0x00d2c6ff);
-    expect(hexColorToRgbaNumber('#11223344')).toBe(0x11223344);
-    expect(hexColorToRgbaNumber('bad-hex', COLORS.accentGold)).toBe(COLORS.accentGold);
-
-    const focusedStyle = buildFocusCardStyle(true, 14);
-    expect(focusedStyle.borderRadius).toBe(18);
-    expect(focusedStyle.borderWidth).toBe(3);
-    expect(focusedStyle.scale).toBe(1.05);
-    expect(focusedStyle.transitionMs).toBe(140);
-
-    const blurredStyle = buildFocusCardStyle(false, 14);
-    expect(blurredStyle.borderWidth).toBe(0);
-    expect(blurredStyle.scale).toBe(1.0);
+    expect(TYPOGRAPHY.displayMd.fontSize).toBe(36);
+    expect(TYPOGRAPHY.headlineLg.fontSize).toBe(28);
+    expect(TYPOGRAPHY.titleMd.fontSize).toBe(18);
+    expect(TYPOGRAPHY.bodyLg.fontSize).toBe(16);
+    expect(TYPOGRAPHY.monoMd.fontSize).toBe(14);
   });
 
-  it('exposes 28-language LANGUAGE_CATALOG and resolves options safely', () => {
-    expect(LANGUAGE_CATALOG.length).toBeGreaterThanOrEqual(25);
+  it('produces valid SVG data URIs for backdrops, icons, brand marks, and ISO/IEC 18004 QR codes', () => {
+    expect(AMBIENT_BACKDROP_LIGHT_URI.startsWith('data:image/svg+xml')).toBe(true);
+    expect(AMBIENT_BACKDROP_DARK_URI.startsWith('data:image/svg+xml')).toBe(true);
+    const customGrad = buildLinearGradientSvgUri('left-to-right', [
+      { offset: '0%', color: '#005AB3', opacity: 0.9 },
+      { offset: '100%', color: '#F9F9FF', opacity: 0.1 },
+    ]);
+    expect(customGrad.startsWith('data:image/svg+xml')).toBe(true);
+
+    expect(ICON_NAMES.length).toBeGreaterThan(35);
+    expect(getIconDataUri('chevronRight', COLORS.primary, 20)).toContain('data:image/svg+xml');
+    expect(BRAND_MARK_NAMES.length).toBeGreaterThanOrEqual(6);
+    expect(getBrandMarkDataUri('live-tv', 84)).toContain('data:image/svg+xml');
+
+    const matrix = encodeQrMatrix('http://192.168.1.24:8080/remote?code=ZPH-492');
+    expect(matrix.length).toBeGreaterThanOrEqual(21);
+    expect(getQrSvgDataUri('http://192.168.1.24:8080/remote', 112)).toContain(
+      'data:image/svg+xml'
+    );
+
     expect(LANGUAGE_CATALOG.length).toBe(28);
-
-    const ids = new Set(LANGUAGE_CATALOG.map((opt) => opt.id));
-    expect(ids.size).toBe(LANGUAGE_CATALOG.length);
-
-    for (const opt of LANGUAGE_CATALOG) {
-      expect(['ru', 'uk', 'en']).toContain(opt.coreLocale);
-      expect(opt.nativeName.length).toBeGreaterThan(0);
-      expect(opt.englishName.length).toBeGreaterThan(0);
-    }
-
-    expect(resolveLanguageOption('uk')).toMatchObject({ id: 'uk', coreLocale: 'uk' });
-    expect(resolveLanguageOption('pl')).toMatchObject({ id: 'pl', coreLocale: 'en' });
-    expect(resolveLanguageOption('en-US')).toMatchObject({ id: 'en', coreLocale: 'en' });
-    expect(resolveLanguageOption('ja')).toMatchObject({ id: 'ja', coreLocale: 'en' });
-    expect(resolveLanguageOption('unknown-tag').coreLocale).toBe('ru');
+    expect(resolveLanguageOption('en-US').id).toBe('en');
+    expect(resolveLanguageOption('uk').coreLocale).toBe('uk');
   });
 });

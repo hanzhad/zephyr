@@ -33,7 +33,7 @@ import { EpgLocalStore } from './epg-store.js';
 import { NowPlayingSheet } from './components/NowPlayingSheet.js';
 import { RemoteTab } from './components/RemoteTab.js';
 import { SettingsTab } from './components/SettingsTab.js';
-import { BrandMarkSvg, SvgIcon } from './components/SvgIcon.js';
+import { SvgIcon } from './components/SvgIcon.js';
 import {
   WatchTab,
   type CatalogSliceState,
@@ -50,6 +50,7 @@ import './styles.css';
 export interface PhoneRemoteAppProps {
   transport: CoreTransport;
   initialLocale?: LocaleCode;
+  initialTab?: NavTab;
   className?: string;
   baseHttpUrl?: string;
   epgStore?: EpgLocalStore;
@@ -101,6 +102,7 @@ function createInitialSystem(lang: LocaleCode): SystemStateSnapshot {
 export const PhoneRemoteApp: React.FC<PhoneRemoteAppProps> = ({
   transport,
   initialLocale = DEFAULT_LOCALE,
+  initialTab = 'watch',
   className,
   baseHttpUrl,
   epgStore: providedEpgStore,
@@ -147,7 +149,7 @@ export const PhoneRemoteApp: React.FC<PhoneRemoteAppProps> = ({
     createOptimisticTimelineStore(createInitialPlayer(), Date.now())
   );
 
-  const [activeTab, setActiveTab] = useState<NavTab>('watch');
+  const [activeTab, setActiveTab] = useState<NavTab>(initialTab);
   const [playerOpen, setPlayerOpen] = useState<boolean>(false);
   const [locale, setLocale] = useState<LocaleCode>(initialLocale);
   const [selectedLanguageId, setSelectedLanguageId] = useState<string>(
@@ -772,37 +774,42 @@ export const PhoneRemoteApp: React.FC<PhoneRemoteAppProps> = ({
   const rootTokenStyle = useMemo(
     () =>
       ({
-        '--pr-bg': CSS_COLORS.canvasAlt,
-        '--pr-bg-deep': CSS_COLORS.canvas,
-        '--pr-card': CSS_COLORS.surface,
-        '--pr-card-hover': CSS_COLORS.surfaceHover,
-        '--pr-card-glass': CSS_COLORS.surface,
-        '--pr-pill': CSS_COLORS.surfaceHover,
-        '--pr-pill-hover': CSS_COLORS.elevatedBright,
-        '--pr-overlay': CSS_COLORS.overlay,
-        '--pr-modal-backdrop': CSS_COLORS.modalBackdrop,
-        '--pr-accent': CSS_COLORS.accentIce,
-        '--pr-accent-soft': CSS_COLORS.accentIceSoft,
-        '--pr-accent-surface': CSS_COLORS.accentIceSurface,
+        '--pr-bg': CSS_COLORS.canvas,
+        '--pr-bg-deep': '#EBEDF8',
+        '--pr-card': CSS_COLORS.glassBase,
+        '--pr-card-hover': CSS_COLORS.glassElevated,
+        '--pr-card-glass': CSS_COLORS.glassBase,
+        '--pr-glass-focused': CSS_COLORS.glassFocused,
+        '--pr-glass-solid': CSS_COLORS.glassSolid,
+        '--pr-glass-specular': CSS_COLORS.glassSpecular,
+        '--pr-pill': 'rgba(255, 255, 255, 0.62)',
+        '--pr-pill-hover': 'rgba(255, 255, 255, 0.86)',
+        '--pr-overlay': 'rgba(249, 249, 255, 0.92)',
+        '--pr-modal-backdrop': 'rgba(24, 28, 35, 0.36)',
+        '--pr-accent': CSS_COLORS.primary,
+        '--pr-accent-soft': 'rgba(0, 90, 179, 0.12)',
+        '--pr-accent-surface': '#FFFFFF',
         '--pr-progress': CSS_COLORS.progressFill,
-        '--pr-gold': CSS_COLORS.accentGold,
-        '--pr-gold-soft': CSS_COLORS.accentGoldSoft,
-        '--pr-red': CSS_COLORS.accentSignal,
-        '--pr-red-soft': CSS_COLORS.accentSignalSoft,
-        '--pr-green': CSS_COLORS.green,
-        '--pr-amber': CSS_COLORS.amber,
+        '--pr-gold': '#9A4100',
+        '--pr-gold-soft': 'rgba(154, 65, 0, 0.12)',
+        '--pr-red': CSS_COLORS.liveBadge,
+        '--pr-red-soft': CSS_COLORS.errorContainer,
+        '--pr-green': CSS_COLORS.success,
+        '--pr-amber': CSS_COLORS.warning,
         '--pr-text': CSS_COLORS.textPrimary,
-        '--pr-muted': CSS_COLORS.textMuted,
-        '--pr-dim': CSS_COLORS.textDim,
-        '--pr-text-dark': CSS_COLORS.textDark,
-        '--pr-border': CSS_COLORS.subtleBorder,
+        '--pr-muted': CSS_COLORS.textSecondary,
+        '--pr-dim': '#717786',
+        '--pr-text-dark': CSS_COLORS.textOnPrimary,
+        '--pr-border': CSS_COLORS.glassSpecular,
         '--pr-track': CSS_COLORS.progressTrack,
         '--pr-radius-sm': `${RADII.sm}px`,
-        '--pr-radius-md': `${RADII.lg}px`,
-        '--pr-radius-lg': '18px',
+        '--pr-radius-md': `${RADII.md}px`,
+        '--pr-radius-lg': `${RADII.xl}px`,
       }) as React.CSSProperties,
     []
   );
+
+  const isMuted = Boolean(player.muted);
 
   return (
     <div
@@ -810,25 +817,61 @@ export const PhoneRemoteApp: React.FC<PhoneRemoteAppProps> = ({
       style={rootTokenStyle}
       data-testid="phone-remote-app"
     >
+      {/* Atmospheric Daylight Sky & Alpine Cinema Wash */}
+      <div className="pr-backdrop-wash" aria-hidden="true" />
+
       {/* iOS Safe-Area Top Mask */}
       <div className="pr-safe-top-mask" aria-hidden="true" />
 
-      {/* Top Header Row */}
+      {/* Top Bar (<= 14% height): Frosted Living Room / Status pill + >=44px Mute, Keyboard, Power */}
       <header className="pr-header" data-testid="pr-header">
-        <div className="pr-header__title-wrap">
-          <BrandMarkSvg name="media-stick" size={20} />
-          <h1 className="pr-header__brand">{t(locale, 'common.appName')}</h1>
+        <div
+          className="pr-status-pill"
+          data-testid={showHeaderStatus ? 'header-status-pill' : 'header-device-pill'}
+          title={statusText}
+        >
+          <span className={`pr-status-dot ${statusDotClass}`} />
+          <span className="pr-status-pill__text">
+            {showHeaderStatus ? statusText : 'Living Room · Zephyr'}
+          </span>
         </div>
-        {showHeaderStatus && (
-          <div
-            className="pr-status-pill"
-            data-testid="header-status-pill"
-            title={statusText}
+
+        <div className="pr-header__actions">
+          <button
+            type="button"
+            className={`pr-header__icon-btn ${isMuted ? 'pr-header__icon-btn--active' : ''}`}
+            data-testid="header-mute-btn"
+            aria-label={isMuted ? t(locale, 'player.unmute') : t(locale, 'player.mute')}
+            onClick={() =>
+              sendOptimisticCommand({ type: 'SET_VOLUME', muted: !isMuted })
+            }
           >
-            <span className={`pr-status-dot ${statusDotClass}`} />
-            <span className="pr-status-pill__text">{statusText}</span>
-          </div>
-        )}
+            <SvgIcon name={isMuted ? 'volume-up' : 'mute'} size={19} />
+          </button>
+          <button
+            type="button"
+            className="pr-header__icon-btn"
+            data-testid="header-keyboard-btn"
+            aria-label={t(locale, 'remote.keyKeyboard')}
+            onClick={() => setActiveTab('remote')}
+          >
+            <SvgIcon name="keyboard" size={19} />
+          </button>
+          <button
+            type="button"
+            className="pr-header__icon-btn pr-header__icon-btn--power"
+            data-testid="header-power-btn"
+            aria-label={t(locale, 'cec.standby')}
+            onClick={() =>
+              sendTxCommand({
+                type: 'CEC_CONTROL',
+                action: system.cecState === 'standby' ? 'wake' : 'standby',
+              })
+            }
+          >
+            <SvgIcon name="power" size={19} />
+          </button>
+        </div>
       </header>
 
       {/* Cast Banner when cast.owner !== 'shell' */}

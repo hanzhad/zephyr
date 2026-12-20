@@ -1,58 +1,57 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Image, Text, View, mountTvApp } from '@tvos/reconciler';
+import { mountTvApp } from '@tvos/reconciler';
 import { CanvasHostBridge } from '@tvos/reconciler/canvas';
 import {
-  AppTile,
-  BRAND_MARK_NAMES,
-  BrandMark,
-  Button,
-  COLORS,
-  CSS_COLORS,
+  AMBIENT_BACKDROP_LIGHT_URI,
+  AppDock,
+  AppPillNav,
+  Box,
+  ChannelListRow,
   EmptyState,
-  FilterChipBar,
-  HeroBanner,
-  ICON_NAMES,
-  Icon,
+  FilterPills,
+  GlassButton,
+  GlassCard,
+  GlassDrillCard,
+  GlassModal,
+  GlassSkeletonGrid,
+  GlassSkeletonRow,
+  GlassToast,
+  ImageBox,
   LANGUAGE_CATALOG,
-  ModalFrame,
-  NavigationRail,
-  PosterCard,
-  QrCode,
+  LanguageSelector,
+  PosterTile,
+  QrPairingCard,
   RADII,
-  SAFE_MARGIN_H,
-  SAFE_MARGIN_V,
-  SettingsSplitList,
-  SkeletonGrid,
-  SkeletonHero,
-  Snackbar,
+  SAFE_MARGIN,
+  SPACING,
+  Stack,
   TV_HEIGHT,
   TV_WIDTH,
-  TYPOGRAPHY,
-  TextInput,
-  TvArchiveTemplate,
-  VideoCard,
-  VodCinemaTemplate,
-  getBrandMarkDataUri,
+  Text,
+  TimelineScrubber,
+  TvCatalogTemplate,
+  TvLiveShellTemplate,
+  TvOsHomeTemplate,
+  TvOsSystemTemplate,
+  VideoTile,
   getIconDataUri,
-  getQrSvgDataUri,
   type IconName,
 } from '@tvos/ui-kit';
 
-type GallerySlide = 'primitives' | 'cinema' | 'epg' | 'settings' | 'states' | 'mobile';
+type GallerySlide = 'kit' | 'home' | 'live' | 'catalog' | 'system' | 'mobile';
 
 const SLIDES: ReadonlyArray<{ id: GallerySlide; label: string; engine: string }> = [
-  { id: 'primitives', label: '01 Primitives & Icons', engine: 'Canvas 1920x1080' },
-  { id: 'cinema', label: '02 VOD Cinema (5-Col + Hero)', engine: 'Canvas 1920x1080' },
-  { id: 'epg', label: '03 Split EPG + Archive', engine: 'Canvas 1920x1080' },
-  { id: 'settings', label: '04 Settings (2-Col + 28 Lang)', engine: 'Canvas 1920x1080' },
-  { id: 'states', label: '05 Skeleton / Empty / Video / Modal', engine: 'Canvas 1920x1080' },
-  { id: 'mobile', label: '06 Phone Remote Primitives', engine: 'Web 390x844' },
+  { id: 'kit', label: '01 Spatial UI Kit', engine: 'Canvas 1920x1080' },
+  { id: 'home', label: '02 OS Home & AppDock', engine: 'Canvas 1920x1080' },
+  { id: 'live', label: '03 Live TV & DrillCard', engine: 'Canvas 1920x1080' },
+  { id: 'catalog', label: '04 Catalog (Poster & Video)', engine: 'Canvas 1920x1080' },
+  { id: 'system', label: '05 System & Languages', engine: 'Canvas 1920x1080' },
+  { id: 'mobile', label: '06 Phone Remote (390x844)', engine: 'Web 390x844' },
 ];
 
 /**
- * Generates rich, atmospheric photographic-style SVG poster/backdrop artwork
- * for the Wave 1 Kit Gallery (zero letter-box placeholders, zero "DEMO" text).
+ * Generates atmospheric scenic SVG artwork for the Spatial Frosted-Glass Kit Gallery.
  */
 function makeScenicArtUri(
   c1: string,
@@ -76,700 +75,684 @@ function makeScenicArtUri(
     `<rect width="${w}" height="${h}" fill="url(#bg)"/>` +
     `<rect width="${w}" height="${h}" fill="url(#glow)"/>` +
     `<circle cx="${Math.round(w * 0.72)}" cy="${Math.round(h * 0.28)}" r="${Math.round(Math.min(w, h) * 0.22)}" fill="${accent}" opacity="0.22"/>` +
-    `<path d="M0 ${Math.round(h * 0.68)} Q ${Math.round(w * 0.35)} ${Math.round(h * 0.52)} ${w} ${Math.round(h * 0.64)} L ${w} ${h} L 0 ${h} Z" fill="#0B0D11" opacity="0.55"/>` +
-    `<path d="M0 ${Math.round(h * 0.78)} Q ${Math.round(w * 0.55)} ${Math.round(h * 0.68)} ${w} ${Math.round(h * 0.8)} L ${w} ${h} L 0 ${h} Z" fill="#0B0D11" opacity="0.72"/>` +
+    `<path d="M0 ${Math.round(h * 0.68)} Q ${Math.round(w * 0.35)} ${Math.round(h * 0.52)} ${w} ${Math.round(h * 0.64)} L ${w} ${h} L 0 ${h} Z" fill="#181C23" opacity="0.38"/>` +
+    `<path d="M0 ${Math.round(h * 0.78)} Q ${Math.round(w * 0.55)} ${Math.round(h * 0.68)} ${w} ${Math.round(h * 0.8)} L ${w} ${h} L 0 ${h} Z" fill="#181C23" opacity="0.52"/>` +
     `</svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
-const HERO_ART = makeScenicArtUri('#1B2845', '#274060', '#0B0D11', '#F59E0B', 1280, 720);
+const BROADCAST_ART = makeScenicArtUri('#A6C4FD', '#405F91', '#181C23', '#FFFFFF', 1920, 1080);
 const POSTER_ARTS = [
-  makeScenicArtUri('#2B1E3E', '#5B2C6F', '#0F172A', '#F59E0B', 400, 600),
-  makeScenicArtUri('#0F2942', '#1B4F72', '#0B132B', '#38BDF8', 400, 600),
-  makeScenicArtUri('#3B1D1E', '#7B241C', '#140B0C', '#FB7185', 400, 600),
-  makeScenicArtUri('#12372A', '#1E5128', '#0B1410', '#34D399', 400, 600),
-  makeScenicArtUri('#1E293B', '#334155', '#0B0D11', '#A8C7FA', 400, 600),
+  makeScenicArtUri('#2B3A67', '#496A81', '#181C23', '#AAC7FF', 400, 600),
+  makeScenicArtUri('#1B4F72', '#2E86C1', '#10131B', '#EBF5FB', 400, 600),
+  makeScenicArtUri('#5B2C6F', '#8E44AD', '#181C23', '#F5EEF8', 400, 600),
+  makeScenicArtUri('#145A32', '#27AE60', '#10131B', '#EAFAF1', 400, 600),
+  makeScenicArtUri('#7E5109', '#D68910', '#181C23', '#FEF9E7', 400, 600),
 ];
 const VIDEO_ARTS = [
-  makeScenicArtUri('#1A237E', '#283593', '#0B0D11', '#60A5FA', 640, 360),
-  makeScenicArtUri('#4A148C', '#6A1B9A', '#0B0D11', '#F472B6', 640, 360),
-  makeScenicArtUri('#004D40', '#00695C', '#0B0D11', '#34D399', 640, 360),
+  makeScenicArtUri('#1A3A6E', '#3E90FF', '#10131B', '#AAC7FF', 640, 360),
+  makeScenicArtUri('#264778', '#405F91', '#10131B', '#F1F3FE', 640, 360),
+  makeScenicArtUri('#0E4D45', '#15803D', '#10131B', '#D1FAE5', 640, 360),
+  makeScenicArtUri('#4A235A', '#7D3C98', '#10131B', '#E8DAEF', 640, 360),
 ];
 
-const GALLERY_RAIL_ITEMS = [
-  { id: 'search', label: 'Поиск', iconName: 'search' as IconName },
-  { id: 'channels', label: 'Каналы', iconName: 'tv' as IconName },
-  { id: 'movies', label: 'Фильмы', iconName: 'movies' as IconName },
-  { id: 'series', label: 'Сериалы', iconName: 'series' as IconName },
-  { id: 'shows', label: 'Шоу', iconName: 'shows' as IconName },
-  { id: 'continue', label: 'Продолжить', iconName: 'resume' as IconName },
-  { id: 'favourites', label: 'Избранное', iconName: 'star' as IconName },
-];
-
-function Slide01Primitives(): React.ReactElement {
-  const iconSubset = ICON_NAMES.slice(0, 32);
-  const iconRows = [
-    iconSubset.slice(0, 16),
-    iconSubset.slice(16, 32),
-  ];
-
-  const swatches: ReadonlyArray<{ name: string; color: number; darkText?: boolean }> = [
-    { name: 'canvas #0B0D11', color: COLORS.canvas },
-    { name: 'canvasAlt #0E1117', color: COLORS.canvasAlt },
-    { name: 'surface #161B24', color: COLORS.surface },
-    { name: 'focusRing #FFFFFF', color: COLORS.focusRing, darkText: true },
-    { name: 'accentIce #A8C7FA', color: COLORS.accentIce, darkText: true },
-    { name: 'accentGold #FFC857', color: COLORS.accentGold, darkText: true },
-    { name: 'green #34D399', color: COLORS.green, darkText: true },
-    { name: 'destructive #EF4444', color: COLORS.destructive },
-  ];
-
+function Slide01SpatialKit(): React.ReactElement {
   return (
-    <View
-      style={{
-        width: TV_WIDTH,
-        height: TV_HEIGHT,
-        backgroundColor: COLORS.canvas,
-        paddingHorizontal: SAFE_MARGIN_H,
-        paddingVertical: SAFE_MARGIN_V,
-        gap: 22,
-      }}
-    >
-      {/* Header & Token Swatches */}
-      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-        <View style={{ gap: 4 }}>
-          <Text maxLines={1} style={{ ...TYPOGRAPHY.sectionTitle, fontSize: 32 }}>
-            @tvos/ui-kit · Hybrid A+C Primitives (Latin + Кириллица)
-          </Text>
-          <Text maxLines={1} style={{ ...TYPOGRAPHY.meta, fontSize: 18 }}>
-            CanvasBackend 1920x1080 · 100% Vector SVG Icons · Real Scannable QR · WCAG AA
-          </Text>
-        </View>
-        <View style={{ flexDirection: 'row', gap: 10 }}>
-          {swatches.map((sw) => (
-            <View
-              key={sw.name}
-              style={{
-                height: 36,
-                paddingHorizontal: 12,
-                borderRadius: RADII.pill,
-                backgroundColor: sw.color,
-                borderWidth: sw.color === COLORS.canvas || sw.color === COLORS.canvasAlt ? 1 : 0,
-                borderColor: COLORS.inputBorder,
-                justifyContent: 'center',
-              }}
-            >
-              <Text
-                maxLines={1}
-                style={{
-                  fontSize: 13,
-                  fontWeight: 600,
-                  color: sw.darkText ? COLORS.textDark : COLORS.textPrimary,
-                }}
-              >
-                {sw.name}
-              </Text>
-            </View>
-          ))}
-        </View>
-      </View>
-
-      {/* Row 1: Vector Icons Grid (32 crisp SVG icons) */}
-      <View
-        style={{
-          backgroundColor: COLORS.canvasAlt,
-          borderRadius: RADII.xxl,
-          paddingHorizontal: 22,
-          paddingVertical: 16,
-          gap: 12,
-        }}
-      >
-        <Text maxLines={1} style={{ ...TYPOGRAPHY.cardTitle, fontSize: 20, color: COLORS.accentIce }}>
-          Vector SVG Icons (Canvas Image data-URI — zero Unicode hacks)
-        </Text>
-        {iconRows.map((row, rIdx) => (
-          <View key={rIdx} style={{ flexDirection: 'row', gap: 14, alignItems: 'center' }}>
-            {row.map((name) => (
-              <View
-                key={name}
-                style={{
-                  width: 96,
-                  height: 58,
-                  borderRadius: RADII.md,
-                  backgroundColor: COLORS.surface,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 4,
-                }}
-              >
-                <Icon name={name} size={24} color={COLORS.textPrimary} />
-                <Text maxLines={1} style={{ fontSize: 12, color: COLORS.textMuted }}>
-                  {name}
-                </Text>
-              </View>
-            ))}
-          </View>
-        ))}
-      </View>
-
-      {/* Row 2: AppTiles (BrandMarks + Focus-only label) & Real Scannable QR */}
-      <View style={{ flexDirection: 'row', gap: 28, alignItems: 'flex-start' }}>
-        <View style={{ gap: 12, flexGrow: 1 }}>
-          <Text maxLines={1} style={{ ...TYPOGRAPHY.cardTitle, fontSize: 20, color: COLORS.accentIce }}>
-            AppTile + BrandMarks (Unfocused hides label · Focused reveals label + white halo)
-          </Text>
-          <View style={{ flexDirection: 'row', gap: 20 }}>
-            <AppTile label="Live TV" brandMark="live-tv" focused={true} width={220} height={154} />
-            <AppTile label="Video Streams" brandMark="video-stream" focused={false} width={220} height={154} />
-            <AppTile label="AirPlay / Cast" brandMark="cast" focused={false} width={220} height={154} />
-            <AppTile label="Настройки" brandMark="settings" focused={false} width={220} height={154} />
-          </View>
-        </View>
-
-        <View
-          style={{
-            backgroundColor: COLORS.surface,
-            borderRadius: RADII.xxl,
-            padding: 18,
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 20,
-          }}
-        >
-          <QrCode value="http://192.168.2.2:18080/remote" size={160} />
-          <View style={{ gap: 8, width: 250 }}>
-            <Text maxLines={1} style={{ ...TYPOGRAPHY.cardTitle, fontSize: 22 }}>
-              Real Scannable QR
-            </Text>
-            <Text maxLines={2} style={{ ...TYPOGRAPHY.meta, fontSize: 17 }}>
-              Пульт в телефоне · http://192.168.2.2:18080/remote
-            </Text>
-            <View style={{ flexDirection: 'row', gap: 10 }}>
-              {BRAND_MARK_NAMES.slice(4).map((bm) => (
-                <BrandMark key={bm} name={bm} size={42} />
-              ))}
-            </View>
-          </View>
-        </View>
-      </View>
-
-      {/* Row 3: Buttons (All Variants) + FilterChipBar */}
-      <View style={{ flexDirection: 'row', gap: 28, alignItems: 'center', justifyContent: 'space-between' }}>
-        <View style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }}>
-          <Button label="Смотреть" icon="play" variant="primary" focused={true} />
-          <Button label="С начала" icon="replay" variant="secondary" />
-          <Button label="TV Guide" icon="guide" variant="ghost" />
-          <Button label="Выйти" icon="power" variant="destructive" />
-          <Button label="Disabled" variant="secondary" disabled={true} />
-          <Button label="Загрузка" variant="secondary" loading={true} />
-        </View>
-
-        <FilterChipBar
-          chips={[
-            { id: 'all', label: 'Все' },
-            { id: 'cinema', label: 'Кино' },
-            { id: 'sport', label: 'Спорт' },
-            { id: 'kids', label: 'Детям' },
-          ]}
-          activeId="all"
-          focusedIndex={1}
-          accentColor={COLORS.white}
+    <Box width={TV_WIDTH} height={TV_HEIGHT} overflow="hidden">
+      <Box position="absolute" top={0} left={0} width={TV_WIDTH} height={TV_HEIGHT}>
+        <ImageBox
+          src={AMBIENT_BACKDROP_LIGHT_URI}
+          width={TV_WIDTH}
+          height={TV_HEIGHT}
+          radius={0}
+          resizeMode="cover"
         />
-      </View>
+      </Box>
 
-      {/* Row 4: TextInputs (Idle / Focused / Error) + Snackbars */}
-      <View style={{ flexDirection: 'row', gap: 20, alignItems: 'flex-start' }}>
-        <TextInput value="" placeholder="Поиск фильмов и сериалов..." focused={false} width={380} />
-        <TextInput value="Интерстеллар" focused={true} width={360} />
-        <TextInput value="192.168.0.x" error="Неверный адрес сервера" width={360} />
-        <View style={{ gap: 10, flexGrow: 1 }}>
-          <Snackbar message="Язык изменён: Українська" tone="success" />
-          <Snackbar message="Нет соединения с сетью" tone="error" actionLabel="Повтор" />
-        </View>
-      </View>
-    </View>
+      <Box
+        width={TV_WIDTH}
+        height={TV_HEIGHT}
+        padding={SAFE_MARGIN}
+        flexDirection="column"
+        justifyContent="space-between"
+        gap={SPACING.lg}
+      >
+        {/* Top Row: Title, AppPillNav, GlassToast */}
+        <Stack direction="row" align="center" justify="space-between" gap={SPACING.lg}>
+          <Stack direction="column" gap={SPACING.xs}>
+            <Text role="labelSm" tone="secondary" maxLines={1}>
+              @tvos/ui-kit · Provider-Agnostic Spatial Primitives
+            </Text>
+            <Text role="headlineLg" tone="primary" maxLines={1}>
+              Base UI Component Kit
+            </Text>
+          </Stack>
+
+          <AppPillNav
+            appName="Cinema App"
+            appIcon="movies"
+            items={[
+              { id: 'featured', label: 'Featured' },
+              { id: 'catalog', label: 'Catalog' },
+              { id: 'live', label: 'Live' },
+              { id: 'saved', label: 'Saved' },
+            ]}
+            activeId="featured"
+            focusedIndex={0}
+            showSearchButton
+          />
+
+          <GlassToast message="Added to Saved" tone="success" icon="bookmarkAdded" />
+        </Stack>
+
+        {/* Middle 3-Zone Spatial Grid */}
+        <Stack direction="row" align="flex-start" gap={SPACING.xl} flexGrow={1}>
+          {/* Left Zone: GlassDrillCard + FilterPills + ChannelListRow + GlassSkeletonRow */}
+          <Stack direction="column" gap={SPACING.md} width={390}>
+            <GlassDrillCard
+              width={390}
+              header={
+                <FilterPills
+                  items={[
+                    { id: 'all', label: 'All' },
+                    { id: 'cinema', label: 'Cinema' },
+                    { id: 'live', label: 'Live' },
+                    { id: 'sports', label: 'Sports' },
+                  ]}
+                  activeId="all"
+                  compact
+                />
+              }
+            >
+              <ChannelListRow title="Horizon Live" icon="tv" />
+              <ChannelListRow
+                title="Stream Channel"
+                icon="movies"
+                programTitle="Alpine Echoes"
+                timeRange="20:15 – 22:00"
+                progress={0.66}
+                focused
+              />
+              <ChannelListRow title="World Dispatch" icon="news" />
+              <ChannelListRow title="Arena One" icon="sports" />
+              <ChannelListRow title="Documentary Hub" icon="series" />
+            </GlassDrillCard>
+
+            <GlassSkeletonRow width={390} />
+          </Stack>
+
+          {/* Center Zone: GlassButton Hierarchy, PosterTile (2:3), VideoTile (16:9) */}
+          <Stack direction="column" gap={SPACING.lg} flexGrow={1}>
+            <GlassCard intensity="tonal" radius={RADII.xl} padding={SPACING.md}>
+              <Stack direction="row" align="center" gap={SPACING.sm}>
+                <GlassButton label="Primary Action" variant="primary" />
+                <GlassButton label="Glass Tonal" variant="tonal" />
+                <GlassButton label="Ghost" variant="ghost" />
+                <GlassButton icon="star" variant="icon" width={48} />
+                <GlassButton label="FocusHalo" variant="tonal" focused />
+              </Stack>
+            </GlassCard>
+
+            <Stack direction="row" align="flex-start" gap={SPACING.xl}>
+              <Stack direction="row" align="flex-start" gap={SPACING.lg}>
+                <PosterTile
+                  title="Alpine Peak"
+                  posterUri={POSTER_ARTS[0]}
+                  width={150}
+                  focused={false}
+                />
+                <PosterTile
+                  title="Featured Film"
+                  subtitle="2026 · Drama · 4K"
+                  posterUri={POSTER_ARTS[1]}
+                  badge="4K"
+                  width={160}
+                  focused
+                />
+              </Stack>
+
+              <Stack direction="column" gap={SPACING.md} flexGrow={1}>
+                <Stack direction="row" align="flex-start" gap={SPACING.md}>
+                  <VideoTile
+                    title="Nordic Horizon"
+                    thumbnailUri={VIDEO_ARTS[0]}
+                    width={260}
+                    focused={false}
+                  />
+                  <VideoTile
+                    title="Fjord Chronicles"
+                    subtitle="4K HDR · Documentary"
+                    thumbnailUri={VIDEO_ARTS[1]}
+                    durationLabel="42:18"
+                    width={270}
+                    focused
+                  />
+                </Stack>
+
+                <AppDock
+                  items={[
+                    { id: 'sweettv', label: 'SWEET.TV', brandMark: 'live-tv' },
+                    { id: 'youtube', label: 'YouTube', brandMark: 'video-stream' },
+                    { id: 'settings', label: 'Settings', brandMark: 'settings' },
+                  ]}
+                  focusedIndex={0}
+                  tileWidth={148}
+                  tileHeight={112}
+                />
+              </Stack>
+            </Stack>
+          </Stack>
+
+          {/* Right Zone: GlassModal + QrPairingCard */}
+          <Stack direction="column" gap={SPACING.lg} width={420}>
+            <GlassModal
+              title="Audio & Subtitles"
+              subtitle="Select spatial audio track and caption language for this stream."
+              width={420}
+              primaryAction={{ label: 'English · Atmos', focused: true }}
+              secondaryActions={[{ id: 'orig', label: 'Original · 5.1', variant: 'tonal' }]}
+            />
+
+            <QrPairingCard
+              title="Pair Companion"
+              subtitle="Scan with phone camera"
+              qrValue="http://192.168.2.2:18080/remote"
+              pairingCode="ZPH-492"
+              qrSize={88}
+            />
+          </Stack>
+        </Stack>
+
+        {/* Bottom Zone: TimelineScrubber */}
+        <Stack direction="row" justify="center">
+          <TimelineScrubber
+            progress={0.42}
+            elapsedLabel="28:14"
+            durationLabel="1:04:50"
+            width={920}
+            ticks={[
+              { id: 't1', position: 0.25 },
+              { id: 't2', position: 0.65 },
+            ]}
+          />
+        </Stack>
+      </Box>
+    </Box>
   );
 }
 
-function Slide02Cinema(): React.ReactElement {
-  const items = [
-    { id: 'm1', title: 'Дюна: Часть вторая', metaText: '2024 · IMDb 8.6', badgeText: '4K', isFavourite: true, posterUri: POSTER_ARTS[0] },
-    { id: 'm2', title: 'Интерстеллар', metaText: '2014 · IMDb 8.7', posterUri: POSTER_ARTS[1] },
-    { id: 'm3', title: 'Оппенгеймер', metaText: '2023 · IMDb 8.3', posterUri: POSTER_ARTS[2] },
-    { id: 'm4', title: 'Бегущий по лезвию', metaText: '2017 · IMDb 8.0', isFavourite: true, posterUri: POSTER_ARTS[3] },
-    { id: 'm5', title: 'Начало', metaText: '2010 · IMDb 8.8', posterUri: POSTER_ARTS[4] },
-  ];
-
+function Slide02Home(): React.ReactElement {
   return (
-    <VodCinemaTemplate
-      railTitle="Cinema"
-      railBrandMark="live-tv"
-      railItems={GALLERY_RAIL_ITEMS}
-      activeRailId="movies"
-      railCollapsed={true}
-      countText="248 фильмов"
-      hero={{
-        title: 'Дюна: Часть вторая',
-        synopsis: 'Пол Атрейдес объединяется с фременами, чтобы отомстить заговорщикам, уничтожившим его семью.',
-        metaText: '2024 · IMDb 8.6 · 166 мин',
-        imageUri: HERO_ART,
-        actions: [
-          { id: 'watch', label: 'Смотреть', icon: 'play', variant: 'primary', focused: true },
-          { id: 'start', label: 'С начала', icon: 'replay', variant: 'secondary' },
-          { id: 'guide', label: 'Телепрограмма', icon: 'guide', variant: 'ghost' },
-        ],
-      }}
-      chips={[
-        { id: 'all', label: 'Все' },
-        { id: 'scifi', label: 'Фантастика' },
-        { id: 'drama', label: 'Драма' },
-        { id: 'action', label: 'Боевики' },
-        { id: 'comedy', label: 'Комедии' },
-        { id: 'family', label: 'Семейные' },
+    <TvOsHomeTemplate
+      title="Zephyr OS"
+      clockLabel="20:42"
+      networkLabel="Living Room Wi-Fi"
+      apps={[
+        { id: 'sweettv', label: 'SWEET.TV', subtitle: 'Live TV & Cinema', brandMark: 'live-tv' },
+        { id: 'youtube', label: 'YouTube', subtitle: '4K Streams', brandMark: 'video-stream' },
+        { id: 'cast', label: 'AirPlay / Cast', subtitle: 'Ready', brandMark: 'cast' },
+        { id: 'settings', label: 'Settings', subtitle: 'System & Audio', brandMark: 'settings' },
       ]}
-      activeChipId="all"
-      items={items}
-      focusedItemIndex={0}
+      focusedAppIndex={0}
+      resumePills={[
+        { id: 'r1', label: 'Continue: Alpine Ski World Cup', focused: false },
+        { id: 'r2', label: 'Resume: Fjord Chronicles', focused: false },
+      ]}
+      keycapHints={[
+        { keyLabel: 'OK', actionLabel: 'Open App' },
+        { keyLabel: 'MENU', actionLabel: 'Quick Settings' },
+      ]}
+      toast={{ message: 'Phone Remote Connected', tone: 'info', icon: 'remote' }}
     />
   );
 }
 
-function Slide03SplitEpg(): React.ReactElement {
+function Slide03LiveTv(): React.ReactElement {
   return (
-    <TvArchiveTemplate
-      railTitle="Live TV"
-      railBrandMark="live-tv"
-      railItems={GALLERY_RAIL_ITEMS}
-      activeRailId="channels"
-      railCollapsed={true}
-      layoutMode="split"
-      countText="142 канала"
-      chips={[
-        { id: 'all', label: 'Все каналы' },
-        { id: 'news', label: 'Новости' },
-        { id: 'cinema', label: 'Кино' },
-        { id: 'sport', label: 'Спорт' },
-        { id: 'kids', label: 'Детские' },
+    <TvLiveShellTemplate
+      appName="SWEET.TV"
+      brandMark="live-tv"
+      navItems={[
+        { id: 'live', label: 'Live' },
+        { id: 'movies', label: 'Movies' },
+        { id: 'series', label: 'Series' },
+        { id: 'saved', label: 'Saved' },
       ]}
-      activeChipId="all"
-      hero={{
-        title: 'Вечерние новости · Прямой эфир',
-        subtitle: '1+1 HD · 19:30–20:30',
-        badgeText: 'LIVE',
-        badgeActive: true,
-        archiveLabel: 'Архив 7 дней',
-        imageUri: HERO_ART,
-        actions: [
-          { id: 'watch', label: 'Смотреть', icon: 'play', variant: 'primary', accentColor: COLORS.accentIce },
-          { id: 'start', label: 'С начала', icon: 'replay', variant: 'secondary' },
-        ],
+      activeNavId="live"
+      filters={[
+        { id: 'all', label: 'All' },
+        { id: 'news', label: 'News' },
+        { id: 'cinema', label: 'Cinema' },
+        { id: 'sports', label: 'Sports' },
+      ]}
+      activeFilterId="all"
+      channels={[
+        { id: 'c1', channelNumber: 1, title: '1+1 HD', programTitle: 'Evening News', timeRange: '19:30 – 20:30', progress: 0.62 },
+        { id: 'c2', channelNumber: 2, title: 'Eurosport 1', programTitle: 'Alpine Ski World Cup', timeRange: '14:22 – 15:00', progress: 0.74 },
+        { id: 'c3', channelNumber: 3, title: 'Discovery HD', programTitle: 'How It Works', timeRange: '20:00 – 21:00', progress: 0.35 },
+        { id: 'c4', channelNumber: 4, title: 'Cinema Premier', programTitle: 'Alpine Echoes', timeRange: '20:15 – 22:00', progress: 0.48 },
+        { id: 'c5', channelNumber: 5, title: 'National Geo', programTitle: 'Nordic Peaks', timeRange: '19:00 – 20:00', progress: 0.85 },
+      ]}
+      activeChannelId="c2"
+      focusedChannelIndex={1}
+      scrubber={{
+        progress: 0.74,
+        elapsedLabel: '14:22',
+        durationLabel: '15:00',
+        isLive: true,
       }}
+      backdropSlot={
+        <ImageBox
+          src={BROADCAST_ART}
+          width={TV_WIDTH}
+          height={TV_HEIGHT}
+          radius={0}
+          resizeMode="cover"
+        />
+      }
+    />
+  );
+}
+
+function Slide04Catalog(): React.ReactElement {
+  return (
+    <TvCatalogTemplate
+      appName="SWEET.TV"
+      brandMark="live-tv"
+      navItems={[
+        { id: 'live', label: 'Live' },
+        { id: 'movies', label: 'Movies' },
+        { id: 'series', label: 'Series' },
+        { id: 'saved', label: 'Saved' },
+      ]}
+      activeNavId="movies"
+      filters={[
+        { id: 'all', label: 'All' },
+        { id: 'scifi', label: 'Sci-Fi' },
+        { id: 'drama', label: 'Drama' },
+        { id: 'action', label: 'Action' },
+        { id: 'docs', label: 'Documentary' },
+      ]}
+      activeFilterId="all"
+      tileVariant="poster"
+      columns={5}
+      focusedItemIndex={1}
       items={[
-        { id: 'c1', channelNumber: 1, title: '1+1 HD', programTitle: 'Вечерние новости', progressFraction: 0.62, archiveHours: 168 },
-        { id: 'c2', channelNumber: 2, title: 'ICTV HD', programTitle: 'Факты недели', progressFraction: 0.35, archiveHours: 168 },
-        { id: 'c3', channelNumber: 3, title: 'СТБ HD', programTitle: 'МастерШеф · Сезон 14', progressFraction: 0.8, archiveHours: 168 },
-        { id: 'c4', channelNumber: 4, title: 'Новый канал', programTitle: 'Хто зверху?', progressFraction: 0.25, archiveHours: 72 },
-        { id: 'c5', channelNumber: 5, title: '2+2 HD', programTitle: 'Лига Чемпионов · Обзор', progressFraction: 0.5, archiveHours: 72 },
-        { id: 'c6', channelNumber: 6, title: 'Discovery HD', programTitle: 'Как это устроено', progressFraction: 0.18, archiveHours: 168 },
+        { id: 'm1', title: 'Alpine Echoes', subtitle: '2026 · Drama · 4K', imageUri: POSTER_ARTS[0], badge: '4K' },
+        { id: 'm2', title: 'Dune: Part Two', subtitle: '2024 · Sci-Fi · HDR', imageUri: POSTER_ARTS[1], badge: 'HDR', progress: 0.45 },
+        { id: 'm3', title: 'Nordic Horizon', subtitle: '2025 · Documentary', imageUri: POSTER_ARTS[2] },
+        { id: 'm4', title: 'Solaris', subtitle: '2023 · Mystery · 4K', imageUri: POSTER_ARTS[3] },
+        { id: 'm5', title: 'Pacific Drift', subtitle: '2025 · Adventure', imageUri: POSTER_ARTS[4] },
       ]}
-      focusedItemIndex={0}
-      epgTitle="Телепрограмма · Сегодня"
-      epgPrograms={[
-        { id: 'p1', timeLabel: '17:00', title: 'Документальный фильм: Планета Земля', status: 'expired', statusLabel: 'Истекло' },
-        { id: 'p2', timeLabel: '18:30', title: 'Специальный репортаж', status: 'archive', statusLabel: 'Архив' },
-        { id: 'p3', timeLabel: '19:30', title: 'Вечерние новости · Прямой эфир', status: 'live', statusLabel: 'В эфире' },
-        { id: 'p4', timeLabel: '20:30', title: 'Кинопремьера: Начало', status: 'future', statusLabel: 'Скоро' },
-        { id: 'p5', timeLabel: '22:45', title: 'Ночной выпуск новостей', status: 'future', statusLabel: 'Скоро' },
-      ]}
-      focusedProgramIndex={2}
     />
   );
 }
 
-function Slide04Settings(): React.ReactElement {
+function Slide05System(): React.ReactElement {
   return (
-    <View
-      style={{
-        width: TV_WIDTH,
-        height: TV_HEIGHT,
-        backgroundColor: COLORS.canvas,
-        justifyContent: 'center',
-        alignItems: 'center',
-      }}
-    >
-      <SettingsSplitList
-        title="Настройки"
-        subtitle="Option C · 2-Column Grouped Drill-Down · 28 Languages"
+    <Box width={TV_WIDTH} height={TV_HEIGHT} overflow="hidden">
+      <Box position="absolute" top={0} left={0} width={TV_WIDTH} height={TV_HEIGHT}>
+        <ImageBox
+          src={AMBIENT_BACKDROP_LIGHT_URI}
+          width={TV_WIDTH}
+          height={TV_HEIGHT}
+          radius={0}
+          resizeMode="cover"
+        />
+      </Box>
+
+      <TvOsSystemTemplate
+        mode="settings"
+        title="Zephyr OS Settings"
+        subtitle="System Preferences · 28 Languages"
         categories={[
-          { id: 'network', label: 'Сеть', iconName: 'wifi', valueSummary: 'Wi-Fi 5 ГГц' },
-          { id: 'display', label: 'Экран и звук', iconName: 'volumeUp', valueSummary: 'HDMI · 1080p' },
-          { id: 'language', label: 'Язык', iconName: 'language', valueSummary: 'Русский' },
-          { id: 'accounts', label: 'Аккаунты', iconName: 'accounts', valueSummary: 'Подключено' },
-          { id: 'power', label: 'Питание и CEC', iconName: 'power', valueSummary: 'Вкл' },
-          { id: 'system', label: 'Система', iconName: 'settings', valueSummary: 'v2.4' },
+          { id: 'network', label: 'Network', icon: 'wifi', valuePreview: 'Wi-Fi 5 GHz' },
+          { id: 'audio', label: 'Display & Audio', icon: 'volumeUp', valuePreview: 'HDMI · 4K' },
+          { id: 'language', label: 'Language', icon: 'language', valuePreview: 'English' },
+          { id: 'accounts', label: 'Accounts', icon: 'accounts', valuePreview: '2 Active' },
+          { id: 'power', label: 'Power & CEC', icon: 'power', valuePreview: 'On' },
         ]}
         activeCategoryId="language"
-        focusedCategoryIndex={null}
-        detailTitle="Язык интерфейса"
-        detailSubtitle="28 языков · прокрутка вверх/вниз"
-        options={LANGUAGE_CATALOG.map((l) => ({
-          id: l.id,
-          label: l.nativeName,
-          subtitle: l.englishName,
-          selected: l.id === 'ru',
-        }))}
-        focusedOptionIndex={5}
-        maxVisibleOptions={8}
-        width={1480}
-        height={880}
-      />
-    </View>
-  );
-}
-
-function Slide05States(): React.ReactElement {
-  return (
-    <View
-      style={{
-        width: TV_WIDTH,
-        height: TV_HEIGHT,
-        backgroundColor: COLORS.canvas,
-        paddingHorizontal: SAFE_MARGIN_H,
-        paddingVertical: SAFE_MARGIN_V,
-        gap: 24,
-      }}
-    >
-      <Text maxLines={1} style={{ ...TYPOGRAPHY.sectionTitle, fontSize: 30 }}>
-        Loading Skeletons (0 Images) · Borderless VideoCards · EmptyState · NavigationRail Overlay
-      </Text>
-
-      {/* Top Row: SkeletonHero + Borderless VideoCards */}
-      <View style={{ flexDirection: 'row', gap: 24 }}>
-        <View style={{ width: 640, gap: 14 }}>
-          <Text maxLines={1} style={{ ...TYPOGRAPHY.meta, color: COLORS.accentIce }}>
-            SkeletonHero + SkeletonGrid (0 Image mounts)
-          </Text>
-          <SkeletonHero width={640} height={190} />
-          <SkeletonGrid
-            variant="poster"
-            cols={3}
-            rows={1}
-            cardWidth={200}
-            cardHeight={320}
-            artHeight={250}
-            gap={18}
+        categoryFocusActive={false}
+      >
+        <Stack direction="column" gap={SPACING.lg}>
+          <LanguageSelector
+            options={LANGUAGE_CATALOG.slice(0, 6)}
+            selectedId="en"
+            focusedIndex={2}
           />
-        </View>
-
-        <View style={{ flexGrow: 1, gap: 14 }}>
-          <Text maxLines={1} style={{ ...TYPOGRAPHY.meta, color: COLORS.accentIce }}>
-            Borderless 16:9 VideoCards (Focused · Live · Fallback Vector Icon)
-          </Text>
-          <View style={{ flexDirection: 'row', gap: 20 }}>
-            <VideoCard
-              title="Космический телескоп Джеймса Уэбба: новые снимки"
-              creator="Science Channel · 124K"
-              thumbnailUri={VIDEO_ARTS[0]}
-              badgeText="18:42"
-              focused={true}
-              cardWidth={340}
-              cardHeight={290}
-              thumbWidth={332}
-              thumbHeight={186}
+          <Stack direction="row" gap={SPACING.lg}>
+            <GlassSkeletonGrid aspect="poster" columns={3} rows={1} tileWidth={130} />
+            <EmptyState
+              icon="search"
+              title="No Saved Items"
+              subtitle="Bookmark channels or films to see them here."
+              actionLabel="Browse Live TV"
             />
-            <VideoCard
-              title="Прямой эфир: Ночной джаз 4K"
-              creator="Live Radio"
-              thumbnailUri={VIDEO_ARTS[1]}
-              badgeText="LIVE"
-              isLiveBadge={true}
-              focused={false}
-              cardWidth={340}
-              cardHeight={290}
-              thumbWidth={332}
-              thumbHeight={186}
-            />
-            <VideoCard
-              title="Видео без обложки (Vector Fallback)"
-              creator="Media Library"
-              badgeText="09:15"
-              focused={false}
-              cardWidth={340}
-              cardHeight={290}
-              thumbWidth={332}
-              thumbHeight={186}
-            />
-          </View>
-
-          <View style={{ flexDirection: 'row', gap: 24, flexGrow: 1 }}>
-            <View
-              style={{
-                flexGrow: 1,
-                backgroundColor: COLORS.canvasAlt,
-                borderRadius: RADII.xxl,
-                justifyContent: 'center',
-              }}
-            >
-              <EmptyState
-                icon="series"
-                title="Ничего не найдено"
-                subtitle="По выбранному фильтру сериалов пока нет"
-                ctaLabel="Сбросить фильтр"
-                ctaIcon="replay"
-                ctaFocused={true}
-              />
-            </View>
-
-            <NavigationRail
-              title="Expanded Rail"
-              brandMark="video-stream"
-              items={GALLERY_RAIL_ITEMS.slice(0, 4)}
-              activeId="movies"
-              focusedIndex={2}
-              collapsed={false}
-              width={260}
-            />
-          </View>
-        </View>
-      </View>
-    </View>
+          </Stack>
+        </Stack>
+      </TvOsSystemTemplate>
+    </Box>
   );
 }
 
 function MobileWebPreview(): React.ReactElement {
-  const [activeChip, setActiveChip] = useState('all');
-  const chips = [
-    { id: 'all', label: 'Все' },
-    { id: 'news', label: 'Новости' },
-    { id: 'cinema', label: 'Кино' },
-    { id: 'sport', label: 'Спорт' },
-    { id: 'kids', label: 'Детям' },
-    { id: 'music', label: 'Музыка' },
-  ];
+  const [activeTab, setActiveTab] = useState<'Remote' | 'Guide' | 'Apps'>('Remote');
+  const [muted, setMuted] = useState(false);
+  const [playing, setPlaying] = useState(true);
 
-  const groupedRows: ReadonlyArray<{ icon: IconName; label: string; value: string; dot?: string }> = [
-    { icon: 'wifi', label: 'Сеть', value: 'Wi-Fi 5 ГГц', dot: CSS_COLORS.green },
-    { icon: 'volumeUp', label: 'Звук', value: 'HDMI' },
-    { icon: 'language', label: 'Язык', value: 'Русский' },
-    { icon: 'accounts', label: 'Аккаунты', value: '2 активных' },
-  ];
+  const glassStyle: React.CSSProperties = {
+    background: 'rgba(255, 255, 255, 0.55)',
+    backdropFilter: 'blur(24px)',
+    WebkitBackdropFilter: 'blur(24px)',
+    border: '1px solid rgba(255, 255, 255, 0.6)',
+  };
 
   return (
     <div
       style={{
         width: 390,
         height: 844,
-        background: CSS_COLORS.canvasAlt,
-        color: CSS_COLORS.textPrimary,
-        borderRadius: 28,
+        borderRadius: 32,
         overflow: 'hidden',
+        position: 'relative',
         display: 'flex',
         flexDirection: 'column',
         justifyContent: 'space-between',
-        boxShadow: '0 24px 64px rgba(0,0,0,0.6)',
+        padding: '24px 20px',
+        gap: 16,
+        color: '#181C23',
+        fontFamily: "'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif",
+        background:
+          'radial-gradient(circle at 18% 12%, rgba(166, 196, 253, 0.62) 0%, transparent 52%), ' +
+          'radial-gradient(circle at 86% 24%, rgba(221, 226, 243, 0.85) 0%, transparent 48%), ' +
+          'linear-gradient(180deg, #F9F9FF 0%, #F1F3FE 46%, #DDE6FB 100%)',
+        boxShadow: '0 24px 64px rgba(0, 0, 0, 0.45)',
       }}
     >
-      {/* Top chrome strictly <= 25% of 844px (<= 210px) */}
-      <div style={{ padding: '16px 16px 8px', display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <img src={getBrandMarkDataUri('media-stick', 28)} width={28} height={28} alt="" />
-            <span style={{ fontSize: 18, fontWeight: 700 }}>Media Stick</span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <img src={getIconDataUri('wifi', CSS_COLORS.green, 18)} width={18} height={18} alt="" />
-            <img src={getIconDataUri('power', CSS_COLORS.textMuted, 18)} width={18} height={18} alt="" />
-          </div>
-        </div>
-
-        {/* High-contrast search input */}
+      {/* Top Bar (<= 14% height) */}
+      <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
         <div
           style={{
-            height: 42,
-            borderRadius: 12,
-            background: CSS_COLORS.surface,
-            border: `1.5px solid ${CSS_COLORS.inputBorder}`,
-            padding: '0 12px',
+            ...glassStyle,
             display: 'flex',
             alignItems: 'center',
             gap: 8,
+            borderRadius: 999,
+            padding: '8px 14px',
+            boxShadow: '0 8px 20px rgba(24, 28, 35, 0.08)',
           }}
         >
-          <img src={getIconDataUri('search', CSS_COLORS.textMuted, 18)} width={18} height={18} alt="" />
-          <span style={{ fontSize: 14, color: CSS_COLORS.textMuted }}>Поиск каналов и фильмов...</span>
+          <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#DE3730' }} />
+          <span style={{ fontSize: 13, fontWeight: 600 }}>Living Room · Zephyr</span>
         </div>
 
-        {/* Single-row horizontal ChipBar with hidden scrollbars */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {(
+            [
+              {
+                icon: (muted ? 'volumeUp' : 'mute') as IconName,
+                label: 'Mute',
+                color: muted ? '#005AB3' : '#181C23',
+                onClick: () => setMuted((m) => !m),
+              },
+              {
+                icon: 'keyboard' as IconName,
+                label: 'Keyboard',
+                color: '#181C23',
+                onClick: () => {},
+              },
+              {
+                icon: 'power' as IconName,
+                label: 'Power',
+                color: '#BA1A1A',
+                onClick: () => {},
+              },
+            ]
+          ).map((btn) => (
+            <button
+              key={btn.label}
+              type="button"
+              aria-label={btn.label}
+              onClick={btn.onClick}
+              style={{
+                ...glassStyle,
+                width: 44,
+                height: 44,
+                borderRadius: '50%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+                boxShadow: '0 8px 20px rgba(24, 28, 35, 0.08)',
+              }}
+            >
+              <img src={getIconDataUri(btn.icon, btn.color, 20)} width={20} height={20} alt="" />
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {/* Frosted Now Playing & Timeshift Card */}
+      <section
+        style={{
+          ...glassStyle,
+          borderRadius: 24,
+          padding: 16,
+          boxShadow: '0 14px 32px rgba(24, 28, 35, 0.1)',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: '#005AB3' }}>
+              Now Playing · Live
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 600, marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              Alpine Ski World Cup
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              style={{
+                borderRadius: 999,
+                border: '1px solid rgba(255,255,255,0.7)',
+                background: 'rgba(255,255,255,0.75)',
+                padding: '6px 12px',
+                fontSize: 12,
+                fontWeight: 600,
+                color: '#181C23',
+                cursor: 'pointer',
+              }}
+            >
+              -15s
+            </button>
+            <button
+              type="button"
+              style={{
+                borderRadius: 999,
+                border: '1px solid rgba(0, 90, 179, 0.35)',
+                background: '#FFFFFF',
+                padding: '6px 12px',
+                fontSize: 12,
+                fontWeight: 600,
+                color: '#005AB3',
+                cursor: 'pointer',
+              }}
+            >
+              Live
+            </button>
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 12 }}>
+          <span style={{ fontSize: 12, fontWeight: 600, color: '#414754' }}>14:22</span>
+          <div style={{ flex: 1, height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.65)', overflow: 'hidden' }}>
+            <div style={{ width: '75%', height: '100%', borderRadius: 999, background: '#005AB3' }} />
+          </div>
+          <span style={{ fontSize: 12, fontWeight: 600, color: '#414754' }}>15:00</span>
+        </div>
+      </section>
+
+      {/* Lower Thumb-Zone: Sculpted Frosted-Glass Squircle Touchpad + Controls */}
+      <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         <div
-          className="gallery-hide-scrollbar"
           style={{
+            ...glassStyle,
+            position: 'relative',
+            height: 270,
+            borderRadius: 28,
             display: 'flex',
-            flexWrap: 'nowrap',
-            overflowX: 'auto',
-            gap: 8,
-            paddingBottom: 2,
+            alignItems: 'center',
+            justifyContent: 'center',
+            boxShadow: '0 20px 44px rgba(24, 28, 35, 0.12)',
           }}
         >
-          {chips.map((c) => {
-            const active = c.id === activeChip;
+          <img
+            src={getIconDataUri('chevronUp', '#414754', 26)}
+            width={26}
+            height={26}
+            alt="Up"
+            style={{ position: 'absolute', top: 18, left: '50%', transform: 'translateX(-50%)' }}
+          />
+          <img
+            src={getIconDataUri('chevronDown', '#414754', 26)}
+            width={26}
+            height={26}
+            alt="Down"
+            style={{ position: 'absolute', bottom: 18, left: '50%', transform: 'translateX(-50%)' }}
+          />
+          <img
+            src={getIconDataUri('chevronLeft', '#414754', 26)}
+            width={26}
+            height={26}
+            alt="Left"
+            style={{ position: 'absolute', left: 18, top: '50%', transform: 'translateY(-50%)' }}
+          />
+          <img
+            src={getIconDataUri('chevronRight', '#414754', 26)}
+            width={26}
+            height={26}
+            alt="Right"
+            style={{ position: 'absolute', right: 18, top: '50%', transform: 'translateY(-50%)' }}
+          />
+
+          <button
+            type="button"
+            style={{
+              width: 80,
+              height: 80,
+              borderRadius: '50%',
+              border: '1px solid #FFFFFF',
+              background: '#FFFFFF',
+              color: '#181C23',
+              fontSize: 16,
+              fontWeight: 700,
+              boxShadow: '0 12px 28px rgba(24, 28, 35, 0.14)',
+              cursor: 'pointer',
+            }}
+          >
+            OK
+          </button>
+        </div>
+
+        {/* Primary Thumb Row */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <button
+            type="button"
+            aria-label="Back"
+            style={{ ...glassStyle, width: 56, height: 48, borderRadius: 999, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+          >
+            <img src={getIconDataUri('back', '#181C23', 20)} width={20} height={20} alt="" />
+          </button>
+          <button
+            type="button"
+            aria-label="Home"
+            style={{ ...glassStyle, width: 56, height: 48, borderRadius: 999, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+          >
+            <img src={getIconDataUri('home', '#181C23', 20)} width={20} height={20} alt="" />
+          </button>
+          <button
+            type="button"
+            aria-label="Play or Pause"
+            onClick={() => setPlaying((p) => !p)}
+            style={{ ...glassStyle, background: 'rgba(255,255,255,0.78)', width: 56, height: 48, borderRadius: 999, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+          >
+            <img src={getIconDataUri(playing ? 'pause' : 'play', '#005AB3', 20)} width={20} height={20} alt="" />
+          </button>
+          <div style={{ ...glassStyle, height: 48, borderRadius: 999, padding: '0 6px', display: 'flex', alignItems: 'center', gap: 4 }}>
+            <button type="button" aria-label="Volume down" style={{ width: 44, height: 44, border: 'none', background: 'transparent', fontSize: 18, fontWeight: 700, color: '#181C23', cursor: 'pointer' }}>
+              −
+            </button>
+            <span style={{ fontSize: 12, fontWeight: 600, color: '#414754' }}>Vol</span>
+            <button type="button" aria-label="Volume up" style={{ width: 44, height: 44, border: 'none', background: 'transparent', fontSize: 18, fontWeight: 700, color: '#181C23', cursor: 'pointer' }}>
+              +
+            </button>
+          </div>
+        </div>
+
+        {/* Floating Bottom Glass Tab Pill */}
+        <nav
+          style={{
+            ...glassStyle,
+            margin: '0 auto',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: 6,
+            borderRadius: 999,
+            boxShadow: '0 12px 28px rgba(24, 28, 35, 0.12)',
+          }}
+        >
+          {(['Remote', 'Guide', 'Apps'] as const).map((tab) => {
+            const active = tab === activeTab;
             return (
               <button
-                key={c.id}
+                key={tab}
                 type="button"
-                onClick={() => setActiveChip(c.id)}
+                onClick={() => setActiveTab(tab)}
                 style={{
-                  flex: '0 0 auto',
-                  height: 32,
-                  padding: '0 14px',
-                  borderRadius: 999,
                   border: 'none',
-                  cursor: 'pointer',
+                  borderRadius: 999,
+                  padding: '8px 20px',
                   fontSize: 13,
                   fontWeight: 600,
-                  background: active ? CSS_COLORS.accentIce : CSS_COLORS.surface,
-                  color: active ? CSS_COLORS.textDark : CSS_COLORS.textPrimary,
+                  cursor: 'pointer',
+                  background: active ? '#FFFFFF' : 'transparent',
+                  color: active ? '#181C23' : '#414754',
+                  boxShadow: active ? '0 2px 8px rgba(24,28,35,0.1)' : 'none',
                 }}
               >
-                {c.label}
+                {tab}
               </button>
             );
           })}
-        </div>
-      </div>
-
-      {/* Middle: Grouped Settings Rows (iOS/M3 Icon · Label · Value >) + QR + Timeshift Sheet */}
-      <div style={{ padding: '6px 16px', display: 'flex', flexDirection: 'column', gap: 14, flex: 1 }}>
-        <div style={{ background: CSS_COLORS.surface, borderRadius: 16, overflow: 'hidden' }}>
-          {groupedRows.map((row, idx) => (
-            <div
-              key={row.label}
-              style={{
-                height: 48,
-                padding: '0 14px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                borderTop: idx > 0 ? '1px solid rgba(255,255,255,0.06)' : 'none',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <img src={getIconDataUri(row.icon, CSS_COLORS.accentIce, 18)} width={18} height={18} alt="" />
-                <span style={{ fontSize: 15, fontWeight: 500 }}>{row.label}</span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                {row.dot ? (
-                  <span style={{ width: 8, height: 8, borderRadius: 4, background: row.dot }} />
-                ) : null}
-                <span style={{ fontSize: 14, color: CSS_COLORS.textMuted }}>{row.value}</span>
-                <img src={getIconDataUri('chevronRight', CSS_COLORS.textDim, 16)} width={16} height={16} alt="" />
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* Now Playing Timeshift Card */}
-        <div style={{ background: CSS_COLORS.surface, borderRadius: 18, padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <div>
-              <div style={{ fontSize: 15, fontWeight: 700 }}>Вечерние новости</div>
-              <div style={{ fontSize: 12, color: CSS_COLORS.textMuted }}>1+1 HD · Далее: Кинопремьера</div>
-            </div>
-            <span style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, fontWeight: 700, color: CSS_COLORS.accentSignal }}>
-              <span style={{ width: 7, height: 7, borderRadius: 4, background: CSS_COLORS.accentSignal }} />
-              LIVE
-            </span>
-          </div>
-          <div style={{ height: 4, borderRadius: 2, background: 'rgba(255,255,255,0.14)', overflow: 'hidden' }}>
-            <div style={{ width: '64%', height: '100%', background: CSS_COLORS.accentIce }} />
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" style={{ flex: 1, height: 36, borderRadius: 999, border: 'none', background: CSS_COLORS.elevated, color: CSS_COLORS.textPrimary, fontSize: 13, fontWeight: 600 }}>-15с</button>
-            <button type="button" style={{ flex: 1, height: 36, borderRadius: 999, border: 'none', background: CSS_COLORS.accentIce, color: CSS_COLORS.textDark, fontSize: 13, fontWeight: 700 }}>С начала</button>
-            <button type="button" style={{ flex: 1, height: 36, borderRadius: 999, border: 'none', background: CSS_COLORS.elevated, color: CSS_COLORS.textPrimary, fontSize: 13, fontWeight: 600 }}>+1м</button>
-          </div>
-        </div>
-
-        {/* Compact Pairing QR + Action-Verb Buttons */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, background: CSS_COLORS.surface, borderRadius: 16, padding: 12 }}>
-          <img
-            src={getQrSvgDataUri('http://192.168.2.2:18080/remote', 88)}
-            width={88}
-            height={88}
-            style={{ borderRadius: 10 }}
-            alt="QR"
-          />
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1 }}>
-            <div style={{ fontSize: 14, fontWeight: 600 }}>Аккаунт подключён</div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button type="button" style={{ height: 34, padding: '0 14px', borderRadius: 999, border: 'none', background: CSS_COLORS.elevated, color: CSS_COLORS.textPrimary, fontSize: 13, fontWeight: 600 }}>
-                Обновить
-              </button>
-              <button type="button" style={{ height: 34, padding: '0 14px', borderRadius: 999, border: 'none', background: CSS_COLORS.destructive, color: '#FFFFFF', fontSize: 13, fontWeight: 600 }}>
-                Выйти
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Bottom Tab Bar (Thumb Zone) */}
-      <div
-        style={{
-          height: 64,
-          background: CSS_COLORS.canvas,
-          borderTop: '1px solid rgba(255,255,255,0.08)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-around',
-        }}
-      >
-        {(
-          [
-            { id: 'watch', label: 'Смотреть', icon: 'tv', active: true },
-            { id: 'remote', label: 'Пульт', icon: 'remote', active: false },
-            { id: 'settings', label: 'Настройки', icon: 'settings', active: false },
-          ] as const
-        ).map((tab) => (
-          <div key={tab.id} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
-            <img
-              src={getIconDataUri(tab.icon, tab.active ? CSS_COLORS.accentIce : CSS_COLORS.textMuted, 22)}
-              width={22}
-              height={22}
-              alt=""
-            />
-            <span
-              style={{
-                fontSize: 11,
-                fontWeight: 600,
-                color: tab.active ? CSS_COLORS.accentIce : CSS_COLORS.textMuted,
-              }}
-            >
-              {tab.label}
-            </span>
-          </div>
-        ))}
-      </div>
+        </nav>
+      </section>
     </div>
   );
 }
 
-function CanvasSlideStage({ slide }: { slide: Exclude<GallerySlide, 'mobile'> }): React.ReactElement {
+function CanvasSlideStage({
+  slide,
+}: {
+  slide: Exclude<GallerySlide, 'mobile'>;
+}): React.ReactElement {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const bridgeRef = useRef<CanvasHostBridge | null>(null);
   const mountedRef = useRef<ReturnType<typeof mountTvApp> | null>(null);
 
   const renderElement = (s: Exclude<GallerySlide, 'mobile'>): React.ReactElement => {
     switch (s) {
-      case 'primitives':
-        return <Slide01Primitives />;
-      case 'cinema':
-        return <Slide02Cinema />;
-      case 'epg':
-        return <Slide03SplitEpg />;
-      case 'settings':
-        return <Slide04Settings />;
-      case 'states':
-        return <Slide05States />;
+      case 'kit':
+        return <Slide01SpatialKit />;
+      case 'home':
+        return <Slide02Home />;
+      case 'live':
+        return <Slide03LiveTv />;
+      case 'catalog':
+        return <Slide04Catalog />;
+      case 'system':
+        return <Slide05System />;
     }
   };
 
@@ -810,7 +793,9 @@ function CanvasSlideStage({ slide }: { slide: Exclude<GallerySlide, 'mobile'> })
         maxWidth: 1920,
         aspectRatio: '16 / 9',
         display: 'block',
-        background: '#0b0d11',
+        background: '#F9F9FF',
+        borderRadius: 16,
+        boxShadow: '0 24px 64px rgba(0, 0, 0, 0.32)',
       }}
     />
   );
@@ -818,10 +803,10 @@ function CanvasSlideStage({ slide }: { slide: Exclude<GallerySlide, 'mobile'> })
 
 function GalleryApp(): React.ReactElement {
   const params = new URLSearchParams(window.location.search);
-  const initialSlide = (params.get('slide') as GallerySlide | null) ?? 'primitives';
+  const initialSlide = (params.get('slide') as GallerySlide | null) ?? 'kit';
   const validInitial: GallerySlide = SLIDES.some((s) => s.id === initialSlide)
     ? initialSlide
-    : 'primitives';
+    : 'kit';
   const embed = params.get('embed') === '1';
 
   const [slide, setSlide] = useState<GallerySlide>(validInitial);
@@ -839,7 +824,7 @@ function GalleryApp(): React.ReactElement {
         style={{
           width: '100vw',
           minHeight: '100vh',
-          background: '#06080c',
+          background: '#EBEDF8',
           display: 'flex',
           justifyContent: 'center',
           alignItems: 'center',
@@ -851,21 +836,22 @@ function GalleryApp(): React.ReactElement {
   }
 
   return (
-    <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', background: '#06080c' }}>
+    <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', background: '#EBEDF8' }}>
       <header
         style={{
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          padding: '10px 20px',
-          background: '#0e1117',
-          borderBottom: '1px solid rgba(255,255,255,0.08)',
+          padding: '12px 24px',
+          background: 'rgba(255, 255, 255, 0.72)',
+          backdropFilter: 'blur(24px)',
+          borderBottom: '1px solid rgba(255, 255, 255, 0.8)',
           gap: 12,
           flexWrap: 'wrap',
         }}
       >
-        <strong style={{ fontSize: 15, color: '#f5f7fa' }}>
-          @tvos/ui-kit · Wave 1 Target-Engine Gallery
+        <strong style={{ fontSize: 15, color: '#181C23' }}>
+          @tvos/ui-kit · Zephyr Spatial Frosted-Glass Gallery
         </strong>
         <nav style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {SLIDES.map((s) => {
@@ -876,15 +862,15 @@ function GalleryApp(): React.ReactElement {
                 type="button"
                 onClick={() => selectSlide(s.id)}
                 style={{
-                  height: 32,
-                  padding: '0 12px',
+                  height: 34,
+                  padding: '0 14px',
                   borderRadius: 999,
-                  border: 'none',
+                  border: active ? '1px solid #005AB3' : '1px solid rgba(24, 28, 35, 0.12)',
                   cursor: 'pointer',
                   fontSize: 13,
                   fontWeight: 600,
-                  background: active ? '#a8c7fa' : '#161b24',
-                  color: active ? '#0b0d11' : '#f5f7fa',
+                  background: active ? '#005AB3' : 'rgba(255, 255, 255, 0.7)',
+                  color: active ? '#FFFFFF' : '#181C23',
                 }}
               >
                 {s.label}
@@ -900,7 +886,7 @@ function GalleryApp(): React.ReactElement {
           display: 'flex',
           justifyContent: 'center',
           alignItems: 'center',
-          padding: 16,
+          padding: 20,
         }}
       >
         {slide === 'mobile' ? <MobileWebPreview /> : <CanvasSlideStage slide={slide} />}
@@ -908,11 +894,6 @@ function GalleryApp(): React.ReactElement {
     </div>
   );
 }
-
-// Keep unused imports referenced if needed
-void ModalFrame;
-void Image;
-void PosterCard;
 
 const rootEl = document.getElementById('root');
 if (rootEl) {

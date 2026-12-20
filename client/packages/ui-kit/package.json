@@ -16,11 +16,17 @@
       "types": "./src/tokens.ts",
       "import": "./src/tokens.ts",
       "default": "./src/tokens.ts"
+    },
+    "./testing": {
+      "types": "./src/testing/index.ts",
+      "import": "./src/testing/index.ts",
+      "default": "./src/testing/index.ts"
     }
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "esbuild src/index.ts src/tokens.ts --bundle --format=esm --platform=neutral --outdir=dist --external:react --external:@tvos/protocol --external:@tvos/reconciler"
+    "test": "vitest run --root ../.. --config vitest.config.ts packages/ui-kit/tests",
+    "build": "esbuild src/index.ts src/tokens.ts src/testing/index.ts --bundle --format=esm --platform=neutral --outdir=dist --external:react --external:@tvos/protocol --external:@tvos/reconciler"
   },
   "dependencies": {
     "@tvos/protocol": "*",

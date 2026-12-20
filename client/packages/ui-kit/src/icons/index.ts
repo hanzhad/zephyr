@@ -17,3 +17,4 @@ export {
 } from './brand-marks.js';
 export { BrandMark, type BrandMarkProps } from './BrandMark.js';
 export { encodeQrMatrix, getQrSvgDataUri, getQrSvgString } from './qr-svg.js';
+export { QrMatrix, type QrMatrixProps } from './QrMatrix.js';

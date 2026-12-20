@@ -60,7 +60,7 @@ import {
   type GuideRow,
 } from '../utils/channels.js';
 import { useTimelineEngine, type TimelineEngineApi } from './useTimelineEngine.js';
-import { LANGUAGE_CATALOG, resolveLanguageOption } from '../theme.js';
+import { LANGUAGE_CATALOG, resolveLanguageOption } from '@tvos/ui-kit';
 
 export interface ToastNotice {
   id: number;

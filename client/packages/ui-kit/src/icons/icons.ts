@@ -100,6 +100,24 @@ const ICON_BODIES = {
     '<circle cx="12" cy="12" r="9" fill="none" stroke="COLOR" stroke-width="2"/><path d="M12 7.5v5.5" fill="none" stroke="COLOR" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="16.4" r="1.2" fill="COLOR"/>',
   film:
     '<rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="COLOR" stroke-width="2"/><path d="M9.8 9.2l5.4 2.8-5.4 2.8z" fill="COLOR"/>',
+  bookmark:
+    '<path d="M6 4.5A1.5 1.5 0 0 1 7.5 3h9A1.5 1.5 0 0 1 18 4.5V21l-6-4-6 4z" fill="none" stroke="COLOR" stroke-width="2" stroke-linejoin="round"/>',
+  bookmarkAdded:
+    '<path d="M6 4.5A1.5 1.5 0 0 1 7.5 3h9A1.5 1.5 0 0 1 18 4.5V21l-6-4-6 4z" fill="none" stroke="COLOR" stroke-width="2" stroke-linejoin="round"/><path d="M9.2 10.5l2 2 3.8-4" fill="none" stroke="COLOR" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+  heart:
+    '<path d="M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 6.8 4.3 4.3 0 0 1 19.5 10C19.5 15.4 12 20 12 20z" fill="none" stroke="COLOR" stroke-width="2" stroke-linejoin="round"/>',
+  heartFilled:
+    '<path d="M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 6.8 4.3 4.3 0 0 1 19.5 10C19.5 15.4 12 20 12 20z" fill="COLOR"/>',
+  sports:
+    '<circle cx="12" cy="12" r="9" fill="none" stroke="COLOR" stroke-width="2"/><path d="M12 3v18M3 12h18M5.8 5.8c2.6 2.5 2.6 9.9 0 12.4M18.2 5.8c-2.6 2.5-2.6 9.9 0 12.4" fill="none" stroke="COLOR" stroke-width="1.8"/>',
+  book:
+    '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H12v17H6.5A2.5 2.5 0 0 0 4 22zM20 5.5A2.5 2.5 0 0 0 17.5 3H12v17h5.5a2.5 2.5 0 0 1 2.5 2z" fill="none" stroke="COLOR" stroke-width="2" stroke-linejoin="round"/>',
+  subtitles:
+    '<rect x="3" y="5" width="18" height="14" rx="2.5" fill="none" stroke="COLOR" stroke-width="2"/><path d="M7 11.5h4M13 11.5h4M7 15h6M15 15h2" fill="none" stroke="COLOR" stroke-width="2" stroke-linecap="round"/>',
+  backspace:
+    '<path d="M9.5 5.5h9.5a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9.5L4 12z" fill="none" stroke="COLOR" stroke-width="2" stroke-linejoin="round"/><path d="M12.5 9.5l4 5M16.5 9.5l-4 5" fill="none" stroke="COLOR" stroke-width="2" stroke-linecap="round"/>',
+  refresh:
+    '<path d="M20 12a8 8 0 1 1-2.3-5.6L20 8.5" fill="none" stroke="COLOR" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M20 4v4.5h-4.5" fill="none" stroke="COLOR" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
 } as const;
 
 export type CanonicalIconName = keyof typeof ICON_BODIES;
