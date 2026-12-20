@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <gbm.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +34,65 @@ typedef struct TvosGbmKmsSurface {
     EGLContext context;
     EGLSurface surface;
     int crtc_set;
+    int page_flip_pending;
+    uint64_t completed_flips;
 } TvosGbmKmsSurface;
+
+static void page_flip_handler(
+    int fd,
+    unsigned int frame,
+    unsigned int sec,
+    unsigned int usec,
+    void *data
+) {
+    (void)fd;
+    (void)frame;
+    (void)sec;
+    (void)usec;
+    TvosGbmKmsSurface *surf = (TvosGbmKmsSurface *)data;
+    if (surf) {
+        surf->page_flip_pending = 0;
+        surf->completed_flips++;
+    }
+}
+
+static int wait_for_page_flip(TvosGbmKmsSurface *surf, int timeout_ms, int *out_errno) {
+    drmEventContext evctx;
+    memset(&evctx, 0, sizeof(evctx));
+    evctx.version = DRM_EVENT_CONTEXT_VERSION;
+    evctx.page_flip_handler = page_flip_handler;
+
+    while (surf->page_flip_pending) {
+        struct pollfd pfd;
+        pfd.fd = surf->drm_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        int pret = poll(&pfd, 1, timeout_ms);
+        if (pret < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (out_errno) *out_errno = errno;
+            return -1;
+        }
+        if (pret == 0) {
+            if (out_errno) *out_errno = ETIMEDOUT;
+            return -2;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            if (out_errno) *out_errno = EIO;
+            return -3;
+        }
+        if (pfd.revents & POLLIN) {
+            if (drmHandleEvent(surf->drm_fd, &evctx) != 0) {
+                if (out_errno) *out_errno = errno;
+                return -4;
+            }
+        }
+    }
+    return 0;
+}
 
 static void destroy_fb_cb(struct gbm_bo *bo, void *data) {
     (void)bo;
@@ -286,6 +345,8 @@ int tvos_gbm_kms_create(
     handle->context = ctx;
     handle->surface = egl_surf;
     handle->crtc_set = 0;
+    handle->page_flip_pending = 0;
+    handle->completed_flips = 0;
 
     *out_surface = handle;
     if (out_errno) *out_errno = 0;
@@ -336,8 +397,23 @@ int tvos_gbm_kms_present(TvosGbmKmsSurface *surf, int *out_errno) {
             surf->crtc_set = 1;
         }
     } else {
-        rc = drmModePageFlip(surf->drm_fd, surf->crtc_id, fb->fb_id, 0, NULL);
-        if (rc != 0) {
+        surf->page_flip_pending = 1;
+        rc = drmModePageFlip(
+            surf->drm_fd,
+            surf->crtc_id,
+            fb->fb_id,
+            DRM_MODE_PAGE_FLIP_EVENT,
+            surf
+        );
+        if (rc == 0) {
+            int wait_rc = wait_for_page_flip(surf, 1000, out_errno);
+            if (wait_rc != 0) {
+                surf->page_flip_pending = 0;
+                gbm_surface_release_buffer(surf->gbm_surf, next_bo);
+                return -6;
+            }
+        } else {
+            surf->page_flip_pending = 0;
             rc = drmModeSetCrtc(
                 surf->drm_fd,
                 surf->crtc_id,
@@ -371,6 +447,14 @@ uint32_t tvos_gbm_kms_width(const TvosGbmKmsSurface *surf) {
 
 uint32_t tvos_gbm_kms_height(const TvosGbmKmsSurface *surf) {
     return surf ? surf->mode.vdisplay : 0;
+}
+
+uint64_t tvos_gbm_kms_completed_flips(const TvosGbmKmsSurface *surf) {
+    return surf ? surf->completed_flips : 0;
+}
+
+int tvos_gbm_kms_page_flip_pending(const TvosGbmKmsSurface *surf) {
+    return surf ? surf->page_flip_pending : 0;
 }
 
 void *tvos_gbm_kms_get_proc_address(const char *name) {

@@ -26,6 +26,7 @@ pub async fn run_daemon(cli: Cli) -> Result<(), String> {
 
     let runtime = CoreRuntime::new(CoreConfig {
         headless: cli.headless,
+        drm_device: if cli.headless { None } else { cli.drm.clone() },
         data_dir: cli.data_dir.clone(),
         ram_cap_mb: cli.ram_cap_mb,
         tv_shell_path: cli.tv_shell.clone(),
@@ -67,6 +68,7 @@ pub async fn run_smoke_e2e(cli: Cli) -> Result<(), String> {
 
     let runtime = CoreRuntime::new(CoreConfig {
         headless: cli.headless,
+        drm_device: None,
         data_dir: cli.data_dir.clone(),
         ram_cap_mb: cli.ram_cap_mb,
         tv_shell_path: cli.tv_shell.clone(),

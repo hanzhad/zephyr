@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle as TokioJoinHandle;
 use tvos_arbiter::{
-    CecController, DisplayStateMachine, InputArbiter, LinuxCecController, MockAudioBackend,
-    MockCecController, MockNetworkController, NetworkController, PipeWireController,
-    SystemNetworkController, init_pipewire,
+    AudioSwitchBackend, CecController, DisplayStateMachine, InputArbiter, LinuxCecController,
+    MockAudioBackend, MockCecController, MockNetworkController, NetworkController,
+    PipeWireController, PipeWireError, SystemNetworkController, WpctlAudioBackend, init_pipewire,
 };
 use tvos_cast::{CastManagerConfig, CastReceiverManager};
 use tvos_player::DvrPlayerController;
@@ -48,9 +48,49 @@ use tvos_store::{
 use crate::scene_actor::SceneActorHandle;
 use crate::seed::{SeedDataset, build_seed_dataset, populate_ram_store};
 
+pub enum RuntimeAudioBackend {
+    Mock(MockAudioBackend),
+    Wpctl(WpctlAudioBackend),
+}
+
+impl RuntimeAudioBackend {
+    pub fn for_mode(headless: bool) -> Self {
+        if headless {
+            Self::Mock(MockAudioBackend::with_pi_sinks())
+        } else {
+            Self::Wpctl(WpctlAudioBackend)
+        }
+    }
+
+    pub const fn is_mock(&self) -> bool {
+        matches!(self, Self::Mock(_))
+    }
+
+    pub const fn is_wpctl(&self) -> bool {
+        matches!(self, Self::Wpctl(_))
+    }
+}
+
+impl AudioSwitchBackend for RuntimeAudioBackend {
+    fn wpctl_status(&self) -> Result<String, PipeWireError> {
+        match self {
+            Self::Mock(b) => b.wpctl_status(),
+            Self::Wpctl(b) => b.wpctl_status(),
+        }
+    }
+
+    fn run_command(&self, args: &[String]) -> Result<(), PipeWireError> {
+        match self {
+            Self::Mock(b) => b.run_command(args),
+            Self::Wpctl(b) => b.run_command(args),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
     pub headless: bool,
+    pub drm_device: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub ram_cap_mb: usize,
     pub tv_shell_path: Option<PathBuf>,
@@ -63,6 +103,7 @@ impl Default for CoreConfig {
     fn default() -> Self {
         Self {
             headless: true,
+            drm_device: None,
             data_dir: None,
             ram_cap_mb: 45,
             tv_shell_path: None,
@@ -137,7 +178,7 @@ pub struct CoreRuntime {
     cast_manager: Arc<CastReceiverManager>,
     arbitrator: Arc<DisplayStateMachine>,
     miracast_service: Arc<MiracastService>,
-    pipewire: Mutex<PipeWireController<MockAudioBackend>>,
+    pipewire: Mutex<PipeWireController<RuntimeAudioBackend>>,
     input_arbiter: Arc<InputArbiter>,
     cec: Arc<dyn CecController>,
     network: Arc<dyn NetworkController>,
@@ -281,7 +322,9 @@ impl CoreRuntime {
         ));
 
         let _ = init_pipewire();
-        let pipewire = Mutex::new(PipeWireController::new(MockAudioBackend::with_pi_sinks()));
+        let pipewire = Mutex::new(PipeWireController::new(RuntimeAudioBackend::for_mode(
+            config.headless,
+        )));
         let input_arbiter = Arc::new(InputArbiter::new());
 
         let cec: Arc<dyn CecController> = if config.headless {
@@ -325,7 +368,7 @@ impl CoreRuntime {
         let image_provider: Arc<dyn tvos_protocol::ImageProvider> =
             Arc::clone(&ram_store) as Arc<dyn tvos_protocol::ImageProvider>;
         let (scene_actor, scene_thread) =
-            SceneActorHandle::spawn(image_provider, js_cmd_tx)
+            SceneActorHandle::spawn_with_drm(image_provider, js_cmd_tx, config.drm_device.clone())
                 .map_err(|e| format!("SceneActor: {e}"))?;
 
         let (events_tx, _) = broadcast::channel(512);

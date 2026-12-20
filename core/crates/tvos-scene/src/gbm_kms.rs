@@ -20,8 +20,73 @@ unsafe extern "C" {
     fn tvos_gbm_kms_present(surf: *mut TvosGbmKmsSurface, out_errno: *mut c_int) -> c_int;
     fn tvos_gbm_kms_width(surf: *const TvosGbmKmsSurface) -> u32;
     fn tvos_gbm_kms_height(surf: *const TvosGbmKmsSurface) -> u32;
+    fn tvos_gbm_kms_completed_flips(surf: *const TvosGbmKmsSurface) -> u64;
+    fn tvos_gbm_kms_page_flip_pending(surf: *const TvosGbmKmsSurface) -> c_int;
     fn tvos_gbm_kms_get_proc_address(name: *const c_char) -> *const c_void;
     fn tvos_gbm_kms_destroy(surf: *mut TvosGbmKmsSurface);
+}
+
+/// Deterministic KMS page-flip buffer ownership tracker.
+///
+/// Mirrors the C `tvos_gbm_kms_present` contract: a previous GBM buffer object is released
+/// only after `DRM_MODE_PAGE_FLIP_EVENT` completes via `drmHandleEvent`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PageFlipTracker {
+    active_bo_id: Option<u64>,
+    pending_bo_id: Option<u64>,
+    completed_flips: u64,
+}
+
+impl PageFlipTracker {
+    pub const fn new() -> Self {
+        Self {
+            active_bo_id: None,
+            pending_bo_id: None,
+            completed_flips: 0,
+        }
+    }
+
+    pub fn set_initial_bo(&mut self, bo_id: u64) {
+        self.active_bo_id = Some(bo_id);
+        self.pending_bo_id = None;
+    }
+
+    pub fn begin_flip(&mut self, next_bo_id: u64) -> Result<(), SceneError> {
+        if self.pending_bo_id.is_some() {
+            return Err(SceneError::DrmKms {
+                code: -6,
+                errno: 16,
+                message: "DRM/KMS page flip already pending".to_owned(),
+            });
+        }
+        self.pending_bo_id = Some(next_bo_id);
+        Ok(())
+    }
+
+    /// Completes the in-flight page flip and returns the previous BO id ready for release.
+    pub fn complete_flip(&mut self) -> Option<u64> {
+        let next = self.pending_bo_id.take()?;
+        let previous = self.active_bo_id.replace(next);
+        self.completed_flips = self.completed_flips.saturating_add(1);
+        previous
+    }
+
+    /// Aborts a failed or timed-out page flip and returns the pending BO id to release.
+    pub fn abort_flip(&mut self) -> Option<u64> {
+        self.pending_bo_id.take()
+    }
+
+    pub const fn is_pending(&self) -> bool {
+        self.pending_bo_id.is_some()
+    }
+
+    pub const fn completed_flips(&self) -> u64 {
+        self.completed_flips
+    }
+
+    pub const fn active_bo_id(&self) -> Option<u64> {
+        self.active_bo_id
+    }
 }
 
 /// Live DRM/KMS + GBM + EGL_PLATFORM_GBM_KHR transparent ARGB8888 UI scanout surface.
@@ -64,6 +129,14 @@ impl GbmKmsDisplaySurface {
 
     pub fn height(&self) -> u32 {
         unsafe { tvos_gbm_kms_height(self.raw) }
+    }
+
+    pub fn completed_flips(&self) -> u64 {
+        unsafe { tvos_gbm_kms_completed_flips(self.raw) }
+    }
+
+    pub fn is_page_flip_pending(&self) -> bool {
+        unsafe { tvos_gbm_kms_page_flip_pending(self.raw) != 0 }
     }
 
     pub fn make_current(&self) -> Result<(), SceneError> {
