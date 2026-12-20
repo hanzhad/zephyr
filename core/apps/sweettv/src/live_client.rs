@@ -16,6 +16,15 @@ const USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const X_DEVICE: &str = "1;22;0;2;0.1.13";
 
+/// Default HTTP headers for SWEET.TV HLS/DASH stream playback in `mpv`.
+pub fn sweettv_stream_headers() -> Vec<(String, String)> {
+    vec![
+        ("User-Agent".to_owned(), USER_AGENT.to_owned()),
+        ("Origin".to_owned(), "https://sweet.tv".to_owned()),
+        ("Referer".to_owned(), "https://sweet.tv/".to_owned()),
+    ]
+}
+
 #[derive(Debug, Default)]
 struct CachedTokens {
     bearer: Option<String>,

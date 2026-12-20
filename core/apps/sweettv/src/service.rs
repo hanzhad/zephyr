@@ -1445,6 +1445,29 @@ impl<C: SweetHttpClient> SweetTvService<C> {
         })
     }
 
+    /// Strictly uncached `TvService/OpenStream.json` resolution for live or archive TV.
+    pub fn open_tv_stream(&self, channel_id: i64, epg_id: Option<i64>, exclude_hosts: &[&str], locale: LocaleCode) -> Result<tvos_player::ResolvedStream, ServiceError> {
+        let mut body = json!({ "channel_id": channel_id, "accept_scheme": ["HTTP_HLS", "HTTP_DASH"], "multistream": true });
+        if let Some(eid) = epg_id.filter(|&id| id > 0) && let Some(obj) = body.as_object_mut() {
+            obj.insert("epg_id".to_owned(), json!(eid));
+        }
+        let reply = self.client.post_json("TvService/OpenStream.json", &body, locale)?;
+        tvos_player::parse_stream_link_response(&reply, exclude_hosts, &["sweet.tv"]).map_err(|e| ServiceError::Service(e.message))
+    }
+
+    /// Strictly uncached `MovieService/GetLink.json` resolution with mirror host failover.
+    pub fn resolve_vod_stream(&self, movie_id: i64, episode_id: Option<i64>, owner_id: i64, quality_cap: AbrCap, exclude_hosts: &[&str], locale: LocaleCode) -> Result<tvos_player::ResolvedStream, ServiceError> {
+        let mut body = json!({
+            "movie_id": movie_id, "owner_id": owner_id, "video_quality_id": video_quality_id(quality_cap),
+            "audio_track": -1, "preferred_link_type": 0, "subtitle": "all"
+        });
+        if let Some(ep_id) = episode_id.filter(|&id| id > 0) && let Some(obj) = body.as_object_mut() {
+            obj.insert("episode_id".to_owned(), json!(ep_id));
+        }
+        let reply = self.client.post_json("MovieService/GetLink.json", &body, locale)?;
+        tvos_player::parse_stream_link_response(&reply, exclude_hosts, &["sweet.tv"]).map_err(|e| ServiceError::Service(e.message))
+    }
+
     /// Strictly uncached `MovieService/GetLink.json` resolution; never saved to `SweetStore`.
     pub fn resolve_vod_link(
         &self,
@@ -3109,6 +3132,34 @@ fn parse_search_items(reply: &Value, quality_cap: AbrCap) -> Vec<VodCatalogItem>
         });
     }
     out
+}
+
+impl<C: SweetHttpClient + 'static> tvos_player::playback_core::StreamResolver for SweetTvService<C> {
+    fn resolve_channel_stream(&self, channel_id: &str, program_id: Option<&str>, exclude_hosts: &[String]) -> Result<tvos_player::ResolvedStream, tvos_protocol::PlayerControlError> {
+        let cid: i64 = channel_id.trim().strip_prefix("ch:").unwrap_or(channel_id.trim()).parse().map_err(|_| tvos_protocol::PlayerControlError {
+            code: tvos_protocol::CommandErrorCode::InvalidCommand,
+            message: format!("invalid SWEET.TV channel_id: {channel_id}"),
+        })?;
+        let epg_id = program_id.map(str::trim).and_then(|s| s.parse::<i64>().ok()).filter(|&id| id > 0);
+        let excludes: Vec<&str> = exclude_hosts.iter().map(String::as_str).collect();
+        self.open_tv_stream(cid, epg_id, &excludes, LocaleCode::Ru).map_err(|e| tvos_protocol::PlayerControlError {
+            code: tvos_protocol::CommandErrorCode::StreamUnavailable,
+            message: e.to_string(),
+        })
+    }
+
+    fn resolve_vod_stream(&self, content_id: &str, episode_id: Option<&str>, quality_cap: AbrCap, exclude_hosts: &[String]) -> Result<tvos_player::ResolvedStream, tvos_protocol::PlayerControlError> {
+        let mid: i64 = content_id.trim().strip_prefix("vod:").unwrap_or(content_id.trim()).parse().map_err(|_| tvos_protocol::PlayerControlError {
+            code: tvos_protocol::CommandErrorCode::InvalidCommand,
+            message: format!("invalid SWEET.TV content_id: {content_id}"),
+        })?;
+        let ep_id = episode_id.map(str::trim).and_then(|s| s.parse::<i64>().ok()).filter(|&id| id > 0);
+        let excludes: Vec<&str> = exclude_hosts.iter().map(String::as_str).collect();
+        self.resolve_vod_stream(mid, ep_id, 0, quality_cap, &excludes, LocaleCode::Ru).map_err(|e| tvos_protocol::PlayerControlError {
+            code: tvos_protocol::CommandErrorCode::StreamUnavailable,
+            message: e.to_string(),
+        })
+    }
 }
 
 /// Deterministic `SweetHttpClient` backed by recorded JSON fixtures matching `docs/sweettv-api.md`.

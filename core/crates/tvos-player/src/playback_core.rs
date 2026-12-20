@@ -4,7 +4,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 use tvos_protocol::{
-    AbrCap, CommandErrorCode, LIVE_EDGE_SNAP_THRESHOLD_MS, PlaybackMode, PlayerControlError,
+    AbrCap, CommandErrorCode, EpgProgram, LIVE_ARCHIVE_HYSTERESIS_MS,
+    LIVE_EDGE_SNAP_THRESHOLD_MS, PlaybackMode, PlayerControlError,
 };
 use url::Url;
 
@@ -897,4 +898,132 @@ pub fn evaluate_live_edge_reset(
             abr_cap: current_abr_cap,
         }
     }
+}
+
+/// Generic stream URL resolver implemented by provider app adapters.
+pub trait StreamResolver: Send + Sync {
+    fn resolve_channel_stream(&self, channel_id: &str, program_id: Option<&str>, exclude_hosts: &[String]) -> Result<ResolvedStream, PlayerControlError>;
+    fn resolve_vod_stream(&self, content_id: &str, episode_id: Option<&str>, quality_cap: AbrCap, exclude_hosts: &[String]) -> Result<ResolvedStream, PlayerControlError>;
+}
+
+/// Maps wall-clock epoch ms to stream-relative offsets for mpv seek and `time-pos`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamTimeline {
+    pub origin_wall_ms: i64,
+    pub slot_start_wall_ms: Option<i64>,
+    pub slot_end_wall_ms: Option<i64>,
+}
+
+impl StreamTimeline {
+    pub const fn vod() -> Self {
+        Self { origin_wall_ms: 0, slot_start_wall_ms: None, slot_end_wall_ms: None }
+    }
+    pub const fn live(live_start_wall_ms: i64) -> Self {
+        Self { origin_wall_ms: live_start_wall_ms, slot_start_wall_ms: None, slot_end_wall_ms: None }
+    }
+    pub const fn archive(origin_wall_ms: i64, slot_start_wall_ms: Option<i64>, slot_end_wall_ms: Option<i64>) -> Self {
+        Self { origin_wall_ms, slot_start_wall_ms, slot_end_wall_ms }
+    }
+    pub fn wall_to_stream_ms(&self, wall_ms: i64) -> i64 { (wall_ms - self.origin_wall_ms).max(0) }
+    pub fn wall_to_stream_secs(&self, wall_ms: i64) -> f64 { self.wall_to_stream_ms(wall_ms) as f64 / 1000.0 }
+    pub fn stream_to_wall_ms(&self, stream_ms: i64) -> i64 { self.origin_wall_ms.saturating_add(stream_ms.max(0)) }
+    pub fn stream_secs_to_wall_ms(&self, stream_secs: f64) -> i64 {
+        let ms = if stream_secs.is_finite() && stream_secs >= 0.0 { (stream_secs * 1000.0).round() as i64 } else { 0 };
+        self.stream_to_wall_ms(ms)
+    }
+    pub fn slot_duration_ms(&self) -> Option<i64> {
+        match (self.slot_start_wall_ms, self.slot_end_wall_ms) {
+            (Some(start), Some(end)) if end > start => Some(end - start),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeekPlan {
+    InStream { target_wall_ms: i64, stream_offset_ms: i64 },
+    OpenArchiveSlot { program_id: Option<String>, slot_start_ms: i64, slot_end_ms: Option<i64>, target_wall_ms: i64, stream_offset_ms: i64 },
+    SwitchToLive { live_edge_ms: i64 },
+}
+
+/// Plans whether a DVR wall-clock seek stays in-stream, opens another EPG slot, or snaps to Live.
+pub fn plan_seek(
+    current_mode: PlaybackMode,
+    current_program_id: Option<&str>,
+    timeline: &StreamTimeline,
+    target_wall_ms: i64,
+    live_edge_ms: i64,
+    target_program: Option<&EpgProgram>,
+) -> SeekPlan {
+    if (current_mode == PlaybackMode::Live && target_wall_ms > live_edge_ms - LIVE_ARCHIVE_HYSTERESIS_MS)
+        || (current_mode != PlaybackMode::Live && live_edge_ms - target_wall_ms <= LIVE_EDGE_SNAP_THRESHOLD_MS)
+    {
+        return SeekPlan::SwitchToLive { live_edge_ms };
+    }
+    if let Some(prog) = target_program {
+        let same_slot = current_mode == PlaybackMode::Archive
+            && current_program_id == Some(prog.id.as_str())
+            && timeline.slot_start_wall_ms == Some(prog.start_ms);
+        let stream_offset_ms = (target_wall_ms - prog.start_ms).max(0);
+        if same_slot {
+            SeekPlan::InStream { target_wall_ms, stream_offset_ms }
+        } else {
+            SeekPlan::OpenArchiveSlot {
+                program_id: Some(prog.id.clone()),
+                slot_start_ms: prog.start_ms,
+                slot_end_ms: Some(prog.end_ms),
+                target_wall_ms,
+                stream_offset_ms,
+            }
+        }
+    } else if current_mode == PlaybackMode::Archive && timeline.slot_start_wall_ms.is_none() && target_wall_ms >= timeline.origin_wall_ms {
+        SeekPlan::InStream { target_wall_ms, stream_offset_ms: timeline.wall_to_stream_ms(target_wall_ms) }
+    } else {
+        SeekPlan::OpenArchiveSlot { program_id: None, slot_start_ms: target_wall_ms, slot_end_ms: None, target_wall_ms, stream_offset_ms: 0 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotEndPlan {
+    RolloverToArchive { program_id: String, slot_start_ms: i64, slot_end_ms: i64 },
+    RolloverToLive { live_edge_ms: i64 },
+    None,
+}
+
+/// Plans EPG archive slot rollover on natural slot EOF or boundary crossing.
+pub fn plan_slot_end(
+    mode: PlaybackMode,
+    position_wall_ms: i64,
+    live_edge_ms: i64,
+    timeline: &StreamTimeline,
+    next_program: Option<&EpgProgram>,
+    eof_reached: bool,
+) -> SlotEndPlan {
+    if mode != PlaybackMode::Archive {
+        return SlotEndPlan::None;
+    }
+    let at_slot_end = match timeline.slot_end_wall_ms {
+        Some(end_ms) => position_wall_ms >= end_ms || (eof_reached && position_wall_ms >= end_ms - SLOT_END_MARGIN_MS),
+        None => eof_reached && (live_edge_ms - position_wall_ms) <= SLOT_END_MARGIN_MS,
+    };
+    if !at_slot_end {
+        return SlotEndPlan::None;
+    }
+    if let Some(next) = next_program {
+        if next.start_ms >= live_edge_ms || (live_edge_ms - next.start_ms) <= LIVE_EDGE_SNAP_THRESHOLD_MS {
+            return SlotEndPlan::RolloverToLive { live_edge_ms };
+        }
+        return SlotEndPlan::RolloverToArchive { program_id: next.id.clone(), slot_start_ms: next.start_ms, slot_end_ms: next.end_ms };
+    }
+    if (live_edge_ms - position_wall_ms) <= SLOT_END_MARGIN_MS {
+        SlotEndPlan::RolloverToLive { live_edge_ms }
+    } else {
+        SlotEndPlan::None
+    }
+}
+
+/// Picks the first mirror candidate whose host is not in `excluded_hosts`.
+pub fn pick_next_mirror(candidates: &[StreamCandidate], excluded_hosts: &[String]) -> Option<StreamCandidate> {
+    let excluded: HashSet<String> = excluded_hosts.iter().map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+    candidates.iter().find(|c| !excluded.contains(&c.host.to_ascii_lowercase())).cloned()
 }
