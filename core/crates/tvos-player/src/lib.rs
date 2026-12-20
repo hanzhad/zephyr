@@ -5,6 +5,7 @@ pub mod drm;
 pub mod mpv;
 pub mod plane;
 pub mod playback_core;
+pub mod widevine;
 
 pub use controller::{DvrPlayerController, TickOutcome};
 pub use drm::{WvDecrypter, WvError, WvMode};

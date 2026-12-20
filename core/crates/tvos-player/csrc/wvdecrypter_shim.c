@@ -17,13 +17,31 @@
 #define TVOS_WV_ERR_KEY_NOT_SET -6
 #define TVOS_WV_ERR_INVALID_BUFFER -7
 #define TVOS_WV_ERR_DECRYPT_FAILED -8
+#define TVOS_WV_ERR_NO_SESSION -9
+#define TVOS_WV_ERR_LICENSE_REQUIRED -10
+#define TVOS_WV_ERR_INVALID_SUBSAMPLE -11
+#define TVOS_WV_ERR_CALLBACK_MISSING -12
 
 #define TVOS_WV_KEY_LEN 16u
+
+typedef struct TvosWvSubsample { uint32_t clear_bytes; uint32_t cipher_bytes; } TvosWvSubsample;
+
+typedef int (*TvosWvDecryptCb)(
+    void *user_data, const uint8_t *key_id, size_t key_id_len, const uint8_t *iv, size_t iv_len,
+    const uint8_t *in_buf, size_t in_len, const TvosWvSubsample *subsamples, size_t subsample_count,
+    uint8_t *out_buf, size_t out_cap, size_t *out_written, char *err_buf, size_t err_cap
+);
+typedef void (*TvosWvDestroyCb)(void *user_data);
 
 typedef struct TvosWvContext {
     int mode;
     void *dl_handle;
     void *create_cdm_fn;
+    TvosWvDecryptCb decrypt_cb;
+    TvosWvDestroyCb destroy_cb;
+    void *cb_user_data;
+    int has_session;
+    int has_license;
     uint8_t key[TVOS_WV_KEY_LEN];
     int has_key;
     uint8_t iv[TVOS_WV_KEY_LEN];
@@ -138,47 +156,118 @@ int tvos_wv_set_key(
     return TVOS_WV_OK;
 }
 
-int tvos_wv_decrypt(
-    TvosWvContext *ctx,
-    const uint8_t *in_buf,
-    size_t in_len,
-    uint8_t *out_buf,
-    size_t out_cap,
-    size_t *out_written
+int tvos_wv_set_cdm_callbacks(TvosWvContext *ctx, TvosWvDecryptCb decrypt_cb, TvosWvDestroyCb destroy_cb, void *user_data) {
+    if (!ctx) return TVOS_WV_ERR_INVALID_ARG;
+    if (ctx->destroy_cb && ctx->cb_user_data && ctx->cb_user_data != user_data) ctx->destroy_cb(ctx->cb_user_data);
+    ctx->decrypt_cb = decrypt_cb;
+    ctx->destroy_cb = destroy_cb;
+    ctx->cb_user_data = user_data;
+    set_err(ctx, NULL);
+    return TVOS_WV_OK;
+}
+
+int tvos_wv_set_session_state(TvosWvContext *ctx, int has_session, int has_license) {
+    if (!ctx) return TVOS_WV_ERR_INVALID_ARG;
+    ctx->has_session = has_session ? 1 : 0;
+    ctx->has_license = (has_session && has_license) ? 1 : 0;
+    set_err(ctx, NULL);
+    return TVOS_WV_OK;
+}
+
+static int validate_subsamples(TvosWvContext *ctx, size_t in_len, const TvosWvSubsample *subs, size_t count) {
+    if (count == 0u) return TVOS_WV_OK;
+    if (!subs) { set_err(ctx, "null subsample array"); return TVOS_WV_ERR_INVALID_SUBSAMPLE; }
+    size_t total = 0u;
+    for (size_t i = 0; i < count; i++) {
+        size_t cl = (size_t)subs[i].clear_bytes, ci = (size_t)subs[i].cipher_bytes;
+        if (cl > in_len - total || ci > in_len - total - cl) {
+            set_err(ctx, "subsample byte sum exceeds input length");
+            return TVOS_WV_ERR_INVALID_SUBSAMPLE;
+        }
+        total += cl + ci;
+    }
+    if (total != in_len) {
+        set_err(ctx, "subsample byte sum does not equal input length");
+        return TVOS_WV_ERR_INVALID_SUBSAMPLE;
+    }
+    return TVOS_WV_OK;
+}
+
+static void xor_bytes(const TvosWvContext *ctx, const uint8_t *iv, size_t iv_len, const uint8_t *in_b, uint8_t *out_b, size_t len, size_t *ci) {
+    for (size_t j = 0; j < len; j++, (*ci)++) {
+        uint8_t mix = (uint8_t)((((*ci) * 131u) ^ ((*ci) >> 4)) & 0xffu);
+        out_b[j] = (uint8_t)(in_b[j] ^ ctx->key[(*ci) % TVOS_WV_KEY_LEN] ^ iv[(*ci) % iv_len] ^ mix);
+    }
+}
+
+int tvos_wv_decrypt_cenc(
+    TvosWvContext *ctx, const uint8_t *key_id, size_t key_id_len, const uint8_t *iv, size_t iv_len,
+    const uint8_t *in_buf, size_t in_len, const TvosWvSubsample *subsamples, size_t subsample_count,
+    uint8_t *out_buf, size_t out_cap, size_t *out_written
 ) {
-    if (!ctx) {
-        return TVOS_WV_ERR_INVALID_ARG;
-    }
-    if (!ctx->has_key || !ctx->has_iv) {
-        set_err(ctx, "decryption key and IV must be configured before decrypt");
-        return TVOS_WV_ERR_KEY_NOT_SET;
-    }
+    if (!ctx) return TVOS_WV_ERR_INVALID_ARG;
     if (!in_buf || !out_buf || in_len == 0u || out_cap < in_len) {
         set_err(ctx, "invalid decrypt buffer or output capacity");
         return TVOS_WV_ERR_INVALID_BUFFER;
     }
+    int sub_rc = validate_subsamples(ctx, in_len, subsamples, subsample_count);
+    if (sub_rc != TVOS_WV_OK) return sub_rc;
 
     if (ctx->mode == TVOS_WV_MODE_TEST_CLEARKEY_XOR) {
-        for (size_t i = 0; i < in_len; i++) {
-            uint8_t k = ctx->key[i % TVOS_WV_KEY_LEN];
-            uint8_t v = ctx->iv[i % ctx->iv_len];
-            uint8_t mix = (uint8_t)(((i * 131u) ^ (i >> 4)) & 0xffu);
-            out_buf[i] = (uint8_t)(in_buf[i] ^ k ^ v ^ mix);
+        if (!ctx->has_key || !ctx->has_iv) {
+            set_err(ctx, "decryption key and IV must be configured before decrypt");
+            return TVOS_WV_ERR_KEY_NOT_SET;
         }
-        if (out_written) {
-            *out_written = in_len;
+        const uint8_t *eff_iv = (iv && iv_len > 0u) ? iv : ctx->iv;
+        size_t eff_iv_len = (iv && iv_len > 0u) ? iv_len : ctx->iv_len;
+        if (eff_iv_len != 8u && eff_iv_len != 16u) {
+            set_err(ctx, "IV must be 8 or 16 bytes");
+            return TVOS_WV_ERR_INVALID_IV;
         }
+        size_t ci = 0u;
+        if (subsample_count == 0u) {
+            xor_bytes(ctx, eff_iv, eff_iv_len, in_buf, out_buf, in_len, &ci);
+        } else {
+            size_t pos = 0u;
+            for (size_t s = 0; s < subsample_count; s++) {
+                size_t cl = (size_t)subsamples[s].clear_bytes, cn = (size_t)subsamples[s].cipher_bytes;
+                if (cl > 0u) { memcpy(out_buf + pos, in_buf + pos, cl); pos += cl; }
+                xor_bytes(ctx, eff_iv, eff_iv_len, in_buf + pos, out_buf + pos, cn, &ci);
+                pos += cn;
+            }
+        }
+        if (out_written) *out_written = in_len;
         set_err(ctx, NULL);
         return TVOS_WV_OK;
     }
 
-    if (ctx->mode == TVOS_WV_MODE_WIDEVINE_DLOPEN && ctx->create_cdm_fn != NULL) {
-        set_err(ctx, "Widevine CDM instance requires active license session");
-        return TVOS_WV_ERR_DECRYPT_FAILED;
+    if (ctx->mode == TVOS_WV_MODE_WIDEVINE_DLOPEN) {
+        if (!ctx->create_cdm_fn) { set_err(ctx, "Widevine CDM symbol missing"); return TVOS_WV_ERR_CDM_SYMBOL_MISSING; }
+        if (!ctx->has_session) { set_err(ctx, "Widevine CDM session not created"); return TVOS_WV_ERR_NO_SESSION; }
+        if (!ctx->has_license) { set_err(ctx, "Widevine CDM license not updated"); return TVOS_WV_ERR_LICENSE_REQUIRED; }
+        if (!ctx->decrypt_cb) { set_err(ctx, "Widevine CDM decrypt callback not bound"); return TVOS_WV_ERR_CALLBACK_MISSING; }
+        set_err(ctx, NULL);
+        return ctx->decrypt_cb(
+            ctx->cb_user_data, key_id, key_id_len, iv, iv_len, in_buf, in_len,
+            subsamples, subsample_count, out_buf, out_cap, out_written, ctx->last_error, sizeof(ctx->last_error)
+        );
     }
 
     set_err(ctx, "unsupported decrypt context mode");
     return TVOS_WV_ERR_DECRYPT_FAILED;
+}
+
+int tvos_wv_decrypt(TvosWvContext *ctx, const uint8_t *in_buf, size_t in_len, uint8_t *out_buf, size_t out_cap, size_t *out_written) {
+    if (!ctx) return TVOS_WV_ERR_INVALID_ARG;
+    if (ctx->mode == TVOS_WV_MODE_TEST_CLEARKEY_XOR && (!ctx->has_key || !ctx->has_iv)) {
+        set_err(ctx, "decryption key and IV must be configured before decrypt");
+        return TVOS_WV_ERR_KEY_NOT_SET;
+    }
+    return tvos_wv_decrypt_cenc(
+        ctx, ctx->has_key ? ctx->key : NULL, ctx->has_key ? TVOS_WV_KEY_LEN : 0u,
+        ctx->has_iv ? ctx->iv : NULL, ctx->has_iv ? ctx->iv_len : 0u,
+        in_buf, in_len, NULL, 0u, out_buf, out_cap, out_written
+    );
 }
 
 int tvos_wv_has_cdm(const TvosWvContext *ctx) {
@@ -198,6 +287,12 @@ const char *tvos_wv_last_error(const TvosWvContext *ctx) {
 void tvos_wv_destroy(TvosWvContext *ctx) {
     if (!ctx) {
         return;
+    }
+    if (ctx->destroy_cb) {
+        ctx->destroy_cb(ctx->cb_user_data);
+        ctx->destroy_cb = NULL;
+        ctx->decrypt_cb = NULL;
+        ctx->cb_user_data = NULL;
     }
     if (ctx->dl_handle) {
         dlclose(ctx->dl_handle);
