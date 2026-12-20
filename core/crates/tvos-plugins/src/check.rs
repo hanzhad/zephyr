@@ -100,6 +100,9 @@ pub fn validate_manifest_struct(manifest: &PluginManifest) -> Result<(), PluginE
             "maxFuel {fuel} exceeds limit {DEFAULT_WASM_FUEL_CAP}"
         )));
     }
+    for host in &manifest.allowed_hosts {
+        crate::host_fetch::validate_allowed_host_pattern(host)?;
+    }
     Ok(())
 }
 

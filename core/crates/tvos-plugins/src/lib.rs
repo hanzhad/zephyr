@@ -3,7 +3,10 @@
 pub mod check;
 pub mod error;
 pub mod handoff;
+pub mod host_fetch;
+pub mod pi_telemetry;
 pub mod quickjs;
+pub mod registry;
 pub mod types;
 pub mod wasm;
 
@@ -16,7 +19,10 @@ pub use handoff::{
     HandoffRequest, NormalizedCastHandoff, WebVideoCasterHandoff, sanitize_headers,
     validate_stream_url,
 };
+pub use host_fetch::*;
+pub use pi_telemetry::*;
 pub use quickjs::{QuickJsPluginSandbox, QuickJsSandboxConfig};
+pub use registry::PluginRegistry;
 pub use tvos_protocol::{ChannelSummary, CoreEvent, EpgProgram, VodCatalogItem};
 pub use types::{
     DEFAULT_PLUGIN_MEMORY_LIMIT_BYTES, DEFAULT_PLUGIN_STACK_LIMIT_BYTES,

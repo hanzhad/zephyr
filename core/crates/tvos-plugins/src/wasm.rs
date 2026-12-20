@@ -1,14 +1,20 @@
+use std::sync::Arc;
+
 use tvos_protocol::{guard_no_secrets, redact_secret_patterns};
 use wasmi::{
     Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TrapCode,
 };
 
 use crate::error::PluginError;
+use crate::host_fetch::{
+    HostFetchBridge, HostFetchPolicy, HostFetchRequest, execute_guarded_fetch,
+};
 use crate::types::{
     DEFAULT_PLUGIN_MEMORY_LIMIT_BYTES, DEFAULT_WASM_FUEL_CAP, PluginFactBatch, PluginQuery,
 };
 
 const MAX_OUTPUT_JSON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FETCH_REQ_JSON_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WasmSandboxConfig {
@@ -30,6 +36,9 @@ struct WasmHostState {
     query_json: Vec<u8>,
     output_json: Option<Vec<u8>>,
     logs: Vec<String>,
+    fetch_bridge: Option<Arc<dyn HostFetchBridge>>,
+    fetch_policy: HostFetchPolicy,
+    fetch_count: usize,
 }
 
 /// Isolated `wasmi` WASM/WAT Zero-UI plugin sandbox (`1_000_000` fuel cap, `16 MiB` linear memory
@@ -58,6 +67,17 @@ impl WasmPluginSandbox {
         module_bytes: &[u8],
         query: &PluginQuery,
     ) -> Result<(PluginFactBatch, u64), PluginError> {
+        self.execute_module_with_fetch(module_bytes, query, None, None)
+    }
+
+    /// Executes a `.wasm`/`.wat` module with an optional `HostFetchBridge` and `HostFetchPolicy`.
+    pub fn execute_module_with_fetch(
+        &self,
+        module_bytes: &[u8],
+        query: &PluginQuery,
+        fetch_bridge: Option<Arc<dyn HostFetchBridge>>,
+        fetch_policy: Option<HostFetchPolicy>,
+    ) -> Result<(PluginFactBatch, u64), PluginError> {
         let module = Module::new(&self.engine, module_bytes)
             .map_err(|e| PluginError::Wasm(format!("invalid WASM/WAT module: {e}")))?;
 
@@ -77,6 +97,9 @@ impl WasmPluginSandbox {
             query_json,
             output_json: None,
             logs: Vec::new(),
+            fetch_bridge,
+            fetch_policy: fetch_policy.unwrap_or_default(),
+            fetch_count: 0,
         };
 
         let mut store = Store::new(&self.engine, state);
@@ -209,6 +232,34 @@ fn link_tvos_host_fns(linker: &mut Linker<WasmHostState>) -> Result<(), PluginEr
             },
         )
         .map_err(|e| PluginError::Wasm(format!("link log: {e}")))?;
+
+    linker
+        .func_wrap(
+            "tvos",
+            "host_fetch",
+            |mut caller: Caller<'_, WasmHostState>, rp: i32, rl: i32, wp: i32, wl: i32| -> i32 {
+                if rp < 0 || rl <= 0 || (rl as usize) > MAX_FETCH_REQ_JSON_BYTES || wp < 0 || wl < 0 {
+                    return -1;
+                }
+                let Some(wasmi::Extern::Memory(mem)) = caller.get_export("memory") else { return -2; };
+                let mut buf = vec![0u8; rl as usize];
+                if mem.read(&caller, rp as usize, &mut buf).is_err() { return -3; }
+                let Ok(req) = serde_json::from_slice::<HostFetchRequest>(&buf) else { return -4; };
+                let (bridge, policy) = {
+                    let st = caller.data_mut();
+                    let Some(b) = st.fetch_bridge.clone() else { return -5; };
+                    if st.fetch_count >= st.fetch_policy.max_requests { return -6; }
+                    st.fetch_count += 1;
+                    (b, st.fetch_policy.clone())
+                };
+                let Ok(resp) = execute_guarded_fetch(bridge.as_ref(), &req, &policy) else { return -7; };
+                let Ok(out) = serde_json::to_vec(&resp) else { return -7; };
+                if out.len() > wl as usize { return -8; }
+                if mem.write(&mut caller, wp as usize, &out).is_err() { return -9; }
+                out.len() as i32
+            },
+        )
+        .map_err(|e| PluginError::Wasm(format!("link host_fetch: {e}")))?;
 
     Ok(())
 }

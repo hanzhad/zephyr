@@ -359,9 +359,8 @@ fn pi_telemetry_helpers_parse_vcgencmd_and_format_sd_notify() {
         SdNotifyState::Status("ready\nignored".to_owned()).format_payload(),
         "STATUS=ready ignored"
     );
-    assert_eq!(
-        send_sd_notify(None, &SdNotifyState::Ready).expect("no-op without socket"),
-        false
+    assert!(
+        !send_sd_notify(None, &SdNotifyState::Ready).expect("no-op without socket")
     );
 
     let temp = parse_vcgencmd_temp("temp=54.2'C\n").expect("valid temp");
