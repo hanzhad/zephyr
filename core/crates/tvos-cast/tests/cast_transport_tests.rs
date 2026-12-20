@@ -408,3 +408,132 @@ async fn manager_transport_lifecycle_and_owner_switch_preemption() {
     assert_eq!(mgr.active_transport_addr(), None);
     assert!(sink.stopped_kinds().contains(&CastReceiverKind::Miracast));
 }
+
+#[tokio::test]
+async fn failed_miracast_bind_after_airplay_resets_manager_state_to_shell() {
+    let mgr = CastReceiverManager::new(CastManagerConfig::default());
+    let sink = RecordingSink::new();
+    mgr.set_decoder_sink(sink.clone());
+    let states = Arc::new(Mutex::new(Vec::<CastOwner>::new()));
+    let states_cb = Arc::clone(&states);
+    mgr.set_state_callback(Arc::new(move |snap| {
+        states_cb.lock().unwrap().push(snap.owner);
+    }));
+
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    mgr.start_airplay_transport(bind, sample_mdns_config(false))
+        .await
+        .expect("start airplay transport");
+    assert_eq!(mgr.cast_state().owner, CastOwner::Airplay);
+
+    let occupied = tokio::net::TcpListener::bind(bind).await.unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+
+    let err = mgr.start_miracast_transport(occupied_addr).await;
+    assert!(err.is_err(), "expected bind failure on occupied port");
+    assert!(mgr.active_receiver().is_none());
+    assert_eq!(mgr.cast_state().owner, CastOwner::Shell);
+    assert_eq!(states.lock().unwrap().last().copied(), Some(CastOwner::Shell));
+    assert!(sink.stopped_kinds().contains(&CastReceiverKind::Airplay));
+    drop(occupied);
+}
+
+#[tokio::test]
+async fn stopping_airplay_aborts_active_client_connection_tasks() {
+    let receiver = Arc::new(Mutex::new(AirplayReceiver::new(42, false)));
+    let sink = RecordingSink::new();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+    let handle = spawn_airplay_listener(
+        bind,
+        Arc::clone(&receiver),
+        sample_mdns_config(false),
+        Some(sink.clone()),
+    )
+    .await
+    .expect("spawn airplay listener");
+
+    let mut client = TcpStream::connect(handle.local_addr())
+        .await
+        .expect("connect to airplay listener");
+    client
+        .write_all(b"GET /info HTTP/1.1\r\nCSeq: 1\r\n\r\n")
+        .await
+        .unwrap();
+    let info_resp = read_rtsp_chunk(&mut client).await;
+    assert!(info_resp.contains("200 OK"));
+
+    handle.stop().await;
+
+    let _ = client
+        .write_all(
+            b"SETUP rtsp://127.0.0.1/stream RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;mode=record;video\r\n\r\nRECORD rtsp://127.0.0.1/stream RTSP/1.0\r\nCSeq: 3\r\n\r\n",
+        )
+        .await;
+    let mut eof_buf = [0u8; 64];
+    let read_res = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client.read(&mut eof_buf),
+    )
+    .await
+    .expect("client read should finish promptly after server stop");
+    assert!(matches!(read_res, Ok(0) | Err(_)));
+    assert!(sink.started_streams().is_empty());
+}
+
+#[tokio::test]
+async fn airplay_set_parameter_during_recording_notifies_stream_started_once() {
+    let receiver = Arc::new(Mutex::new(AirplayReceiver::new(42, false)));
+    let sink = RecordingSink::new();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+    let handle = spawn_airplay_listener(
+        bind,
+        Arc::clone(&receiver),
+        sample_mdns_config(false),
+        Some(sink.clone()),
+    )
+    .await
+    .expect("spawn airplay listener");
+
+    let mut client = TcpStream::connect(handle.local_addr())
+        .await
+        .expect("connect to airplay listener");
+
+    client
+        .write_all(
+            b"SETUP rtsp://127.0.0.1/stream RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;mode=record;video\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let setup_resp = read_rtsp_chunk(&mut client).await;
+    assert!(setup_resp.contains("200 OK"));
+
+    client
+        .write_all(b"RECORD rtsp://127.0.0.1/stream RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+        .await
+        .unwrap();
+    let record_resp = read_rtsp_chunk(&mut client).await;
+    assert!(record_resp.contains("200 OK"));
+
+    let vol_body = "volume: -10.0\r\n";
+    let set_param = format!(
+        "SET_PARAMETER rtsp://127.0.0.1/stream RTSP/1.0\r\nCSeq: 3\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
+        vol_body.len(),
+        vol_body
+    );
+    client.write_all(set_param.as_bytes()).await.unwrap();
+    let param_resp = read_rtsp_chunk(&mut client).await;
+    assert!(param_resp.contains("200 OK"));
+    assert_eq!(sink.started_streams().len(), 1);
+
+    client
+        .write_all(b"TEARDOWN rtsp://127.0.0.1/stream RTSP/1.0\r\nCSeq: 4\r\n\r\n")
+        .await
+        .unwrap();
+    let td_resp = read_rtsp_chunk(&mut client).await;
+    assert!(td_resp.contains("200 OK"));
+    assert_eq!(sink.started_streams().len(), 1);
+
+    handle.stop().await;
+}

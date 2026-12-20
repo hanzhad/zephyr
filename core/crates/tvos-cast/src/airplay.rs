@@ -443,6 +443,7 @@ pub struct AirplayTransportHandle {
     pub(crate) addr: SocketAddr,
     pub(crate) tx: Option<oneshot::Sender<()>>,
     pub(crate) task: tokio::task::JoinHandle<()>,
+    pub(crate) conns: Arc<Mutex<(bool, Vec<tokio::task::JoinHandle<()>>)>>,
 }
 
 impl AirplayTransportHandle {
@@ -450,6 +451,11 @@ impl AirplayTransportHandle {
     pub async fn stop(mut self) {
         if let Some(tx) = self.tx.take() { let _ = tx.send(()); }
         let _ = (&mut self.task).await;
+        let handles = self.conns.lock().map(|mut g| { g.0 = true; std::mem::take(&mut g.1) }).unwrap_or_default();
+        for h in handles {
+            h.abort();
+            let _ = h.await;
+        }
     }
 }
 
@@ -457,6 +463,10 @@ impl Drop for AirplayTransportHandle {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() { let _ = tx.send(()); }
         self.task.abort();
+        if let Ok(mut g) = self.conns.lock() {
+            g.0 = true;
+            for h in g.1.drain(..) { h.abort(); }
+        }
     }
 }
 
@@ -468,18 +478,24 @@ where
     let l = TcpListener::bind(bind).await?;
     let addr = l.local_addr()?;
     let (tx, mut stop) = oneshot::channel();
+    let conns = Arc::new(Mutex::new((false, Vec::<tokio::task::JoinHandle<()>>::new())));
+    let conns_bg = Arc::clone(&conns);
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut stop => break,
                 a = l.accept() => {
                     let Ok((st, _)) = a else { break };
-                    tokio::spawn(on_conn(st));
+                    if let Ok(mut g) = conns_bg.lock() {
+                        if g.0 { break; }
+                        g.1.retain(|j| !j.is_finished());
+                        g.1.push(tokio::spawn(on_conn(st)));
+                    }
                 }
             }
         }
     });
-    Ok(AirplayTransportHandle { addr, tx: Some(tx), task })
+    Ok(AirplayTransportHandle { addr, tx: Some(tx), task, conns })
 }
 
 fn info_resp(cseq: &str, m: &AirplayMdnsConfig) -> Vec<u8> {
@@ -489,7 +505,7 @@ fn info_resp(cseq: &str, m: &AirplayMdnsConfig) -> Vec<u8> {
 }
 
 async fn handle_ap_conn(mut s: TcpStream, rx: Arc<Mutex<AirplayReceiver>>, m: AirplayMdnsConfig, sink: Option<Arc<dyn CastDecoderSink>>) {
-    let (mut buf, mut tmp) = (Vec::with_capacity(4096), [0u8; 2048]);
+    let (mut buf, mut tmp, mut started) = (Vec::with_capacity(4096), [0u8; 2048], false);
     while let Ok(n) = s.read(&mut tmp).await {
         if n == 0 { break; }
         buf.extend_from_slice(&tmp[..n]);
@@ -506,15 +522,19 @@ async fn handle_ap_conn(mut s: TcpStream, rx: Arc<Mutex<AirplayReceiver>>, m: Ai
             buf.drain(..out.consumed);
             let resp = if out.request.method == "GET" && out.request.uri == "/info" { info_resp(&out.request.cseq, &m) } else { out.response };
             if s.write_all(&resp).await.is_err() || s.flush().await.is_err() { return; }
-            if out.state == AirplayState::Recording && let Some(ref sk) = sink {
-                sk.on_stream_started(if out.mode == AirplayMode::Mirroring {
-                    CastMediaStream::AirplayMirroring { video_port: vp }
-                } else {
-                    CastMediaStream::AirplayAudio { rtp_port: ap }
-                });
+            if out.state == AirplayState::Recording && !started {
+                started = true;
+                if let Some(ref sk) = sink {
+                    sk.on_stream_started(if out.mode == AirplayMode::Mirroring {
+                        CastMediaStream::AirplayMirroring { video_port: vp }
+                    } else {
+                        CastMediaStream::AirplayAudio { rtp_port: ap }
+                    });
+                }
             } else if out.state == AirplayState::Teardown {
+                started = false;
                 if let Some(ref sk) = sink { sk.on_stream_stopped(CastReceiverKind::Airplay); }
-                return;
+                break;
             }
         }
     }

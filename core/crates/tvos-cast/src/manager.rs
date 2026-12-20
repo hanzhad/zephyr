@@ -112,27 +112,44 @@ impl CastReceiverManager {
         })
     }
 
-    fn preempt_for_transport(&self) -> Result<Option<Arc<dyn CastDecoderSink>>, CastBridgeError> {
+    fn reset_active_locked(&self, g: &mut ManagerState) -> Option<(Option<Arc<dyn CastDecoderSink>>, CastReceiverKind)> {
+        g.active_kind.take().map(|prev| {
+            let _ = g.active_transport.take();
+            match prev {
+                CastReceiverKind::Airplay => g.airplay.reset(self.config.airplay_pin_seed, self.config.airplay_pin_required),
+                CastReceiverKind::Miracast => { g.miracast.rtsp.teardown(); g.miracast.reset(); }
+                CastReceiverKind::Moonlight => g.moonlight.reset(),
+            }
+            (g.decoder_sink.clone(), prev)
+        })
+    }
+
+    fn reset_shell_if_idle(&self) {
+        let cb = {
+            let Ok(mut g) = self.inner.lock() else { return; };
+            if g.active_kind.is_some() { return; }
+            let snap = CastStateSnapshot { owner: CastOwner::Shell, device_name: None, pin_code: None, app_name: None, since_ms: now_ms() };
+            g.snapshot = snap.clone();
+            g.on_state_change.clone().map(|f| (f, snap))
+        };
+        if let Some((f, snap)) = cb { f(&snap); }
+    }
+
+    fn preempt_for_transport(&self) -> Result<(Option<Arc<dyn CastDecoderSink>>, bool), CastBridgeError> {
         let (sink, preempted) = {
             let mut g = self.inner.lock().map_err(|_| CastBridgeError::Failed("cast lock poisoned".into()))?;
-            let p = g.active_kind.take().and_then(|prev| {
-                let _ = g.active_transport.take();
-                match prev {
-                    CastReceiverKind::Airplay => g.airplay.reset(self.config.airplay_pin_seed, self.config.airplay_pin_required),
-                    CastReceiverKind::Miracast => { g.miracast.rtsp.teardown(); g.miracast.reset(); }
-                    CastReceiverKind::Moonlight => g.moonlight.reset(),
-                }
-                g.decoder_sink.clone().map(|s| (s, prev))
-            });
+            let p = self.reset_active_locked(&mut g);
             (g.decoder_sink.clone(), p)
         };
-        if let Some((s, prev)) = preempted { s.on_stream_stopped(prev); }
-        Ok(sink)
+        let was_preempted = preempted.is_some();
+        if let Some((Some(s), prev)) = preempted { s.on_stream_stopped(prev); }
+        Ok((sink, was_preempted))
     }
 
     fn commit_transport(&self, kind: CastReceiverKind, t: ActiveTransport, addr: SocketAddr) -> Result<SocketAddr, CastBridgeError> {
-        let (snap, cb) = {
+        let (preempted, snap, cb) = {
             let mut g = self.inner.lock().map_err(|_| CastBridgeError::Failed("cast lock poisoned".into()))?;
+            let preempted = self.reset_active_locked(&mut g);
             let (device_name, pin_code) = match kind {
                 CastReceiverKind::Airplay => (Some(self.config.default_device_name.clone()), g.airplay.is_pin_required().then(|| g.airplay.pin())),
                 _ => (Some(g.miracast.peer_name.clone().unwrap_or_else(|| "Miracast PC".into())), None),
@@ -141,24 +158,37 @@ impl CastReceiverManager {
             g.active_kind = Some(kind);
             g.active_transport = Some(t);
             g.snapshot = snap.clone();
-            (snap, g.on_state_change.clone())
+            (preempted, snap, g.on_state_change.clone())
         };
+        if let Some((Some(s), prev)) = preempted { s.on_stream_stopped(prev); }
         if let Some(cb) = cb { cb(&snap); }
         Ok(addr)
     }
 
     pub async fn start_airplay_transport(&self, bind: SocketAddr, mdns: AirplayMdnsConfig) -> Result<SocketAddr, CastBridgeError> {
-        let sink = self.preempt_for_transport()?;
+        let (sink, preempted) = self.preempt_for_transport()?;
         let rx = Arc::new(Mutex::new(AirplayReceiver::new(self.config.airplay_pin_seed, self.config.airplay_pin_required)));
-        let h = spawn_airplay_listener(bind, rx, mdns, sink).await.map_err(|e| CastBridgeError::Failed(e.to_string()))?;
+        let h = match spawn_airplay_listener(bind, rx, mdns, sink).await {
+            Ok(h) => h,
+            Err(e) => {
+                if preempted { self.reset_shell_if_idle(); }
+                return Err(CastBridgeError::Failed(e.to_string()));
+            }
+        };
         let addr = h.local_addr();
         self.commit_transport(CastReceiverKind::Airplay, ActiveTransport::Airplay(h), addr)
     }
 
     pub async fn start_miracast_transport(&self, bind: SocketAddr) -> Result<SocketAddr, CastBridgeError> {
-        let sink = self.preempt_for_transport()?;
+        let (sink, preempted) = self.preempt_for_transport()?;
         let rx = Arc::new(Mutex::new(MiracastReceiver::new(self.config.miracast_rtp_port)));
-        let h = spawn_miracast_rtsp_listener(bind, rx, sink).await.map_err(|e| CastBridgeError::Failed(e.to_string()))?;
+        let h = match spawn_miracast_rtsp_listener(bind, rx, sink).await {
+            Ok(h) => h,
+            Err(e) => {
+                if preempted { self.reset_shell_if_idle(); }
+                return Err(CastBridgeError::Failed(e.to_string()));
+            }
+        };
         let addr = h.local_addr();
         self.commit_transport(CastReceiverKind::Miracast, ActiveTransport::Miracast(h), addr)
     }
