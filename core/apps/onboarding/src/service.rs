@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -790,4 +791,154 @@ fn advance_doc_step(
     };
     doc.chips = Some(build_chips(&labels, doc.step, doc.state));
     doc
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthTokenPair { pub access_token: String, pub refresh_token: String, pub expires_in_secs: i64 }
+impl fmt::Debug for AuthTokenPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "AuthTokenPair {{ access_token: [REDACTED], refresh_token: [REDACTED], expires_in_secs: {} }}", self.expires_in_secs) }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweetTvDeviceCode { pub connect_code: String, pub device_token: String, pub expires_in_secs: i64 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YouTubeDeviceCode { pub device_code: String, pub user_code: String, pub verification_url: String, pub expires_in_secs: i64, pub interval_secs: u64 }
+#[derive(Clone, PartialEq, Eq)]
+pub struct YouTubeApiCredentials { pub api_key: String, pub client_id: String, pub client_secret: String }
+impl fmt::Debug for YouTubeApiCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "YouTubeApiCredentials {{ api_key: [REDACTED], client_id: {:?}, client_secret: [REDACTED] }}", self.client_id) }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollResult<T> { Pending, SlowDown, Authorized(T), Expired, Denied }
+
+type SvcRes<T> = Result<T, ServiceError>;
+fn lock_err<T>(_: T) -> ServiceError { ServiceError::Service("lock".into()) }
+fn inv_err(m: &str) -> ServiceError { ServiceError::InvalidArgument(m.into()) }
+
+pub trait SweetTvAuthClient: Send + Sync {
+    fn request_device_code(&self) -> SvcRes<SweetTvDeviceCode>;
+    fn poll_device_code(&self, dt: &str) -> SvcRes<PollResult<AuthTokenPair>>;
+    fn refresh_token(&self, rt: &str) -> SvcRes<AuthTokenPair>;
+}
+pub trait YouTubeAuthClient: Send + Sync {
+    fn request_device_code(&self, cid: &str) -> SvcRes<YouTubeDeviceCode>;
+    fn poll_device_code(&self, cid: &str, sec: &str, dc: &str) -> SvcRes<PollResult<AuthTokenPair>>;
+    fn refresh_token(&self, cid: &str, sec: &str, rt: &str) -> SvcRes<AuthTokenPair>;
+}
+pub trait AuthCredentialSink: Send + Sync {
+    fn save_sweettv_tokens(&self, t: &AuthTokenPair, now_ms: i64) -> SvcRes<()>;
+    fn save_youtube_tokens(&self, t: &AuthTokenPair, now_ms: i64) -> SvcRes<()>;
+    fn save_youtube_credentials(&self, c: &YouTubeApiCredentials) -> SvcRes<()>;
+    fn delete_service_tokens(&self, svc: SourceApp) -> SvcRes<()>;
+}
+
+pub struct FixtureSweetTvAuthClient { polls: Mutex<VecDeque<PollResult<AuthTokenPair>>>, seq: Mutex<u64> }
+impl FixtureSweetTvAuthClient {
+    pub fn with_polls(p: Vec<PollResult<AuthTokenPair>>) -> Self { Self { polls: Mutex::new(p.into()), seq: Mutex::new(1) } }
+    pub fn default_fixture() -> Self {
+        Self::with_polls(vec![PollResult::Pending, PollResult::Authorized(AuthTokenPair { access_token: "sw_a1".into(), refresh_token: "sw_r1".into(), expires_in_secs: 3600 })])
+    }
+}
+impl SweetTvAuthClient for FixtureSweetTvAuthClient {
+    fn request_device_code(&self) -> Result<SweetTvDeviceCode, ServiceError> {
+        Ok(SweetTvDeviceCode { connect_code: "SWTV-4829".into(), device_token: "sw_dt".into(), expires_in_secs: SWEETTV_SIGNIN_TTL_MS / 1000 })
+    }
+    fn poll_device_code(&self, dt: &str) -> Result<PollResult<AuthTokenPair>, ServiceError> {
+        if dt.trim().is_empty() { return Err(inv_err("dt")); }
+        Ok(self.polls.lock().map_err(lock_err)?.pop_front().unwrap_or(PollResult::Pending))
+    }
+    fn refresh_token(&self, rt: &str) -> Result<AuthTokenPair, ServiceError> {
+        if rt.trim().is_empty() { return Err(inv_err("rt")); }
+        let mut s = self.seq.lock().map_err(lock_err)?; let n = *s; *s += 1;
+        Ok(AuthTokenPair { access_token: format!("sw_ra{n}"), refresh_token: format!("sw_rr{n}"), expires_in_secs: 3600 })
+    }
+}
+
+pub struct FixtureYouTubeAuthClient { polls: Mutex<VecDeque<PollResult<AuthTokenPair>>>, seq: Mutex<u64> }
+impl FixtureYouTubeAuthClient {
+    pub fn with_polls(p: Vec<PollResult<AuthTokenPair>>) -> Self { Self { polls: Mutex::new(p.into()), seq: Mutex::new(1) } }
+    pub fn default_fixture() -> Self {
+        Self::with_polls(vec![PollResult::Pending, PollResult::SlowDown, PollResult::Authorized(AuthTokenPair { access_token: "yt_a1".into(), refresh_token: "yt_r1".into(), expires_in_secs: 3600 })])
+    }
+}
+impl YouTubeAuthClient for FixtureYouTubeAuthClient {
+    fn request_device_code(&self, cid: &str) -> Result<YouTubeDeviceCode, ServiceError> {
+        if !is_google_client_id_valid(cid) { return Err(inv_err("cid")); }
+        Ok(YouTubeDeviceCode { device_code: "yt_dc".into(), user_code: "KQX-7MD-P4W".into(), verification_url: "https://www.youtube.com/activate".into(), expires_in_secs: YOUTUBE_SIGNIN_TTL_MS / 1000, interval_secs: 5 })
+    }
+    fn poll_device_code(&self, cid: &str, sec: &str, dc: &str) -> Result<PollResult<AuthTokenPair>, ServiceError> {
+        if !is_google_client_id_valid(cid) || !is_google_client_secret_valid(sec) || dc.trim().is_empty() { return Err(inv_err("poll")); }
+        Ok(self.polls.lock().map_err(lock_err)?.pop_front().unwrap_or(PollResult::Pending))
+    }
+    fn refresh_token(&self, cid: &str, sec: &str, rt: &str) -> Result<AuthTokenPair, ServiceError> {
+        if !is_google_client_id_valid(cid) || !is_google_client_secret_valid(sec) || rt.trim().is_empty() { return Err(inv_err("ref")); }
+        let mut s = self.seq.lock().map_err(lock_err)?; let n = *s; *s += 1;
+        Ok(AuthTokenPair { access_token: format!("yt_ra{n}"), refresh_token: rt.to_owned(), expires_in_secs: 3600 })
+    }
+}
+
+impl OnboardingService {
+    fn finish_signin_poll(&self, svc: SourceApp, poll: PollResult<AuthTokenPair>, sink: &dyn AuthCredentialSink, now_ms: i64) -> Result<PollResult<OnboardingDoc>, ServiceError> {
+        match poll {
+            PollResult::Pending => Ok(PollResult::Pending),
+            PollResult::SlowDown => Ok(PollResult::SlowDown),
+            PollResult::Authorized(t) => {
+                match svc { SourceApp::Sweettv => sink.save_sweettv_tokens(&t, now_ms)?, SourceApp::Youtube => sink.save_youtube_tokens(&t, now_ms)? }
+                let doc = build_signin_doc(svc, "", 2, OnboardingState::Done, now_ms);
+                self.publish_doc(doc.clone())?;
+                Ok(PollResult::Authorized(doc))
+            }
+            PollResult::Expired | PollResult::Denied => {
+                self.publish_doc(build_signin_doc(svc, "", 0, OnboardingState::Failed, now_ms))?;
+                Ok(if matches!(poll, PollResult::Expired) { PollResult::Expired } else { PollResult::Denied })
+            }
+        }
+    }
+    pub fn start_sweettv_signin(&self, c: &dyn SweetTvAuthClient, now_ms: i64) -> Result<(OnboardingDoc, String), ServiceError> {
+        let dc = c.request_device_code()?;
+        let mut doc = build_signin_doc(SourceApp::Sweettv, &dc.connect_code, 0, OnboardingState::Active, now_ms);
+        doc.expires_ms = now_ms + dc.expires_in_secs.saturating_mul(1000);
+        self.publish_doc(doc.clone())?;
+        Ok((doc, dc.device_token))
+    }
+    pub fn poll_sweettv_signin(&self, c: &dyn SweetTvAuthClient, dt: &str, sink: &dyn AuthCredentialSink, now_ms: i64) -> Result<PollResult<OnboardingDoc>, ServiceError> {
+        self.finish_signin_poll(SourceApp::Sweettv, c.poll_device_code(dt)?, sink, now_ms)
+    }
+    pub fn refresh_sweettv_token(&self, c: &dyn SweetTvAuthClient, rt: &str, sink: &dyn AuthCredentialSink, now_ms: i64) -> Result<AuthTokenPair, ServiceError> {
+        let t = c.refresh_token(rt)?; sink.save_sweettv_tokens(&t, now_ms)?; Ok(t)
+    }
+    pub fn start_youtube_signin(&self, c: &dyn YouTubeAuthClient, cid: &str, now_ms: i64) -> Result<(OnboardingDoc, YouTubeDeviceCode), ServiceError> {
+        let dc = c.request_device_code(cid)?;
+        let mut doc = build_signin_doc(SourceApp::Youtube, &dc.user_code, 0, OnboardingState::Active, now_ms);
+        doc.link = Some(format!("{}?user_code={}", dc.verification_url, dc.user_code));
+        doc.expires_ms = now_ms + dc.expires_in_secs.saturating_mul(1000);
+        self.publish_doc(doc.clone())?;
+        Ok((doc, dc))
+    }
+    pub fn poll_youtube_signin(&self, c: &dyn YouTubeAuthClient, cr: &YouTubeApiCredentials, dc: &str, sink: &dyn AuthCredentialSink, now_ms: i64) -> Result<PollResult<OnboardingDoc>, ServiceError> {
+        self.finish_signin_poll(SourceApp::Youtube, c.poll_device_code(&cr.client_id, &cr.client_secret, dc)?, sink, now_ms)
+    }
+    pub fn refresh_youtube_token(&self, c: &dyn YouTubeAuthClient, cr: &YouTubeApiCredentials, rt: &str, sink: &dyn AuthCredentialSink, now_ms: i64) -> Result<AuthTokenPair, ServiceError> {
+        let t = c.refresh_token(&cr.client_id, &cr.client_secret, rt)?; sink.save_youtube_tokens(&t, now_ms)?; Ok(t)
+    }
+    pub fn save_youtube_credentials(&self, cr: &YouTubeApiCredentials, sink: &dyn AuthCredentialSink, now_ms: i64) -> Result<CoreEvent, ServiceError> {
+        let checks = validate_youtube_key_inputs(&cr.api_key, &cr.client_id, &cr.client_secret)?;
+        sink.save_youtube_credentials(cr)?;
+        let doc = build_youtube_keys_doc(3, OnboardingState::Done, checks, None, now_ms);
+        guard_doc_no_secrets(&doc)?;
+        if let Some(ref dir) = self.state_dir { write_onboarding_doc_atomic(dir, &doc)?; }
+        let mut g = self.inner.lock().map_err(lock_err)?;
+        g.yt_keys_configured = true;
+        g.docs.insert(SourceAppKey::from(SourceApp::Youtube), doc);
+        Ok(CoreEvent::OnboardingState { docs: g.docs.values().cloned().collect() })
+    }
+    pub fn sign_out(&self, svc: SourceApp, sink: &dyn AuthCredentialSink, now_ms: i64) -> Result<CoreEvent, ServiceError> {
+        sink.delete_service_tokens(svc)?;
+        if let Some(ref dir) = self.state_dir && let Err(e) = fs::remove_file(onboarding_file_path(dir, svc)) && e.kind() != std::io::ErrorKind::NotFound {
+            return Err(ServiceError::Io(e));
+        }
+        let mut g = self.inner.lock().map_err(lock_err)?;
+        g.docs.remove(&SourceAppKey::from(svc));
+        g.docs.retain(|_, d| d.expires_ms > now_ms);
+        Ok(CoreEvent::OnboardingState { docs: g.docs.values().cloned().collect() })
+    }
 }
