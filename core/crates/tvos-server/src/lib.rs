@@ -2,6 +2,7 @@
 
 pub mod backend;
 pub mod http;
+pub mod security;
 pub mod ws;
 
 use std::net::SocketAddr;
@@ -10,7 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::routing::get;
+use axum::middleware;
+use axum::routing::{get, post};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -20,6 +22,9 @@ pub use tvos_protocol::{ClientCommand, CoreEvent};
 
 pub use backend::{BoxFuture, CoreBackend, HealthSnapshot};
 use http::{CurlImageFetcher, HttpState, attach_http_routes_with_proxy};
+pub use security::{
+    PinGuard, PinPolicy, SecurityConfig, SecurityError, SessionToken, TlsConfig,
+};
 use ws::{WsState, ws_handler};
 
 pub const DEFAULT_PLAYBACK_TICK_MS: u64 = 5_000;
@@ -55,6 +60,8 @@ pub enum ServerError {
     },
     #[error("server IO error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("security configuration error: {0}")]
+    Security(#[from] SecurityError),
 }
 
 pub struct RunningServer {
@@ -102,6 +109,14 @@ pub fn build_router_from_config(
     backend: Arc<dyn CoreBackend>,
     config: &ServerConfig,
 ) -> Router {
+    build_router_with_security(backend, config, None)
+}
+
+pub fn build_router_with_security(
+    backend: Arc<dyn CoreBackend>,
+    config: &ServerConfig,
+    pin_guard: Option<Arc<PinGuard>>,
+) -> Router {
     let ws_router = Router::new()
         .route("/ws", get(ws_handler))
         .with_state(WsState {
@@ -109,7 +124,7 @@ pub fn build_router_from_config(
             mirror_keys_to_ws: config.mirror_keys_to_ws,
         });
 
-    attach_http_routes_with_proxy(
+    let router = attach_http_routes_with_proxy(
         ws_router,
         HttpState {
             backend,
@@ -117,13 +132,38 @@ pub fn build_router_from_config(
         },
         config.image_proxy_allowlist.clone(),
         Arc::new(CurlImageFetcher),
-    )
+    );
+
+    if let Some(guard) = pin_guard {
+        let auth_routes = Router::new()
+            .route("/auth/pin", post(security::auth_pin_handler))
+            .with_state(Arc::clone(&guard));
+        router
+            .merge(auth_routes)
+            .layer(middleware::from_fn_with_state(
+                guard,
+                security::pin_auth_middleware,
+            ))
+    } else {
+        router
+    }
 }
 
 pub async fn start_server(
     backend: Arc<dyn CoreBackend>,
     config: ServerConfig,
 ) -> Result<RunningServer, ServerError> {
+    start_server_with_security(backend, config, SecurityConfig::default()).await
+}
+
+pub async fn start_server_with_security(
+    backend: Arc<dyn CoreBackend>,
+    config: ServerConfig,
+    security: SecurityConfig,
+) -> Result<RunningServer, ServerError> {
+    if let Some(ref tls) = security.tls {
+        tls.validate()?;
+    }
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|source| ServerError::Bind {
@@ -131,7 +171,7 @@ pub async fn start_server(
             source,
         })?;
     let local_addr = listener.local_addr()?;
-    let router = build_router_from_config(Arc::clone(&backend), &config);
+    let router = build_router_with_security(Arc::clone(&backend), &config, security.pin_guard);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(async move {

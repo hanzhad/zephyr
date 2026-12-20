@@ -1,0 +1,4 @@
+# Minimal least-privilege sudoers rules for Zephyr tvOS service user.
+# Install with: sudo install -m 0440 device/sudoers-tvos /etc/sudoers.d/zephyr-tvos
+Defaults:zephyr !requiretty
+zephyr localhost=(root) NOPASSWD: /usr/sbin/reboot, /sbin/reboot, /usr/sbin/poweroff, /sbin/poweroff, /usr/bin/nmcli
