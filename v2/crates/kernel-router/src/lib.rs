@@ -16,7 +16,7 @@ use contracts::provider::{EpgEntry, ProviderId};
 use kernel_catalog::{CatalogBackend, CatalogError, CatalogSection, CatalogService, SearchResult};
 use kernel_device::{AudioRouteInfo, AudioRouteKind, DeviceError, DevicePorts, DeviceService};
 use kernel_eventbus::{EventBus, Subscription};
-use kernel_playback::PlaybackService;
+use kernel_playback::{PlaybackEffect, PlaybackService};
 use kernel_ports::{ClockPort, PortError};
 
 /// Priority lane used by [`CommandBus`] and [`KernelRouter`].
@@ -59,6 +59,8 @@ pub enum CatalogResponse {
 pub enum RouterCommand {
     Client(ClientCommand),
     StreamReady { gen: PlaybackGen },
+    Buffering { gen: PlaybackGen },
+    StreamFailed { gen: PlaybackGen, error: String },
     Catalog(CatalogRequest),
 }
 
@@ -243,6 +245,11 @@ where
         &self.playback
     }
 
+    /// Drains pending [`PlaybackEffect`] descriptors produced by playback transitions.
+    pub fn drain_effects(&mut self) -> Vec<PlaybackEffect> {
+        self.playback.drain_effects()
+    }
+
     /// Returns a reference to the underlying [`DeviceService`].
     pub fn device(&self) -> &DeviceService<D> {
         &self.device
@@ -288,6 +295,10 @@ where
                 self.execute_audio_control(audio_cmd)?;
                 Ok(None)
             }
+            RouterCommand::Client(ClientCommand::Resync { since_rev: _ }) => {
+                self.execute_resync()?;
+                Ok(None)
+            }
             RouterCommand::Client(client_cmd) => {
                 self.playback
                     .handle_command(client_cmd)
@@ -302,11 +313,39 @@ where
                 self.forward_playback_events()?;
                 Ok(None)
             }
+            RouterCommand::Buffering { gen } => {
+                self.playback
+                    .on_buffering(gen)
+                    .map_err(RouterError::Port)?;
+                self.forward_playback_events()?;
+                Ok(None)
+            }
+            RouterCommand::StreamFailed { gen, error } => {
+                self.playback
+                    .on_stream_failed(gen, error)
+                    .map_err(RouterError::Port)?;
+                self.forward_playback_events()?;
+                Ok(None)
+            }
             RouterCommand::Catalog(req) => {
                 let resp = self.execute_catalog(req)?;
                 Ok(Some(resp))
             }
         }
+    }
+
+    fn execute_resync(&mut self) -> Result<(), RouterError> {
+        let playback_event = CoreEvent::PlaybackState {
+            state_rev: self.state_rev,
+            snapshot: self.playback.snapshot().clone(),
+        };
+        let audio_event = CoreEvent::AudioState {
+            state_rev: self.state_rev,
+            snapshot: self.audio_snapshot(),
+        };
+        self.eventbus.publish(playback_event)?;
+        self.eventbus.publish(audio_event)?;
+        Ok(())
     }
 
     fn execute_audio_control(&mut self, cmd: AudioControlCmd) -> Result<(), RouterError> {
@@ -322,20 +361,24 @@ where
             }
         }
 
-        let dev_snap = self.device.snapshot();
         let next_rev = self.next_state_rev();
         let event = CoreEvent::AudioState {
             state_rev: next_rev,
-            snapshot: AudioSnapshot {
-                volume_pct: dev_snap.volume_pct,
-                muted: dev_snap.muted,
-                active_route: convert_route(&dev_snap.active_route),
-                is_fallback: dev_snap.is_fallback,
-            },
+            snapshot: self.audio_snapshot(),
         };
         self.eventbus.publish(event)?;
         self.state_rev = next_rev;
         Ok(())
+    }
+
+    fn audio_snapshot(&self) -> AudioSnapshot {
+        let dev_snap = self.device.snapshot();
+        AudioSnapshot {
+            volume_pct: dev_snap.volume_pct,
+            muted: dev_snap.muted,
+            active_route: convert_route(&dev_snap.active_route),
+            is_fallback: dev_snap.is_fallback,
+        }
     }
 
     fn next_state_rev(&self) -> u64 {
@@ -421,6 +464,14 @@ fn seed_playback(
         let _ = target.handle_command(ClientCommand::Stop {
             expected_gen: snap.gen,
         });
+    } else if snap.phase == PlaybackPhase::Buffering {
+        let _ = target.on_buffering(snap.gen);
+        if snap.position_sec > 0 {
+            let _ = target.handle_command(ClientCommand::Seek {
+                expected_gen: snap.gen,
+                position_sec: snap.position_sec,
+            });
+        }
     } else if matches!(snap.phase, PlaybackPhase::Playing | PlaybackPhase::Paused) {
         let _ = target.on_stream_ready(snap.gen);
         if snap.position_sec > 0 {
@@ -436,4 +487,5 @@ fn seed_playback(
         }
     }
     while sub.try_recv().is_some() {}
+    let _ = target.drain_effects();
 }

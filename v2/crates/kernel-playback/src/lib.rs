@@ -1,15 +1,53 @@
 //! Pure playback and audio orchestration state machine over [`EventPublisher`].
 //!
 //! Enforces monotonic [`PlaybackGen`] fencing for playback lifecycle commands
-//! and late stream-ready notifications, leaves [`AudioControlCmd`] gen-exempt,
-//! and resets active playback to `Idle` on `KeyCode::Back` (`HA-01`).
+//! and late stream-ready/buffering/failure notifications, leaves
+//! [`AudioControlCmd`] gen-exempt, emits [`PlaybackEffect`] descriptors for
+//! runtime execution, and resets active playback to `Idle` on `KeyCode::Back`
+//! (`HA-01`).
+
+use std::collections::VecDeque;
 
 use contracts::common::{DeviceId, KeyCode, PlaybackGen};
 use contracts::kernel::{
     AudioControlCmd, AudioSnapshot, ClientCommand, CoreEvent, PlaybackPhase, PlaybackSnapshot,
+    ToastKind,
 };
 use contracts::os::{AudioOutputKind, AudioRoute};
 use kernel_ports::{EventPublisher, PortError};
+
+/// Side-effect descriptors emitted by [`PlaybackService`] for the runtime to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaybackEffect {
+    ResolveAndPlay {
+        media_id: String,
+        gen: PlaybackGen,
+    },
+    CancelResolve {
+        gen: PlaybackGen,
+    },
+    StopPlayback {
+        gen: PlaybackGen,
+        immediate_ui_only: bool,
+    },
+    PausePlayback {
+        gen: PlaybackGen,
+    },
+    ResumePlayback {
+        gen: PlaybackGen,
+    },
+    SeekPlayback {
+        gen: PlaybackGen,
+        position_sec: u64,
+    },
+}
+
+/// Maximum number of undrained [`PlaybackEffect`] descriptors retained by
+/// [`PlaybackService`] before the oldest queued effect is dropped.
+///
+/// In runtime wiring (`KA-2`), `EffectExecutor` drains this queue via
+/// `KernelRouter::drain_effects()`.
+pub const MAX_PENDING_EFFECTS: usize = 256;
 
 /// Pure orchestration service managing playback lifecycle and audio mixer state.
 pub struct PlaybackService<P: EventPublisher> {
@@ -17,6 +55,7 @@ pub struct PlaybackService<P: EventPublisher> {
     playback: PlaybackSnapshot,
     audio: AudioSnapshot,
     state_rev: u64,
+    effects: VecDeque<PlaybackEffect>,
 }
 
 impl<P: EventPublisher> PlaybackService<P> {
@@ -41,6 +80,7 @@ impl<P: EventPublisher> PlaybackService<P> {
                 is_fallback: false,
             },
             state_rev: 0,
+            effects: VecDeque::new(),
         }
     }
 
@@ -54,6 +94,20 @@ impl<P: EventPublisher> PlaybackService<P> {
         &self.audio
     }
 
+    /// Returns the current monotonic state revision.
+    pub fn state_rev(&self) -> u64 {
+        self.state_rev
+    }
+
+    /// Drains pending [`PlaybackEffect`] descriptors produced by state transitions.
+    ///
+    /// In runtime wiring (`KA-2`), `EffectExecutor` drains this queue via
+    /// `KernelRouter::drain_effects()`. While undrained, entries are capped at
+    /// [`MAX_PENDING_EFFECTS`], dropping the oldest effect when full.
+    pub fn drain_effects(&mut self) -> Vec<PlaybackEffect> {
+        std::mem::take(&mut self.effects).into()
+    }
+
     /// Handles a single [`ClientCommand`], publishing resulting events with
     /// strictly increasing `state_rev` values.
     pub fn handle_command(&mut self, cmd: ClientCommand) -> Result<(), PortError> {
@@ -62,19 +116,37 @@ impl<P: EventPublisher> PlaybackService<P> {
                 if gen <= self.playback.gen {
                     return Ok(());
                 }
+                let mut effects = Vec::new();
+                if self.playback.phase == PlaybackPhase::Resolving {
+                    effects.push(PlaybackEffect::CancelResolve {
+                        gen: self.playback.gen,
+                    });
+                }
+                effects.push(PlaybackEffect::ResolveAndPlay {
+                    media_id: media_id.clone(),
+                    gen,
+                });
                 let mut next = self.playback.clone();
                 next.phase = PlaybackPhase::Resolving;
                 next.gen = gen;
                 next.media_id = Some(media_id);
                 next.position_sec = 0;
-                self.publish_playback(next)
+                self.publish_playback_with_effects(next, effects)
             }
             ClientCommand::Stop { expected_gen } => {
                 if expected_gen != self.playback.gen || self.playback.phase == PlaybackPhase::Idle {
                     return Ok(());
                 }
+                let mut effects = Vec::new();
+                if self.playback.phase == PlaybackPhase::Resolving {
+                    effects.push(PlaybackEffect::CancelResolve { gen: expected_gen });
+                }
+                effects.push(PlaybackEffect::StopPlayback {
+                    gen: expected_gen,
+                    immediate_ui_only: false,
+                });
                 let next = self.idle_snapshot();
-                self.publish_playback(next)
+                self.publish_playback_with_effects(next, effects)
             }
             ClientCommand::Pause { expected_gen } => {
                 if expected_gen != self.playback.gen
@@ -84,7 +156,10 @@ impl<P: EventPublisher> PlaybackService<P> {
                 }
                 let mut next = self.playback.clone();
                 next.phase = PlaybackPhase::Paused;
-                self.publish_playback(next)
+                self.publish_playback_with_effects(
+                    next,
+                    vec![PlaybackEffect::PausePlayback { gen: expected_gen }],
+                )
             }
             ClientCommand::Resume { expected_gen } => {
                 if expected_gen != self.playback.gen || self.playback.phase != PlaybackPhase::Paused
@@ -93,7 +168,10 @@ impl<P: EventPublisher> PlaybackService<P> {
                 }
                 let mut next = self.playback.clone();
                 next.phase = PlaybackPhase::Playing;
-                self.publish_playback(next)
+                self.publish_playback_with_effects(
+                    next,
+                    vec![PlaybackEffect::ResumePlayback { gen: expected_gen }],
+                )
             }
             ClientCommand::Seek {
                 expected_gen,
@@ -102,36 +180,109 @@ impl<P: EventPublisher> PlaybackService<P> {
                 if expected_gen != self.playback.gen
                     || !matches!(
                         self.playback.phase,
-                        PlaybackPhase::Playing | PlaybackPhase::Paused
+                        PlaybackPhase::Playing | PlaybackPhase::Paused | PlaybackPhase::Buffering
                     )
                 {
                     return Ok(());
                 }
                 let mut next = self.playback.clone();
                 next.position_sec = position_sec;
-                self.publish_playback(next)
+                self.publish_playback_with_effects(
+                    next,
+                    vec![PlaybackEffect::SeekPlayback {
+                        gen: expected_gen,
+                        position_sec,
+                    }],
+                )
             }
             ClientCommand::AudioControl(audio_cmd) => self.handle_audio_control(audio_cmd),
             ClientCommand::HardwareKey(key) => {
                 if key == KeyCode::Back && self.playback.phase != PlaybackPhase::Idle {
+                    let prev_gen = self.playback.gen;
+                    let mut effects = Vec::new();
+                    if self.playback.phase == PlaybackPhase::Resolving {
+                        effects.push(PlaybackEffect::CancelResolve { gen: prev_gen });
+                    }
+                    effects.push(PlaybackEffect::StopPlayback {
+                        gen: prev_gen,
+                        immediate_ui_only: true,
+                    });
                     let next = self.idle_snapshot();
-                    return self.publish_playback(next);
+                    return self.publish_playback_with_effects(next, effects);
                 }
                 self.publisher.publish(CoreEvent::HardwareKey(key))
             }
-            ClientCommand::Resync { since_rev: _ } => Ok(()),
+            ClientCommand::Resync { since_rev: _ } => {
+                self.publisher.publish(CoreEvent::PlaybackState {
+                    state_rev: self.state_rev,
+                    snapshot: self.playback.clone(),
+                })?;
+                self.publisher.publish(CoreEvent::AudioState {
+                    state_rev: self.state_rev,
+                    snapshot: self.audio.clone(),
+                })
+            }
         }
     }
 
-    /// Marks the currently resolving stream as ready if `gen` matches the active
-    /// generation and phase is [`PlaybackPhase::Resolving`].
+    /// Marks the currently resolving or buffering stream as ready if `gen`
+    /// matches the active generation.
     pub fn on_stream_ready(&mut self, gen: PlaybackGen) -> Result<(), PortError> {
-        if self.playback.phase != PlaybackPhase::Resolving || self.playback.gen != gen {
+        if self.playback.gen != gen
+            || !matches!(
+                self.playback.phase,
+                PlaybackPhase::Resolving | PlaybackPhase::Buffering
+            )
+        {
             return Ok(());
         }
         let mut next = self.playback.clone();
         next.phase = PlaybackPhase::Playing;
         self.publish_playback(next)
+    }
+
+    /// Marks the active stream as buffering if `gen` matches the active
+    /// generation and phase is [`PlaybackPhase::Resolving`] or
+    /// [`PlaybackPhase::Playing`].
+    pub fn on_buffering(&mut self, gen: PlaybackGen) -> Result<(), PortError> {
+        if self.playback.gen != gen
+            || !matches!(
+                self.playback.phase,
+                PlaybackPhase::Resolving | PlaybackPhase::Playing
+            )
+        {
+            return Ok(());
+        }
+        let mut next = self.playback.clone();
+        next.phase = PlaybackPhase::Buffering;
+        self.publish_playback(next)
+    }
+
+    /// Handles a stream failure notification with generation fencing.
+    ///
+    /// Stale generations or failures while already `Idle` are dropped silently.
+    /// Current-generation failures transition playback to `Idle` and emit an
+    /// error [`CoreEvent::Toast`].
+    pub fn on_stream_failed(&mut self, gen: PlaybackGen, error: String) -> Result<(), PortError> {
+        if self.playback.gen != gen || self.playback.phase == PlaybackPhase::Idle {
+            return Ok(());
+        }
+        let effects = match self.playback.phase {
+            PlaybackPhase::Resolving => vec![PlaybackEffect::CancelResolve { gen }],
+            PlaybackPhase::Buffering | PlaybackPhase::Playing | PlaybackPhase::Paused => {
+                vec![PlaybackEffect::StopPlayback {
+                    gen,
+                    immediate_ui_only: true,
+                }]
+            }
+            PlaybackPhase::Idle | PlaybackPhase::Error => Vec::new(),
+        };
+        let next = self.idle_snapshot();
+        self.publish_playback_with_effects(next, effects)?;
+        self.publisher.publish(CoreEvent::Toast {
+            kind: ToastKind::Error,
+            message: error,
+        })
     }
 
     fn handle_audio_control(&mut self, cmd: AudioControlCmd) -> Result<(), PortError> {
@@ -163,6 +314,14 @@ impl<P: EventPublisher> PlaybackService<P> {
     }
 
     fn publish_playback(&mut self, next: PlaybackSnapshot) -> Result<(), PortError> {
+        self.publish_playback_with_effects(next, Vec::new())
+    }
+
+    fn publish_playback_with_effects(
+        &mut self,
+        next: PlaybackSnapshot,
+        effects: Vec<PlaybackEffect>,
+    ) -> Result<(), PortError> {
         let next_rev = self.next_state_rev();
         self.publisher.publish(CoreEvent::PlaybackState {
             state_rev: next_rev,
@@ -170,7 +329,21 @@ impl<P: EventPublisher> PlaybackService<P> {
         })?;
         self.playback = next;
         self.state_rev = next_rev;
+        for effect in effects {
+            self.push_effect(effect);
+        }
         Ok(())
+    }
+
+    /// Appends a [`PlaybackEffect`] while bounding the queue to [`MAX_PENDING_EFFECTS`].
+    ///
+    /// Drops the oldest queued effect when full so memory remains strictly bounded
+    /// even before `EffectExecutor` (`KA-2`) drains it via `KernelRouter::drain_effects()`.
+    fn push_effect(&mut self, effect: PlaybackEffect) {
+        if self.effects.len() == MAX_PENDING_EFFECTS {
+            self.effects.pop_front();
+        }
+        self.effects.push_back(effect);
     }
 
     fn publish_audio(&mut self, next: AudioSnapshot) -> Result<(), PortError> {
