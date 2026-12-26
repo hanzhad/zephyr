@@ -404,7 +404,7 @@ fn seed_playback(
     sub: &Subscription,
     snap: &PlaybackSnapshot,
 ) {
-    if snap.gen.0 == 0 || snap.phase == PlaybackPhase::Idle {
+    if snap.gen.0 == 0 {
         return;
     }
     let media_id = snap.media_id.clone().unwrap_or_default();
@@ -412,7 +412,11 @@ fn seed_playback(
         media_id,
         gen: snap.gen,
     });
-    if matches!(snap.phase, PlaybackPhase::Playing | PlaybackPhase::Paused) {
+    if snap.phase == PlaybackPhase::Idle {
+        let _ = target.handle_command(ClientCommand::Stop {
+            expected_gen: snap.gen,
+        });
+    } else if matches!(snap.phase, PlaybackPhase::Playing | PlaybackPhase::Paused) {
         let _ = target.on_stream_ready(snap.gen);
         if snap.position_sec > 0 {
             let _ = target.handle_command(ClientCommand::Seek {
@@ -549,5 +553,47 @@ mod tests {
 
         assert_eq!(revs, vec![1, 2, 3, 4, 5]);
         assert!(revs.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn seed_playback_preserves_gen_fence_when_idle() {
+        let eventbus = EventBus::new();
+        let sub = eventbus.subscribe();
+        let mut playback = PlaybackService::new(eventbus.clone());
+        playback
+            .handle_command(ClientCommand::Play {
+                media_id: "movie-5".to_owned(),
+                gen: PlaybackGen(5),
+            })
+            .unwrap();
+        playback
+            .handle_command(ClientCommand::Stop {
+                expected_gen: PlaybackGen(5),
+            })
+            .unwrap();
+        while sub.try_recv().is_some() {}
+
+        let device = DeviceService::new(
+            TestDevicePorts,
+            AudioRouteInfo {
+                kind: AudioRouteKind::Hdmi,
+                device_id: "hdmi-0".to_owned(),
+                label: "HDMI".to_owned(),
+            },
+        );
+        let catalog = CatalogService::new(TestCatalogBackend, FakeClock::new(1_000, 1_000));
+        let mut router = KernelRouter::new(playback, device, catalog, eventbus);
+
+        router
+            .submit(RouterCommand::Client(ClientCommand::Play {
+                media_id: "stale".to_owned(),
+                gen: PlaybackGen(3),
+            }))
+            .unwrap();
+        router.drain_all().unwrap();
+
+        assert_eq!(router.playback().snapshot().phase, PlaybackPhase::Idle);
+        assert_eq!(router.playback().snapshot().gen, PlaybackGen(5));
+        assert!(sub.try_recv().is_none());
     }
 }
