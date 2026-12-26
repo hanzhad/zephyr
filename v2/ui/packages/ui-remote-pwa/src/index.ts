@@ -48,6 +48,9 @@ export interface RemoteController {
 }
 
 function clampVolumePct(levelPct: number): number {
+  if (!Number.isFinite(levelPct)) {
+    return levelPct === Infinity ? 100 : 0;
+  }
   return Math.max(0, Math.min(100, levelPct));
 }
 
