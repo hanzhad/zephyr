@@ -13,7 +13,9 @@ contracts = { path = "../contracts" }
 data-bundle = { path = "../data-bundle" }
 display = { path = "../display" }
 display-sim = { path = "../display-sim" }
+hal-alsa = { path = "../hal-alsa" }
 hal-cec = { path = "../hal-cec" }
+hal-drm-egl = { path = "../hal-drm-egl" }
 hal-input = { path = "../hal-input" }
 hal-wifi = { path = "../hal-wifi" }
 kernel = { path = "../kernel" }
@@ -24,6 +26,7 @@ kernel-playback = { path = "../kernel-playback" }
 kernel-ports = { path = "../kernel-ports" }
 kernel-router = { path = "../kernel-router" }
 kernel-transport-inproc = { path = "../kernel-transport-inproc" }
+kernel-transport-ws = { path = "../kernel-transport-ws" }
 os-runtime = { path = "../os-runtime" }
 player-mpv = { path = "../player-mpv" }
 provider-mock = { path = "../provider-mock" }

@@ -4,6 +4,7 @@
 //! constructor injection for offline `--sim` execution and `--smoke <target>`
 //! dispatch.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use audio::{AudioOutput, AudioRouter};
@@ -39,6 +40,10 @@ use search::MemSearchIndex;
 use ui_screen_tv::TvScreenHost;
 use userstate::MemUserState;
 use vault::MemVault;
+
+mod live;
+
+pub use live::{run_smoke, start_live_server, AppError, SmokeReport};
 
 /// Hardware smoke-test targets selectable via `--smoke <target>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,10 +87,15 @@ impl SmokeTarget {
 }
 
 /// Top-level execution mode parsed from CLI flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppMode {
     /// Offline simulator mode using `display-sim`, `provider-mock`, and in-memory stores.
     Sim,
+    /// Live runtime mode binding the WebSocket transport and persisting under `data_dir`.
+    Live {
+        bind_addr: String,
+        data_dir: PathBuf,
+    },
     /// Targeted hardware smoke check.
     Smoke(SmokeTarget),
 }
@@ -94,13 +104,28 @@ pub enum AppMode {
 ///
 /// Supported invocations:
 /// - `--sim`
+/// - `--live <bind_addr> <data_dir>`
 /// - `--smoke <audio-hdmi|audio-jack|display-hdmi|compositor|hal-cec|hal-input|hal-wifi>`
 pub fn parse_args(args: &[&str]) -> Result<AppMode, String> {
     match args {
         ["--sim"] => Ok(AppMode::Sim),
+        ["--live", bind_addr, data_dir] => {
+            if bind_addr.trim().is_empty() {
+                return Err("bind_addr after --live must not be empty".to_owned());
+            }
+            if data_dir.trim().is_empty() {
+                return Err("data_dir after --live must not be empty".to_owned());
+            }
+            Ok(AppMode::Live {
+                bind_addr: (*bind_addr).to_owned(),
+                data_dir: PathBuf::from(data_dir),
+            })
+        }
+        ["--live"] => Err("missing bind_addr and data_dir after --live".to_owned()),
+        ["--live", _] => Err("missing data_dir after --live <bind_addr>".to_owned()),
         ["--smoke", target] => SmokeTarget::parse(target).map(AppMode::Smoke),
         ["--smoke"] => Err("missing target after --smoke".to_owned()),
-        [] => Err("expected --sim or --smoke <target>".to_owned()),
+        [] => Err("expected --sim, --live <bind_addr> <data_dir>, or --smoke <target>".to_owned()),
         [flag, ..] => Err(format!("invalid CLI arguments starting with {flag}")),
     }
 }

@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use app::{build_sim_app, parse_args, AppMode};
+use app::{build_sim_app, parse_args, run_smoke, start_live_server, AppMode};
 use display::DisplayOutput;
 use ui_screen_tv::TvScreen;
 
@@ -13,7 +13,7 @@ fn main() -> ExitCode {
         Err(err) => {
             eprintln!("error: {err}");
             eprintln!(
-                "usage: app --sim | --smoke <audio-hdmi|audio-jack|display-hdmi|compositor|hal-cec|hal-input|hal-wifi>"
+                "usage: app --sim | --live <bind_addr> <data_dir> | --smoke <audio-hdmi|audio-jack|display-hdmi|compositor|hal-cec|hal-input|hal-wifi>"
             );
             return ExitCode::from(2);
         }
@@ -34,9 +34,34 @@ fn main() -> ExitCode {
             sim.shutdown();
             ExitCode::SUCCESS
         }
-        AppMode::Smoke(target) => {
-            println!("smoke target selected: {}", target.as_str());
-            ExitCode::SUCCESS
-        }
+        AppMode::Live {
+            bind_addr,
+            data_dir,
+        } => match start_live_server(&bind_addr, &data_dir) {
+            Ok(_server) => {
+                let addr = _server
+                    .local_addr()
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|_| bind_addr.clone());
+                println!("live server listening on {addr} (data_dir={})", data_dir.display());
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+            Err(err) => {
+                eprintln!("live startup failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        AppMode::Smoke(target) => match run_smoke(target) {
+            Ok(report) => {
+                println!("smoke {}: ok ({})", report.target.as_str(), report.detail);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("smoke {}: failed ({err})", target.as_str());
+                ExitCode::FAILURE
+            }
+        },
     }
 }
