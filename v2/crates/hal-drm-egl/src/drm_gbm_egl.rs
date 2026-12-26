@@ -27,6 +27,15 @@ pub trait DrmGbmEglApi: Send + Sync {
     fn init_egl(&self, gbm_device: u64) -> Result<u64, DrmError>;
     fn page_flip(&self, egl_handle: u64, width: u32, height: u32) -> Result<(), DrmError>;
     fn get_proc_address(&self, symbol: &str) -> *const c_void;
+
+    /// Releases a DRM file descriptor previously returned by [`Self::open_drm`].
+    fn close_drm(&self, _drm_fd: u64) {}
+
+    /// Releases a GBM device handle previously returned by [`Self::create_gbm_device`].
+    fn destroy_gbm_device(&self, _gbm_device: u64) {}
+
+    /// Terminates an EGL display handle previously returned by [`Self::init_egl`].
+    fn terminate_egl(&self, _egl_handle: u64) {}
 }
 
 /// Builds a [`GlProcResolver`] closure backed by the given [`DrmGbmEglApi`].
@@ -93,13 +102,26 @@ impl PageFlipTracker {
 /// [`DrmDisplayBackend`] driving an injectable [`DrmGbmEglApi`] with epoch tracking.
 pub struct DrmGbmEglBackend {
     api: Arc<dyn DrmGbmEglApi>,
+    drm_fd: u64,
+    gbm_device: u64,
     egl_handle: u64,
     tracker: PageFlipTracker,
     dimensions: Mutex<(u32, u32)>,
 }
 
+impl Drop for DrmGbmEglBackend {
+    fn drop(&mut self) {
+        self.api.terminate_egl(self.egl_handle);
+        self.api.destroy_gbm_device(self.gbm_device);
+        self.api.close_drm(self.drm_fd);
+    }
+}
+
 impl DrmGbmEglBackend {
     /// Initializes DRM, GBM, and EGL through `api` in order, starting at epoch 1.
+    ///
+    /// On failure at any step, all previously acquired handles are released in
+    /// reverse acquisition order before returning the error.
     pub fn new(
         api: Arc<dyn DrmGbmEglApi>,
         card_path: impl Into<String>,
@@ -107,10 +129,25 @@ impl DrmGbmEglBackend {
         height: u32,
     ) -> Result<Self, DrmError> {
         let drm_fd = api.open_drm(&card_path.into())?;
-        let gbm_device = api.create_gbm_device(drm_fd)?;
-        let egl_handle = api.init_egl(gbm_device)?;
+        let gbm_device = match api.create_gbm_device(drm_fd) {
+            Ok(dev) => dev,
+            Err(err) => {
+                api.close_drm(drm_fd);
+                return Err(err);
+            }
+        };
+        let egl_handle = match api.init_egl(gbm_device) {
+            Ok(handle) => handle,
+            Err(err) => {
+                api.destroy_gbm_device(gbm_device);
+                api.close_drm(drm_fd);
+                return Err(err);
+            }
+        };
         Ok(Self {
             api,
+            drm_fd,
+            gbm_device,
             egl_handle,
             tracker: PageFlipTracker::new(1),
             dimensions: Mutex::new((width, height)),
@@ -242,6 +279,11 @@ mod dynload {
 
 /// Runtime `dlopen`-backed [`DrmGbmEglApi`] loading `libdrm.so.2`, `libgbm.so.1`,
 /// and `libEGL.so.1` with zero link-time dependencies.
+///
+/// Note: in slice `R6a`, [`DrmGbmEglApi::page_flip`] returns
+/// [`DrmError::Unsupported`] because EGL surface creation and binding
+/// (`eglCreateWindowSurface` / `eglSwapBuffers` / `drmModePageFlip`) land in
+/// slice `R6b`.
 #[derive(Debug)]
 pub struct RuntimeDrmGbmEglApi {
     #[cfg(unix)]
@@ -251,9 +293,13 @@ pub struct RuntimeDrmGbmEglApi {
     #[cfg(unix)]
     _drm: dynload::SharedLib,
     #[cfg(unix)]
+    gbm_destroy_device: *const c_void,
+    #[cfg(unix)]
     egl_get_display: *const c_void,
     #[cfg(unix)]
     egl_initialize: *const c_void,
+    #[cfg(unix)]
+    egl_terminate: *const c_void,
     #[cfg(unix)]
     egl_get_proc_address: *const c_void,
 }
@@ -277,15 +323,19 @@ impl RuntimeDrmGbmEglApi {
                 .map_err(|msg| DrmError::InvalidGeometry(format!("{LIBGBM_SONAME}: {msg}")))?;
             let egl = dynload::SharedLib::open(LIBEGL_SONAME)
                 .map_err(|msg| DrmError::InvalidGeometry(format!("{LIBEGL_SONAME}: {msg}")))?;
+            let gbm_destroy_device = gbm.symbol("gbm_device_destroy");
             let egl_get_display = egl.symbol("eglGetDisplay");
             let egl_initialize = egl.symbol("eglInitialize");
+            let egl_terminate = egl.symbol("eglTerminate");
             let egl_get_proc_address = egl.symbol("eglGetProcAddress");
             Ok(Self {
                 _egl: egl,
                 gbm,
                 _drm: drm,
+                gbm_destroy_device,
                 egl_get_display,
                 egl_initialize,
+                egl_terminate,
                 egl_get_proc_address,
             })
         }
@@ -355,6 +405,7 @@ impl DrmGbmEglApi for RuntimeDrmGbmEglApi {
             }
             let (mut major, mut minor): (c_int, c_int) = (0, 0);
             if unsafe { initialize(display, &mut major, &mut minor) } == 0 {
+                self.terminate_egl(display as usize as u64);
                 return Err(DrmError::InvalidGeometry("eglInitialize returned EGL_FALSE".into()));
             }
             Ok(display as usize as u64)
@@ -372,8 +423,8 @@ impl DrmGbmEglApi for RuntimeDrmGbmEglApi {
                 "invalid page_flip args: handle={egl_handle} {width}x{height}"
             )));
         }
-        Err(DrmError::InvalidGeometry(
-            "no active EGL surface bound for page_flip".into(),
+        Err(DrmError::Unsupported(
+            "RuntimeDrmGbmEglApi::page_flip requires an active bound EGL surface (created in slice R6b)".into(),
         ))
     }
 
@@ -395,6 +446,61 @@ impl DrmGbmEglApi for RuntimeDrmGbmEglApi {
         {
             let _ = symbol;
             std::ptr::null()
+        }
+    }
+
+    fn close_drm(&self, drm_fd: u64) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::FromRawFd;
+            if drm_fd > 0 && drm_fd <= i32::MAX as u64 {
+                // SAFETY: `drm_fd` was returned by `open_drm` via `into_raw_fd()`
+                // and is released exactly once.
+                unsafe {
+                    let _ = std::fs::File::from_raw_fd(drm_fd as std::ffi::c_int);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = drm_fd;
+        }
+    }
+
+    fn destroy_gbm_device(&self, gbm_device: u64) {
+        #[cfg(unix)]
+        {
+            if gbm_device == 0 || self.gbm_destroy_device.is_null() {
+                return;
+            }
+            type GbmDestroyFn = unsafe extern "C" fn(*mut c_void);
+            // SAFETY: resolved from `libgbm.so.1` matching `gbm_device_destroy` ABI.
+            let destroy: GbmDestroyFn = unsafe { std::mem::transmute(self.gbm_destroy_device) };
+            unsafe { destroy(gbm_device as usize as *mut c_void) };
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = gbm_device;
+        }
+    }
+
+    fn terminate_egl(&self, egl_handle: u64) {
+        #[cfg(unix)]
+        {
+            use std::ffi::c_int;
+            if egl_handle == 0 || self.egl_terminate.is_null() {
+                return;
+            }
+            type TerminateFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+            // SAFETY: resolved from `libEGL.so.1` matching `eglTerminate` ABI.
+            let terminate: TerminateFn = unsafe { std::mem::transmute(self.egl_terminate) };
+            unsafe {
+                let _ = terminate(egl_handle as usize as *mut c_void);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = egl_handle;
         }
     }
 }
