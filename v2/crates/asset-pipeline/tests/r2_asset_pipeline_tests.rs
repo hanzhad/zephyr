@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use asset_pipeline::{AssetFetcher, SharedAssetPipeline, PREFETCH_WORKERS};
 use blob_cache::MemBlobCache;
 use bytes::Bytes;
-use contracts::{
-    AssetControlPort, AssetId, AssetLookupPort, AssetManifestSink, AssetPixelReadPort,
-    AssetPrefetchReq, AssetVariant, AssetWritePort, DataError,
+use contracts::common::{AssetId, AssetVariant};
+use contracts::data::{
+    AssetControlPort, AssetLookupPort, AssetManifestSink, AssetPixelReadPort, AssetPrefetchReq,
+    AssetWritePort, DataError,
 };
 use imgdec::{DecodedImage, ImageDecodeError, ImageDecoderPort};
 

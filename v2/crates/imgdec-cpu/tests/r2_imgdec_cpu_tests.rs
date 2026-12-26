@@ -7,7 +7,7 @@
 
 use std::io::Cursor;
 
-use contracts::AssetVariant;
+use contracts::common::AssetVariant;
 use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use imgdec::{DecodedImage, ImageDecodeError, ImageDecoderPort};
 use imgdec_cpu::{
