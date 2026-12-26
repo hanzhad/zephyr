@@ -492,7 +492,16 @@ fn run_event_pump(
         let Some(gen) = current_gen else {
             continue;
         };
-        if event.reply_userdata != gen.0 {
+        if event.reply_userdata == 0 {
+            if gen.0 == 0
+                || !matches!(
+                    event.event_id,
+                    MPV_EVENT_FILE_LOADED | MPV_EVENT_END_FILE | MPV_EVENT_PROPERTY_CHANGE
+                )
+            {
+                continue;
+            }
+        } else if event.reply_userdata != gen.0 {
             continue;
         }
 
