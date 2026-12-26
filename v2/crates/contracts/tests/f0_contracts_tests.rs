@@ -48,9 +48,9 @@ fn asset_ports_are_sync_send_sync_and_object_safe() {
     assert_send_sync_obj::<dyn AssetManifestSink>();
 
     let _register_fn: fn(&dyn AssetManifestSink, &AssetId, AssetVariant, &str) =
-        AssetManifestSink::register_url;
+        |sink, id, variant, url| AssetManifestSink::register_url(sink, id, variant, url);
     let _prefetch_fn: fn(&dyn AssetControlPort, &[AssetPrefetchReq]) -> Result<(), DataError> =
-        AssetControlPort::prefetch_assets;
+        |port, reqs| AssetControlPort::prefetch_assets(port, reqs);
 
     let decoded_slot: Option<DecodedRgba> = None;
     assert!(decoded_slot.is_none());

@@ -83,7 +83,7 @@ fn video_render_bridge_target_and_resolver_exist() {
     assert_send_sync_obj::<dyn VideoRenderBridge>();
 
     let _render_fn: fn(&dyn VideoRenderBridge, VideoRenderTarget) -> Result<bool, SurfaceError> =
-        VideoRenderBridge::render_video;
+        |bridge, target| VideoRenderBridge::render_video(bridge, target);
 
     let _check_target = |target: VideoRenderTarget| match target {
         VideoRenderTarget::GlFbo { .. } => true,
