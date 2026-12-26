@@ -185,6 +185,9 @@ version = "0.1.0"
 [[package]]
 name = "display"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+]
 
 [[package]]
 name = "display-hdmi"
