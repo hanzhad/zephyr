@@ -1265,6 +1265,10 @@ dependencies = [
 [[package]]
 name = "userstate"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "ct-kernel-data",
+]
 
 [[package]]
 name = "userstate-sqlite"
