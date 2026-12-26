@@ -20,6 +20,9 @@ pub const MPV_EVENT_LOG_MESSAGE: c_int = 2;
 /// Minimum log level requested from `libmpv` so stream/auth lines are observed and redacted.
 pub const MPV_LOG_LEVEL_INFO: &str = "info";
 
+/// Maximum number of redacted log lines retained in memory by [`LibMpvDriver`].
+pub const MAX_REDACTED_LOGS: usize = 256;
+
 /// Pi 3B+ safe initialization options applied before `mpv_initialize`.
 pub const PI_INIT_OPTIONS: &[(&str, &str)] = &[
     ("demuxer-max-bytes", "33554432"),
@@ -228,30 +231,42 @@ impl LibMpvDriver {
         Ok(driver)
     }
 
-    /// Polls one event from `libmpv`, redacting and recording `MPV_EVENT_LOG_MESSAGE` text.
+    /// Polls events from `libmpv`, draining non-log events until a `MPV_EVENT_LOG_MESSAGE`
+    /// is found or the queue is empty (`null` pointer or `MPV_EVENT_NONE`).
     pub fn poll_event(&mut self, timeout_sec: f64) -> Option<String> {
-        // SAFETY: `self.ctx` is a live handle owned by `self`.
-        let ev_ptr = unsafe { (self.api.wait_event)(self.ctx, timeout_sec) };
-        if ev_ptr.is_null() {
-            return None;
-        }
-        // SAFETY: `ev_ptr` points to a valid `MpvEvent` owned by libmpv until the next call.
-        let event = unsafe { *ev_ptr };
-        if event.event_id != MPV_EVENT_LOG_MESSAGE || event.data.is_null() {
-            return None;
-        }
+        let mut next_timeout = timeout_sec;
+        loop {
+            // SAFETY: `self.ctx` is a live handle owned by `self`.
+            let ev_ptr = unsafe { (self.api.wait_event)(self.ctx, next_timeout) };
+            next_timeout = 0.0;
+            if ev_ptr.is_null() {
+                return None;
+            }
+            // SAFETY: `ev_ptr` points to a valid `MpvEvent` owned by libmpv until the next call.
+            let event = unsafe { *ev_ptr };
+            if event.event_id == MPV_EVENT_NONE {
+                return None;
+            }
+            if event.event_id != MPV_EVENT_LOG_MESSAGE || event.data.is_null() {
+                continue;
+            }
 
-        // SAFETY: When `event_id == MPV_EVENT_LOG_MESSAGE`, `data` points to `MpvEventLogMessage`.
-        let msg = unsafe { &*(event.data.cast::<MpvEventLogMessage>()) };
-        if msg.text.is_null() {
-            return None;
-        }
+            // SAFETY: When `event_id == MPV_EVENT_LOG_MESSAGE`, `data` points to `MpvEventLogMessage`.
+            let msg = unsafe { &*(event.data.cast::<MpvEventLogMessage>()) };
+            if msg.text.is_null() {
+                continue;
+            }
 
-        // SAFETY: `msg.text` is a NUL-terminated C string valid for the duration of this event.
-        let raw_text = unsafe { CStr::from_ptr(msg.text) }.to_string_lossy();
-        let redacted = redact_mpv_log_line(&raw_text);
-        self.redacted_logs.push(redacted.clone());
-        Some(redacted)
+            // SAFETY: `msg.text` is a NUL-terminated C string valid for the duration of this event.
+            let raw_text = unsafe { CStr::from_ptr(msg.text) }.to_string_lossy();
+            let redacted = redact_mpv_log_line(&raw_text);
+            if self.redacted_logs.len() >= MAX_REDACTED_LOGS {
+                let overflow = self.redacted_logs.len() + 1 - MAX_REDACTED_LOGS;
+                self.redacted_logs.drain(..overflow);
+            }
+            self.redacted_logs.push(redacted.clone());
+            return Some(redacted);
+        }
     }
 
     /// Returns all redacted log lines observed via [`Self::poll_event`].
