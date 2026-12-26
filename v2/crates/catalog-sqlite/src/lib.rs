@@ -43,7 +43,6 @@ const MIGRATIONS: &[Migration] = &[Migration {
     ",
 }];
 
-const KEY_SEP: char = '\x1f';
 type ScopeKey = (String, String);
 type EpgKey = (String, u64, u64);
 
@@ -84,7 +83,7 @@ impl SqliteCatalogStore {
             .search(query, limit)
             .into_iter()
             .map(|mut hit| {
-                if let Some((_, item_id)) = hit.id.rsplit_once(KEY_SEP) {
+                if let Some((_, _, item_id)) = decode_composite_key(&hit.id) {
                     hit.id = item_id.to_owned();
                 }
                 hit
@@ -328,7 +327,30 @@ impl CatalogReadPort for SqliteCatalogStore {
 }
 
 fn composite_key(provider: &str, scope: &str, item_id: &str) -> String {
-    format!("{provider}{KEY_SEP}{scope}{KEY_SEP}{item_id}")
+    format!(
+        "{}:{}:{}:{provider}{scope}{item_id}",
+        provider.len(),
+        scope.len(),
+        item_id.len(),
+    )
+}
+
+fn decode_composite_key(key: &str) -> Option<(&str, &str, &str)> {
+    let (p_len, rest) = key.split_once(':')?;
+    let (s_len, rest) = rest.split_once(':')?;
+    let (i_len, payload) = rest.split_once(':')?;
+    let p_len: usize = p_len.parse().ok()?;
+    let s_len: usize = s_len.parse().ok()?;
+    let i_len: usize = i_len.parse().ok()?;
+    let ps_len = p_len.checked_add(s_len)?;
+    let total_len = ps_len.checked_add(i_len)?;
+    if payload.len() != total_len {
+        return None;
+    }
+    let provider = payload.get(..p_len)?;
+    let scope = payload.get(p_len..ps_len)?;
+    let item_id = payload.get(ps_len..total_len)?;
+    Some((provider, scope, item_id))
 }
 
 fn next_revision(current: u64) -> Result<u64, DataError> {
@@ -391,4 +413,77 @@ fn map_sqlite_err(err: SqliteError) -> DataError {
 
 fn storage_err(message: impl Into<String>) -> DataError {
     DataError::Storage { message: message.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::provider::{DrmScheme, MediaKind};
+
+    fn make_item(provider: &ProviderId, id: &str, title: &str) -> MediaItem {
+        MediaItem {
+            id: id.to_owned(),
+            provider: provider.clone(),
+            kind: MediaKind::LiveChannel,
+            title: title.to_owned(),
+            category: None,
+            poster_asset: None,
+            duration_sec: None,
+            drm_scheme: DrmScheme::None,
+        }
+    }
+
+    fn make_freshness() -> FreshnessMeta {
+        FreshnessMeta { fetched_at_epoch_sec: 1_700_000_000, ttl_sec: 300, etag: None }
+    }
+
+    #[test]
+    fn composite_key_handles_unit_separator_without_truncation_or_collision() {
+        let store = SqliteCatalogStore::open_in_memory().expect("open_in_memory");
+        let item_with_sep = "a\x1fb";
+        let p1 = ProviderId("a".to_owned());
+        let p2 = ProviderId("a\x1fb".to_owned());
+
+        store
+            .commit_catalog_batch(
+                &p1,
+                "b\x1fc",
+                vec![
+                    make_item(&p1, "d", "Collision Alpha"),
+                    make_item(&p1, item_with_sep, "Unique Delimited Marker"),
+                ],
+                make_freshness(),
+            )
+            .expect("commit tuple 1");
+        store
+            .commit_catalog_batch(
+                &p2,
+                "c",
+                vec![make_item(&p2, "d", "Collision Beta")],
+                make_freshness(),
+            )
+            .expect("commit tuple 2");
+
+        let hits = store.search("Unique Delimited Marker", 10).expect("search marker");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, item_with_sep);
+
+        let both_before = store.search("Collision", 10).expect("search both before tombstone");
+        assert_eq!(both_before.len(), 2);
+
+        store
+            .commit_catalog_batch(&p1, "b\x1fc", Vec::new(), make_freshness())
+            .expect("tombstone tuple 1");
+
+        let remaining = store.search("Collision", 10).expect("search after tombstone");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "d");
+        assert_eq!(remaining[0].title, "Collision Beta");
+
+        let k1 = composite_key("a", "b\x1fc", "d");
+        let k2 = composite_key("a\x1fb", "c", "d");
+        assert_ne!(k1, k2);
+        assert_eq!(decode_composite_key(&k1), Some(("a", "b\x1fc", "d")));
+        assert_eq!(decode_composite_key(&k2), Some(("a\x1fb", "c", "d")));
+    }
 }
