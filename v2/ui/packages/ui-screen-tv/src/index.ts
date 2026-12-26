@@ -523,12 +523,18 @@ export function submitFrameWithContextReset(input: SubmitWithContextResetInput):
       const r = input.uploadTexture(epoch, { GlyphAtlas: page.index }, page.width, page.height, "Alpha8", page.pixels);
       resetEpoch = extractContextResetEpoch(r);
       if (resetEpoch !== null) break;
+      if (!r.ok) {
+        throw new Error(`uploadTexture failed: ${JSON.stringify(r.error)}`);
+      }
     }
     if (resetEpoch === null) {
       for (const hit of hits.values()) {
         const r = input.uploadTexture(epoch, { Asset: { id: hit.id, variant: hit.variant as "Poster" } }, hit.data.width, hit.data.height, "Rgba8", hit.data.pixels);
         resetEpoch = extractContextResetEpoch(r);
         if (resetEpoch !== null) break;
+        if (!r.ok) {
+          throw new Error(`uploadTexture failed: ${JSON.stringify(r.error)}`);
+        }
       }
     }
     if (resetEpoch !== null) {
