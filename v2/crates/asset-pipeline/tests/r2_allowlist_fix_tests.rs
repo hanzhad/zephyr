@@ -141,3 +141,29 @@ fn prefetch_blocks_malformed_ports_and_brackets() {
         );
     }
 }
+
+#[test]
+fn prefetch_blocks_backslash_whitespace_and_control_chars() {
+    let pipeline = make_pipeline(vec!["allowed.com"]);
+    for bad in [
+        "https://evil.com\\@allowed.com/a.png",
+        "https://allowed.com\\path/a.png",
+        "https://evil.com\\foo@allowed.com/a.png",
+        "https://allowed.com /a.png",
+        "https:// allowed.com/a.png",
+        "https://evil.com\t@allowed.com/a.png",
+        "https://allowed.com/a b.png",
+        "https://allowed.com/\na.png",
+        "https://allowed.com/\ra.png",
+        "https://allowed.com\u{0000}/a.png",
+        "https://allowed.com\u{001f}/a.png",
+        "https://allowed.com\u{007f}/a.png",
+        "https://evil.com\u{0001}@allowed.com/a.png",
+    ] {
+        let res = pipeline.prefetch_assets(&[req(bad)]);
+        assert!(
+            matches!(res, Err(DataError::AllowlistBlocked { .. })),
+            "expected AllowlistBlocked for {bad:?}, got {res:?}"
+        );
+    }
+}

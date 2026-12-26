@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use asset_pipeline::{AssetFetcher, SharedAssetPipeline, PREFETCH_WORKERS};
 use blob_cache::MemBlobCache;
@@ -273,19 +273,18 @@ fn prefetch_assets_enqueues_non_blocking_on_bounded_4_worker_pool() {
         },
     ];
 
-    let start = Instant::now();
     pipeline
         .prefetch_assets(&reqs)
         .expect("allowed prefetch enqueue must succeed");
     assert!(
-        start.elapsed() < Duration::from_millis(500),
-        "prefetch_assets must return immediately without blocking on worker fetch"
+        fetched.lock().unwrap().len() < reqs.len(),
+        "prefetch_assets must return before gated worker fetch completes"
     );
 
     // Release the worker barrier and wait for both assets to warm L1 + L2.
     gate.wait();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    let mut warmed = false;
+    for _ in 0..500 {
         let a = pipeline
             .read_decoded_rgba(&AssetId("item-1".to_string()), AssetVariant::Poster)
             .expect("read item-1");
@@ -293,14 +292,12 @@ fn prefetch_assets_enqueues_non_blocking_on_bounded_4_worker_pool() {
             .read_decoded_rgba(&AssetId("item-2".to_string()), AssetVariant::Poster)
             .expect("read item-2");
         if a.is_some() && b.is_some() {
+            warmed = true;
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for background prefetch workers"
-        );
         thread::sleep(Duration::from_millis(10));
     }
+    assert!(warmed, "timed out waiting for background prefetch workers");
 
     assert_eq!(fetched.lock().unwrap().len(), 2);
 }
