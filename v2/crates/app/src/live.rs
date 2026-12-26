@@ -19,7 +19,8 @@ use crate::SmokeTarget;
 const DEFAULT_DRM_CARD: &str = "/dev/dri/card0";
 const DEFAULT_DRM_SYSFS: &str = "/sys/class/drm";
 const DEFAULT_EVDEV_DEVICE: &str = "/dev/input/event0";
-const DEFAULT_ALSA_HDMI: &str = "hw:vc4hdmi0";
+/// Candidate ALSA HDMI devices tried in order (Pi 3B+ first, then Pi 4).
+pub const ALSA_HDMI_CANDIDATES: &[&str] = &["hw:vc4hdmi", "hw:vc4hdmi0"];
 const DEFAULT_ALSA_JACK: &str = "hw:Headphones";
 #[cfg(target_os = "linux")]
 const DEFAULT_MPV_IPC: &str = "/tmp/zephyr-mpv.sock";
@@ -62,7 +63,7 @@ pub struct SmokeReport {
 /// Missing hardware devices return structured [`AppError`] values without panicking.
 pub fn run_smoke(target: SmokeTarget) -> Result<SmokeReport, AppError> {
     match target {
-        SmokeTarget::AudioHdmi => run_audio_smoke(target, DEFAULT_ALSA_HDMI),
+        SmokeTarget::AudioHdmi => run_audio_smoke_candidates(target, ALSA_HDMI_CANDIDATES),
         SmokeTarget::AudioJack => run_audio_smoke(target, DEFAULT_ALSA_JACK),
         SmokeTarget::DisplayHdmi => run_display_smoke(target),
         SmokeTarget::Compositor => run_compositor_smoke(target),
@@ -81,6 +82,32 @@ pub fn start_live_server(bind_addr: &str, data_dir: &Path) -> Result<WsServer, A
     WsServer::bind(bind_addr).map_err(|err| AppError::Backend {
         target: "live",
         reason: format!("failed to bind websocket server on {bind_addr}: {err}"),
+    })
+}
+
+/// Runs audio smoke checks against `candidates` in order, returning the first success.
+///
+/// Returns [`AppError::Backend`] when `candidates` is empty or every candidate fails.
+pub fn run_audio_smoke_candidates(
+    target: SmokeTarget,
+    candidates: &[&str],
+) -> Result<SmokeReport, AppError> {
+    if candidates.is_empty() {
+        return Err(AppError::Backend {
+            target: target.as_str(),
+            reason: "no ALSA candidate devices provided".to_owned(),
+        });
+    }
+    let mut failures = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        match run_audio_smoke(target, candidate) {
+            Ok(report) => return Ok(report),
+            Err(err) => failures.push(err.to_string()),
+        }
+    }
+    Err(AppError::Backend {
+        target: target.as_str(),
+        reason: failures.join("; "),
     })
 }
 
