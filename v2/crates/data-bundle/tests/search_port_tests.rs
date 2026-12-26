@@ -13,7 +13,7 @@ use contracts::data::{
 };
 use contracts::provider::{DrmScheme, EpgEntry, MediaItem, MediaKind, ProviderId};
 use data_bundle::DataBundle;
-use search::{MemSearchIndex, SearchHit};
+use search::SearchHit;
 use userstate::MemUserState;
 use vault::MemVault;
 
@@ -153,7 +153,6 @@ fn data_bundle_search_returns_result_ok_with_matching_hits() {
         MemUserState::new(),
         MemVault::new(),
         EmptyAssets::default(),
-        MemSearchIndex::new(),
         [ALLOWED_SCOPE.to_owned()],
     );
     let provider = ProviderId(ALLOWED_SCOPE.to_owned());
@@ -186,7 +185,6 @@ fn data_bundle_search_propagates_err_from_failing_catalog_spy() {
         NoopUserState,
         MemVault::new(),
         EmptyAssets::default(),
-        MemSearchIndex::new(),
         [ALLOWED_SCOPE.to_owned()],
     );
 

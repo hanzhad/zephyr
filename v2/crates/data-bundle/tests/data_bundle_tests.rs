@@ -13,7 +13,6 @@ use contracts::data::{
 use contracts::provider::{DrmScheme, EpgEntry, MediaItem, MediaKind, ProviderId};
 use data_bundle::DataBundle;
 use imgdec::StubImageDecoder;
-use search::MemSearchIndex;
 use userstate::MemUserState;
 use vault::MemVault;
 
@@ -244,7 +243,6 @@ fn make_mem_bundle(
         MemUserState::new(),
         MemVault::new(),
         PipelineAssetAdapter::new(64 * 1024, 4, 4),
-        MemSearchIndex::new(),
         allowed_scopes.iter().map(|s| (*s).to_owned()),
     )
 }
@@ -390,7 +388,6 @@ fn vault_locked_error_propagates_cleanly() {
         MemUserState::new(),
         SharedVault::new(Arc::clone(&vault)),
         InMemoryAssetMap::default(),
-        MemSearchIndex::new(),
         [ALLOWED_SCOPE_A.to_owned()],
     );
 
@@ -421,7 +418,6 @@ fn asset_lookup_decodes_seeded_blob_and_isolates_variants() {
         MemUserState::new(),
         MemVault::new(),
         assets,
-        MemSearchIndex::new(),
         [ALLOWED_SCOPE_A.to_owned()],
     );
 
@@ -459,7 +455,6 @@ fn storage_errors_propagate_cleanly_from_injected_ports() {
         },
         MemVault::new(),
         InMemoryAssetMap::default(),
-        MemSearchIndex::new(),
         [ALLOWED_SCOPE_A.to_owned()],
     );
 

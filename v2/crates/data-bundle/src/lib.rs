@@ -1,5 +1,6 @@
-﻿//! Data-plane composition bundle wiring catalog, user state, secret vault,
-//! asset lookup, and Unicode search with allowlist-guarded secret access.
+//! Data-plane composition bundle wiring catalog, user state, secret vault,
+//! and asset lookup with allowlist-guarded secret access; search delegates
+//! to [`catalog::CatalogSearchPort`].
 
 use std::collections::HashSet;
 
@@ -11,7 +12,7 @@ use contracts::data::{
     ScopedSecretVault, SecretValue, UserStatePort, WatchProgress,
 };
 use contracts::provider::{EpgEntry, MediaItem, ProviderId};
-use search::{MemSearchIndex, SearchHit};
+use search::SearchHit;
 
 /// Composed data-plane facade implementing catalog, user-state, vault, asset,
 /// and search operations over injected ports.
@@ -30,14 +31,13 @@ where
     V: ScopedSecretVault,
     A: AssetLookupPort,
 {
-    /// Creates a new [`DataBundle`] from injected data-plane ports, a search index,
-    /// and the set of vault scopes permitted for secret operations.
+    /// Creates a new [`DataBundle`] from injected data-plane ports and the set
+    /// of vault scopes permitted for secret operations.
     pub fn new(
         catalog: C,
         user_state: U,
         vault: V,
         assets: A,
-        _search: MemSearchIndex,
         allowed_scopes: impl IntoIterator<Item = String>,
     ) -> Self {
         Self {

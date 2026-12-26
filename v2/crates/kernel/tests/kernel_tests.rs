@@ -38,7 +38,6 @@ use kernel_transport_ws::{encode_command_frame, FrameError, MAX_FRAME_BYTES};
 use os_runtime::OsRuntime;
 use player_mpv::{FakeMpvDriver, MpvPlayer};
 use provider_registry::ProviderRegistry;
-use search::MemSearchIndex;
 use userstate::MemUserState;
 use vault::MemVault;
 
@@ -244,7 +243,6 @@ fn build_test_kernel() -> (TestKernel, FakeDevicePorts, EventBus) {
         MemUserState::new(),
         MemVault::new(),
         EmptyAssetLookup,
-        MemSearchIndex::new(),
         vec!["provider-alpha".to_owned()],
     );
 
