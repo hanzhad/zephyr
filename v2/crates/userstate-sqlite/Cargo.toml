@@ -3,3 +3,11 @@ name = "userstate-sqlite"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+contracts = { path = "../contracts" }
+sqlite-core = { path = "../sqlite-core" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+ct-kernel-data = { path = "../ct-kernel-data" }
