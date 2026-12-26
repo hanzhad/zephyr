@@ -204,17 +204,16 @@ impl AlsaPcmSink for AplaySink {
     }
 
     fn drain(&self, device_name: &str) -> Result<(), AudioError> {
-        use std::io::Write;
-
-        let mut slot = self.lock_child();
-        let child = slot.as_mut().ok_or_else(|| AudioError::StreamFailed {
-            reason: format!("PCM device {device_name} is not open"),
-        })?;
-        let stdin = child.stdin.as_mut().ok_or_else(|| AudioError::StreamFailed {
-            reason: format!("PCM device {device_name} stdin is unavailable"),
-        })?;
-        stdin.flush().map_err(|err| AudioError::StreamFailed {
-            reason: format!("failed to drain aplay stdin: {err}"),
+        let slot = self.lock_child();
+        if slot.is_none() {
+            return Err(AudioError::StreamFailed {
+                reason: format!("PCM device {device_name} is not open"),
+            });
+        }
+        Err(AudioError::StreamFailed {
+            reason: format!(
+                "non-closing drain is unsupported for aplay pipe sink on {device_name}; call close() to flush and wait"
+            ),
         })
     }
 
@@ -276,5 +275,45 @@ impl AlsaPcmSink for AplaySink {
             device_id: DeviceId(device_name.to_owned()),
             reason: "ALSA aplay sink is only supported on Linux".to_owned(),
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn aplay_sink_drain_rejects_live_stream_instead_of_noop_flush() {
+        let child = Command::new("sh")
+            .args(["-c", "cat >/dev/null"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("stub process should spawn");
+
+        let sink = AplaySink {
+            child: Mutex::new(Some(child)),
+        };
+
+        let err = sink
+            .drain("test-dev")
+            .expect_err("non-closing drain on aplay pipe sink must not silently succeed");
+        assert!(
+            matches!(err, AudioError::StreamFailed { ref reason } if reason.contains("unsupported")),
+            "expected StreamFailed mentioning unsupported, got {err:?}"
+        );
+
+        sink.close("test-dev")
+            .expect("close should EOF-drain and reap stub process");
+
+        let closed_err = sink
+            .drain("test-dev")
+            .expect_err("drain on closed sink must fail");
+        assert!(
+            matches!(closed_err, AudioError::StreamFailed { ref reason } if reason.contains("not open")),
+            "expected StreamFailed mentioning not open, got {closed_err:?}"
+        );
     }
 }
