@@ -1576,6 +1576,10 @@ dependencies = [
 [[package]]
 name = "vault-ram"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "ct-kernel-data",
+]
 
 [[package]]
 name = "vcpkg"
