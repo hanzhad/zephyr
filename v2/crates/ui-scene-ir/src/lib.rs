@@ -1,5 +1,13 @@
 //! Framework-agnostic UI scene IR and canonical `DrawOp` lowering.
 
+pub mod font_atlas;
+pub mod style;
+
+pub use font_atlas::{AtlasPage, FontAtlas, FontError, GlyphEntry, ATLAS_PAGE_SIZE};
+pub use style::{
+    is_allowed_style_key, is_forbidden_blur_key, StyleError, StylePatch, STYLE_PATCH_ALLOWLIST,
+};
+
 use contracts::common::RectU32;
 use contracts::display::{ColorRgba, DrawOp, TextureKey, UiFrame, UvRect, ViewportSpec};
 
@@ -35,6 +43,14 @@ pub enum SceneNode {
         dst: RectU32,
         tint: ColorRgba,
     },
+    /// Text run lowered into per-glyph `DrawOp::TexturedQuad` via [`FontAtlas`].
+    Text {
+        text: String,
+        x: u32,
+        y: u32,
+        font_size: f32,
+        color: ColorRgba,
+    },
     /// Clipping region wrapping child nodes in balanced `PushClip` / `PopClip`.
     Clip {
         rect: RectU32,
@@ -43,9 +59,12 @@ pub enum SceneNode {
 }
 
 /// Lowers a `SceneNode` tree into a canonical `contracts::display::UiFrame`.
+///
+/// Any `SceneNode::Text` nodes encountered without a [`FontAtlas`] are skipped
+/// rather than emitting solid-rectangle placeholders.
 pub fn lower_to_frame(root: &SceneNode, frame_id: u64, viewport: ViewportSpec) -> UiFrame {
     let mut ops = Vec::new();
-    lower_node(root, &mut ops);
+    lower_node(root, None, &mut ops);
     UiFrame {
         frame_id,
         surface_epoch: viewport.surface_epoch,
@@ -60,11 +79,35 @@ pub fn lower_to_frame(root: &SceneNode, frame_id: u64, viewport: ViewportSpec) -
     }
 }
 
-fn lower_node(node: &SceneNode, ops: &mut Vec<DrawOp>) {
+/// Lowers a `SceneNode` tree into a canonical `UiFrame`, rasterizing
+/// `SceneNode::Text` nodes into per-glyph `DrawOp::TexturedQuad` ops via `atlas`.
+pub fn lower_to_frame_with_atlas(
+    root: &SceneNode,
+    frame_id: u64,
+    viewport: ViewportSpec,
+    atlas: &mut FontAtlas,
+) -> UiFrame {
+    let mut ops = Vec::new();
+    lower_node(root, Some(atlas), &mut ops);
+    UiFrame {
+        frame_id,
+        surface_epoch: viewport.surface_epoch,
+        viewport: RectU32 {
+            x: 0,
+            y: 0,
+            width: viewport.width,
+            height: viewport.height,
+        },
+        dirty_rects: Vec::new(),
+        ops,
+    }
+}
+
+fn lower_node(node: &SceneNode, mut atlas: Option<&mut FontAtlas>, ops: &mut Vec<DrawOp>) {
     match node {
         SceneNode::Group { children } => {
             for child in children {
-                lower_node(child, ops);
+                lower_node(child, atlas.as_deref_mut(), ops);
             }
         }
         SceneNode::Rect { dst, color, radius } => {
@@ -113,10 +156,21 @@ fn lower_node(node: &SceneNode, ops: &mut Vec<DrawOp>) {
                 tint: *tint,
             });
         }
+        SceneNode::Text {
+            text,
+            x,
+            y,
+            font_size,
+            color,
+        } => {
+            if let Some(atlas) = atlas.as_deref_mut() {
+                atlas.layout_text_ops(text, *x, *y, *font_size, *color, ops);
+            }
+        }
         SceneNode::Clip { rect, children } => {
             ops.push(DrawOp::PushClip { rect: *rect });
             for child in children {
-                lower_node(child, ops);
+                lower_node(child, atlas.as_deref_mut(), ops);
             }
             ops.push(DrawOp::PopClip);
         }
