@@ -186,9 +186,39 @@ fn check_rust_crates(crates_dir: &Path, violations: &mut Vec<Violation>) {
     }
 }
 
+const OS_BLOCK_CRATES: &[&str] = &[
+    "hal-alsa",
+    "hal-bluetooth",
+    "hal-drm-egl",
+    "hal-wifi",
+    "hal-cec",
+    "hal-input",
+    "audio",
+    "audio-hdmi",
+    "audio-jack",
+    "audio-bt",
+    "display",
+    "display-hdmi",
+    "display-sim",
+    "player-mpv",
+    "compositor",
+    "os-runtime",
+];
+
+const UI_BLOCK_CRATES: &[&str] = &["ui-scene-ir", "ui-screen-tv"];
+
 fn check_layer_dag_edge(from: &str, to: &str, rel_file: &str, violations: &mut Vec<Violation>) {
     // Explicitly allowed intra-block UI edge.
     if from == "ui-screen-tv" && to == "ui-scene-ir" {
+        return;
+    }
+    if OS_BLOCK_CRATES.contains(&from) && UI_BLOCK_CRATES.contains(&to) {
+        violations.push(Violation::new(
+            ViolationKind::LayerDag,
+            from,
+            rel_file,
+            format!("forbidden OS-block -> UI-block layer DAG edge '{from}' -> '{to}'"),
+        ));
         return;
     }
     let forbidden = match from {

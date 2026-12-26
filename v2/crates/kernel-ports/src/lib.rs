@@ -55,6 +55,54 @@ pub trait EventPublisher: Send + Sync {
     fn publish(&self, event: CoreEvent) -> Result<(), PortError>;
 }
 
+/// Specification for starting media playback on the OS media backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaySpec {
+    /// Monotonic playback generation fence.
+    pub gen: u64,
+    /// Resolved stream URL or local path.
+    pub url: String,
+    /// Optional initial seek position in seconds.
+    pub start_position_sec: Option<u64>,
+    /// Optional HTTP headers forwarded to the media engine.
+    pub headers: Vec<(String, String)>,
+}
+
+/// Lifecycle and status events emitted by the OS media backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MediaEvent {
+    /// Playback started or resumed for the given generation.
+    Started { gen: u64 },
+    /// Backend is buffering media data.
+    Buffering { gen: u64 },
+    /// Periodic position update in seconds.
+    Position { gen: u64, position_sec: u64 },
+    /// Playback paused for the given generation.
+    Paused { gen: u64 },
+    /// Stream reached end-of-file naturally.
+    Eof { gen: u64 },
+    /// Backend encountered a playback error.
+    Error { gen: u64, message: String },
+}
+
+/// Pure port for issuing fenced media playback commands to the OS runtime.
+pub trait OsCommandPort: Send + Sync {
+    /// Starts playback for `spec`.
+    fn play(&self, spec: PlaySpec) -> Result<(), PortError>;
+
+    /// Stops playback if the active generation matches `expected_gen`.
+    fn stop(&self, expected_gen: u64) -> Result<(), PortError>;
+
+    /// Pauses playback if the active generation matches `expected_gen`.
+    fn pause(&self, expected_gen: u64) -> Result<(), PortError>;
+
+    /// Resumes playback if the active generation matches `expected_gen`.
+    fn resume(&self, expected_gen: u64) -> Result<(), PortError>;
+
+    /// Seeks to `position_sec` if the active generation matches `expected_gen`.
+    fn seek(&self, expected_gen: u64, position_sec: u64) -> Result<(), PortError>;
+}
+
 /// Deterministic in-memory fakes for tests. Zero I/O.
 pub mod fake {
     use std::collections::VecDeque;

@@ -51,12 +51,7 @@ impl DisplayOutput for FakeDisplayOutput {
         self.state.lock().unwrap().viewport
     }
 
-    fn present_frame(
-        &self,
-        epoch: u64,
-        dirty_rects: &[RectU32],
-        interop: Option<&VideoInteropToken>,
-    ) -> Result<(), SurfaceError> {
+    fn present_frame(&self, epoch: u64, _mode: CompositorMode, dirty_rects: &[RectU32], interop: Option<&VideoInteropToken>) -> Result<(), SurfaceError> {
         self.state
             .lock()
             .unwrap()

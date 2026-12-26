@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use app::{build_sim_app, parse_args, run_smoke, AppMode, LiveRuntime};
-use display::DisplayOutput;
+use display::{CompositorMode, DisplayOutput};
 use hal_drm_egl::LinuxFbScanout;
 use ui_screen_tv::TvScreen;
 
@@ -28,7 +28,7 @@ fn main() -> ExitCode {
                 eprintln!("sim render failed: {err:?}");
                 return ExitCode::FAILURE;
             }
-            if let Err(err) = sim.display().present_frame(frame.surface_epoch, &[], None) {
+            if let Err(err) = sim.display().present_frame(frame.surface_epoch, CompositorMode::UiOnly, &[], None) {
                 eprintln!("sim present failed: {err:?}");
                 return ExitCode::FAILURE;
             }

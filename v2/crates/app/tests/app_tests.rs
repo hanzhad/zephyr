@@ -4,6 +4,7 @@
 //! injection, `display-sim`, `provider-mock`, and in-memory stores.
 //! Zero `#[ignore]` markers.
 
+use display::CompositorMode;
 use app::{build_sim_app, parse_args, AppMode, SmokeTarget};
 use contracts::common::KeyCode;
 use contracts::kernel::{AudioControlCmd, ClientCommand, CoreEvent};
@@ -101,7 +102,7 @@ fn sim_app_renders_non_blank_ui_frame_through_sim_display() {
     );
 
     display
-        .present_frame(frame.surface_epoch, &[], None)
+        .present_frame(frame.surface_epoch, CompositorMode::UiOnly, &[], None)
         .expect("SimDisplayOutput::present_frame should succeed");
     assert_eq!(display.presented_frames(), 1);
 }

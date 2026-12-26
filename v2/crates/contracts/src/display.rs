@@ -37,6 +37,18 @@ pub enum TextureFormat {
     Alpha8,
 }
 
+/// Active layer composition mode.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CompositorMode {
+    /// UI layer only; no video interop token is presented.
+    #[default]
+    UiOnly,
+    /// Video layer only.
+    VideoOnly,
+    /// Video layer with UI/OSD overlay.
+    VideoWithOsd,
+}
+
 /// Active display viewport dimensions and surface epoch.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewportSpec {

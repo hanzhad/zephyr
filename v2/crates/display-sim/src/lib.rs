@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use contracts::common::RectU32;
 use contracts::display::{ColorRgba, DrawOp, SurfaceError, UiFrame, ViewportSpec};
-use display::{check_surface_epoch, rect_clamp_to_viewport, DisplayOutput, VideoInteropToken};
+use display::{CompositorMode, check_surface_epoch, rect_clamp_to_viewport, DisplayOutput, VideoInteropToken};
 
 /// Default headless simulator viewport width (`1280`).
 pub const DEFAULT_WIDTH: u32 = 1280;
@@ -289,6 +289,7 @@ impl DisplayOutput for SimDisplayOutput {
     fn present_frame(
         &self,
         epoch: u64,
+        _mode: CompositorMode,
         _dirty_rects: &[RectU32],
         interop: Option<&VideoInteropToken>,
     ) -> Result<(), SurfaceError> {

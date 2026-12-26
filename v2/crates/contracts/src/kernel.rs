@@ -72,6 +72,7 @@ pub enum ToastKind {
 pub enum PlaybackPhase {
     Idle,
     Resolving,
+    Buffering,
     Playing,
     Paused,
     Error,

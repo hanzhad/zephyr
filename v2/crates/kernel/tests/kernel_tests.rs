@@ -3,6 +3,7 @@
 //! Offline only: pure constructor-injected fake/in-memory ports, zero concrete
 //! HAL/SQLite/reqwest dependencies, zero `#[ignore]` markers.
 
+use display::CompositorMode;
 use std::sync::{Arc, Mutex};
 
 use audio::{AudioOutput, AudioRouter};
@@ -65,12 +66,7 @@ impl DisplayOutput for FakeDisplayOutput {
         self.viewport
     }
 
-    fn present_frame(
-        &self,
-        _epoch: u64,
-        _dirty_rects: &[RectU32],
-        _interop: Option<&VideoInteropToken>,
-    ) -> Result<(), SurfaceError> {
+    fn present_frame(&self, _epoch: u64, _mode: CompositorMode, _dirty_rects: &[RectU32], _interop: Option<&VideoInteropToken>) -> Result<(), SurfaceError> {
         Ok(())
     }
 

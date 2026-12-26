@@ -64,6 +64,7 @@
 //! }
 //! ```
 
+use display::CompositorMode;
 use contracts::common::{AssetId, AssetVariant, RectU32};
 use contracts::display::{ColorRgba, DrawOp, SurfaceError, TextureKey, UiFrame, UvRect, ViewportSpec};
 use display::{DisplayOutput, VideoInteropToken};
@@ -374,15 +375,15 @@ fn present_frame_validates_epoch_interop_and_counts_frames() {
         height: 8,
     }];
 
-    assert_eq!(sim.present_frame(0, &dirty, None), Ok(()));
+    assert_eq!(sim.present_frame(0, CompositorMode::UiOnly, &dirty, None), Ok(()));
     assert_eq!(sim.presented_frames(), 1);
 
     let valid_token = VideoInteropToken::new(7, 0);
-    assert_eq!(sim.present_frame(0, &dirty, Some(&valid_token)), Ok(()));
+    assert_eq!(sim.present_frame(0, CompositorMode::UiOnly, &dirty, Some(&valid_token)), Ok(()));
     assert_eq!(sim.presented_frames(), 2);
 
     assert_eq!(
-        sim.present_frame(99, &dirty, None),
+        sim.present_frame(99, CompositorMode::UiOnly, &dirty, None),
         Err(SurfaceError::ContextReset { new_epoch: 0 })
     );
     assert_eq!(sim.presented_frames(), 2);
@@ -397,7 +398,7 @@ fn present_frame_validates_epoch_interop_and_counts_frames() {
         }
     );
     assert_eq!(
-        sim.present_frame(5, &dirty, Some(&valid_token)),
+        sim.present_frame(5, CompositorMode::UiOnly, &dirty, Some(&valid_token)),
         Err(SurfaceError::ContextReset { new_epoch: 5 })
     );
     assert_eq!(sim.presented_frames(), 2);

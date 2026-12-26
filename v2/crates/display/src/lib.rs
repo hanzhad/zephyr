@@ -1,6 +1,7 @@
 //! Display output trait boundary, video interop token, and geometry helpers.
 
 use contracts::common::RectU32;
+pub use contracts::display::CompositorMode;
 use contracts::display::{SurfaceError, ViewportSpec};
 
 /// Opaque handle representing a decoded video surface bound to a display epoch.
@@ -35,15 +36,43 @@ impl VideoInteropToken {
     }
 }
 
+/// Target surface into which a video render bridge draws a decoded frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoRenderTarget {
+    /// OpenGL framebuffer object target.
+    GlFbo {
+        fbo: u32,
+        width: u32,
+        height: u32,
+    },
+    /// Software RGBA8 pixel buffer target.
+    SwRgba {
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+        stride: u32,
+    },
+}
+
+/// Callback type for resolving OpenGL procedure addresses by symbol name.
+pub type GlProcResolver = std::sync::Arc<dyn Fn(&str) -> *const std::ffi::c_void + Send + Sync>;
+
+/// Bridge for rendering decoded video frames into a display target surface.
+pub trait VideoRenderBridge: Send + Sync {
+    /// Renders the current video frame into `target`, returning `Ok(true)` if a new frame was drawn.
+    fn render_video(&self, target: VideoRenderTarget) -> Result<bool, SurfaceError>;
+}
+
 /// Output sink boundary for presenting composited frames and tracking surface epochs.
 pub trait DisplayOutput: Send + Sync {
     /// Returns the current viewport specification.
     fn viewport(&self) -> ViewportSpec;
 
-    /// Presents a frame for `epoch` with the given dirty rectangles and optional video interop token.
+    /// Presents a frame for `epoch` in `mode` with the given dirty rectangles and optional video interop token.
     fn present_frame(
         &self,
         epoch: u64,
+        mode: CompositorMode,
         dirty_rects: &[RectU32],
         interop: Option<&VideoInteropToken>,
     ) -> Result<(), SurfaceError>;

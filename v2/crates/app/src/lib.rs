@@ -17,7 +17,7 @@ use contracts::display::{SurfaceError, ViewportSpec};
 use contracts::os::{AudioError, AudioOutputKind, AudioRoute};
 use contracts::provider::{EpgEntry, ProviderId};
 use data_bundle::DataBundle;
-use display::{DisplayOutput, VideoInteropToken};
+use display::{CompositorMode, DisplayOutput, VideoInteropToken};
 use display_sim::SimDisplayOutput;
 use hal_cec::FakeCecInput;
 use hal_input::FakeEvdevInput;
@@ -147,10 +147,11 @@ impl DisplayOutput for SharedSimDisplay {
     fn present_frame(
         &self,
         epoch: u64,
+        mode: CompositorMode,
         dirty_rects: &[RectU32],
         interop: Option<&VideoInteropToken>,
     ) -> Result<(), SurfaceError> {
-        self.0.present_frame(epoch, dirty_rects, interop)
+        self.0.present_frame(epoch, mode, dirty_rects, interop)
     }
 
     fn handle_context_reset(&self, new_epoch: u64) -> ViewportSpec {
