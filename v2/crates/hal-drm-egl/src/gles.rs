@@ -142,6 +142,8 @@ pub trait GlesApi: Send + Sync {
     ) -> Result<(), DrmError>;
     fn use_program(&self, program_name: &str);
     fn set_uniform_f32(&self, name: &str, value: f32);
+    fn set_uniform_vec4(&self, _name: &str, _value: [f32; 4]) {}
+    fn delete_texture(&self, _texture_id: u32) {}
     fn set_scissor(&self, x: i32, y: i32, width: i32, height: i32);
     fn enable_scissor(&self, enabled: bool);
     fn draw_quad(&self, op_kind: &str, dst: RectU32, color: ColorRgba);
@@ -203,13 +205,16 @@ impl GlesRenderer {
             .tex_image_2d(width, height, gl_format, bytes)
             .map_err(upload_err)?;
 
-        lock_unpoisoned(&self.textures).insert(
+        let previous = lock_unpoisoned(&self.textures).insert(
             key,
             UploadedTexture {
                 id: texture_id,
                 format,
             },
         );
+        if let Some(prev) = previous {
+            self.gl.delete_texture(prev.id);
+        }
         Ok(texture_id)
     }
 
@@ -229,10 +234,13 @@ impl GlesRenderer {
                 DrawOp::LinearGradient {
                     dst,
                     start,
-                    end: _,
+                    end,
                     angle_deg,
                 } => {
                     self.gl.use_program("linear_gradient");
+                    self.gl
+                        .set_uniform_vec4("u_start_color", color_to_vec4(*start));
+                    self.gl.set_uniform_vec4("u_end_color", color_to_vec4(*end));
                     self.gl.set_uniform_f32("u_angle_deg", *angle_deg);
                     self.gl.draw_quad("linear_gradient", *dst, *start);
                     drawn += 1;
@@ -251,7 +259,7 @@ impl GlesRenderer {
                 }
                 DrawOp::TexturedQuad {
                     key,
-                    src_uv: _,
+                    src_uv,
                     dst,
                     tint,
                 } => {
@@ -263,6 +271,10 @@ impl GlesRenderer {
                         })?;
                     self.gl.use_program("textured_quad");
                     self.gl.bind_texture(uploaded.id);
+                    self.gl.set_uniform_vec4(
+                        "u_src_uv",
+                        [src_uv.u0, src_uv.v0, src_uv.u1, src_uv.v1],
+                    );
                     let is_alpha8 = match uploaded.format {
                         TextureFormat::Alpha8 => 1.0,
                         TextureFormat::Rgba8 => 0.0,
@@ -305,6 +317,24 @@ impl GlesRenderer {
 
         Ok(drawn)
     }
+}
+
+impl Drop for GlesRenderer {
+    fn drop(&mut self) {
+        let mut textures = lock_unpoisoned(&self.textures);
+        for (_, uploaded) in textures.drain() {
+            self.gl.delete_texture(uploaded.id);
+        }
+    }
+}
+
+fn color_to_vec4(c: ColorRgba) -> [f32; 4] {
+    [
+        c.r as f32 / 255.0,
+        c.g as f32 / 255.0,
+        c.b as f32 / 255.0,
+        c.a as f32 / 255.0,
+    ]
 }
 
 fn upload_err(err: DrmError) -> SurfaceError {
