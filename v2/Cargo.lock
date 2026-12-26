@@ -140,6 +140,10 @@ version = "0.1.0"
 [[package]]
 name = "ct-kernel-data"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "serde_json",
+]
 
 [[package]]
 name = "ct-kernel-os"
