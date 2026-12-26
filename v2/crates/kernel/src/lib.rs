@@ -178,7 +178,6 @@ where
     os_runtime: Os,
     data_bundle: Data,
     providers: ProviderRegistry,
-    eventbus: Option<EventBus>,
     transport: Option<InProcTransport>,
 }
 
@@ -201,14 +200,13 @@ where
             os_runtime,
             data_bundle,
             providers,
-            eventbus: None,
             transport: None,
         }
     }
 
-    /// Supplies the shared [`EventBus`] instance.
-    pub fn with_eventbus(mut self, eventbus: EventBus) -> Self {
-        self.eventbus = Some(eventbus);
+    /// Retained for builder compatibility; [`Self::build`] always uses the
+    /// [`EventBus`] owned by the injected [`KernelRouter`].
+    pub fn with_eventbus(self, _eventbus: EventBus) -> Self {
         self
     }
 
@@ -219,13 +217,17 @@ where
     }
 
     /// Assembles the [`Kernel`] instance.
+    ///
+    /// Always wires [`Kernel::eventbus`] and [`Kernel::subscribe`] to the exact
+    /// [`EventBus`] instance held by the injected [`KernelRouter`].
     pub fn build(self) -> Kernel<D, B, C, Os, Data> {
+        let eventbus = self.router.eventbus().clone();
         Kernel {
             router: self.router,
             os_runtime: self.os_runtime,
             data_bundle: self.data_bundle,
             providers: self.providers,
-            eventbus: self.eventbus.unwrap_or_default(),
+            eventbus,
             transport: self.transport.unwrap_or_default(),
             shutdown: false,
         }
