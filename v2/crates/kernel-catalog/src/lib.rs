@@ -110,7 +110,12 @@ where
         if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        self.backend.search(query, limit).map_err(CatalogError::from)
+        let mut results = self
+            .backend
+            .search(query, limit)
+            .map_err(CatalogError::from)?;
+        results.truncate(limit);
+        Ok(results)
     }
 
     /// Look up EPG entries for `channel_id` on `day_utc` under `provider`.
@@ -123,5 +128,56 @@ where
         self.backend
             .list_epg(provider, channel_id, day_utc)
             .map_err(CatalogError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel_ports::fake::FakeClock;
+
+    struct OverreturningBackend;
+
+    impl CatalogBackend for OverreturningBackend {
+        fn browse_sections(
+            &self,
+            _provider: &ProviderId,
+            _scope: &str,
+        ) -> Result<Vec<CatalogSection>, DataError> {
+            Ok(Vec::new())
+        }
+
+        fn search(&self, _query: &str, _limit: usize) -> Result<Vec<SearchResult>, DataError> {
+            Ok(vec![
+                SearchResult {
+                    id: "1".to_string(),
+                    title: "Film One".to_string(),
+                    score: 100,
+                },
+                SearchResult {
+                    id: "2".to_string(),
+                    title: "Film Two".to_string(),
+                    score: 90,
+                },
+            ])
+        }
+
+        fn list_epg(
+            &self,
+            _provider: &ProviderId,
+            _channel_id: &str,
+            _day_utc: &str,
+        ) -> Result<Vec<EpgEntry>, DataError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn search_truncates_backend_results_to_limit() {
+        let service = CatalogService::new(OverreturningBackend, FakeClock::new(1_000, 1_000));
+        let results = service.search("film", 1).unwrap();
+        assert!(results.len() <= 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "1");
     }
 }
