@@ -3,6 +3,12 @@
 use std::error::Error;
 use std::fmt;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(target_os = "linux")]
+pub use linux::LinuxMpvDriver;
+
 /// Default playback volume (0..=100).
 pub const DEFAULT_VOLUME: u8 = 100;
 
