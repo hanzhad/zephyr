@@ -11,6 +11,8 @@ pub use linux::{
     classify_evdev_io_error, decode_evdev_event, discover_event_paths, parse_evdev_event,
     EvdevEvent, EvdevIoAction, EvdevKeyState, LinuxEvdevInput, EVDEV_EVENT_SIZE,
 };
+#[cfg(target_os = "linux")]
+pub use linux::O_NONBLOCK_FLAG;
 
 // Standard Linux `evdev` keycodes from `<linux/input-event-codes.h>`.
 const KEY_ESC: u16 = 1;

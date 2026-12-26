@@ -20,7 +20,7 @@ const KEY_VALUE_PRESS: i32 = 1;
 const KEY_VALUE_REPEAT: i32 = 2;
 const ENODEV_ERRNO: i32 = 19;
 #[cfg(target_os = "linux")]
-const O_NONBLOCK_FLAG: i32 = 0o4000;
+pub const O_NONBLOCK_FLAG: i32 = libc::O_NONBLOCK;
 
 /// Key state encoded in a Linux `evdev` `EV_KEY` event `value` field.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

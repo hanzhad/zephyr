@@ -457,6 +457,7 @@ name = "hal-input"
 version = "0.1.0"
 dependencies = [
  "contracts",
+ "libc",
 ]
 
 [[package]]
