@@ -217,6 +217,10 @@ version = "0.1.0"
 [[package]]
 name = "provider-mock"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "http-port",
+]
 
 [[package]]
 name = "provider-registry"
@@ -233,6 +237,9 @@ version = "0.1.0"
 [[package]]
 name = "provider-testkit"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+]
 
 [[package]]
 name = "provider-youtube"
