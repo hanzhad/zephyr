@@ -1,5 +1,9 @@
 //! Typed ALSA mixer and PCM ports with an in-memory fake backend for testing.
 
+mod linux;
+
+pub use linux::{generate_sine_440hz_pcm, AlsaPcmSink, LinuxAlsaBackend};
+
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
@@ -30,6 +34,11 @@ pub trait AlsaPcmPort: Send + Sync {
 
     /// Writes interleaved PCM `i16` samples to an open stream.
     fn write_frames(&self, device_id: &DeviceId, frames: &[i16]) -> Result<usize, AudioError>;
+
+    /// Drains buffered PCM frames for `device_id`.
+    fn drain(&self, _device_id: &DeviceId) -> Result<(), AudioError> {
+        Ok(())
+    }
 
     /// Closes the PCM stream for `device_id`.
     fn close(&self, device_id: &DeviceId) -> Result<(), AudioError>;
