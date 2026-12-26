@@ -42,9 +42,10 @@ use userstate::MemUserState;
 use vault::MemVault;
 
 mod live;
+mod remote_html;
 
 pub use live::{
-    run_audio_smoke_candidates, run_smoke, start_live_server, AppError, SmokeReport,
+    run_audio_smoke_candidates, run_smoke, start_live_server, AppError, LiveRuntime, SmokeReport,
     ALSA_HDMI_CANDIDATES,
 };
 
