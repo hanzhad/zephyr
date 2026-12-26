@@ -3,7 +3,8 @@
 //! Provides connection opening with Pi-tuned PRAGMAs, WAL mode for file-backed
 //! databases, monotonic schema migrations, and atomic transactions.
 
-use rusqlite::{params, Connection};
+use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, ToSql};
 use std::error::Error;
 use std::fmt;
 use std::path::Path;
@@ -11,6 +12,40 @@ use std::sync::{Mutex, MutexGuard};
 
 const PI_BUSY_TIMEOUT_MS: u32 = 3000;
 const PI_CACHE_SIZE_KIB: i32 = -8192;
+
+/// Owned SQL scalar value that avoids leaking `rusqlite` types in public APIs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+struct SqlParam<'a>(&'a SqlValue);
+
+impl ToSql for SqlParam<'_> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        match self.0 {
+            SqlValue::Null => Ok(ToSqlOutput::Owned(rusqlite::types::Value::Null)),
+            SqlValue::Integer(v) => Ok(ToSqlOutput::Owned(rusqlite::types::Value::Integer(*v))),
+            SqlValue::Real(v) => Ok(ToSqlOutput::Owned(rusqlite::types::Value::Real(*v))),
+            SqlValue::Text(s) => Ok(ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes()))),
+            SqlValue::Blob(b) => Ok(ToSqlOutput::Borrowed(ValueRef::Blob(b.as_slice()))),
+        }
+    }
+}
+
+fn sql_value_from_ref(val: ValueRef<'_>) -> SqlValue {
+    match val {
+        ValueRef::Null => SqlValue::Null,
+        ValueRef::Integer(v) => SqlValue::Integer(v),
+        ValueRef::Real(v) => SqlValue::Real(v),
+        ValueRef::Text(bytes) => SqlValue::Text(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => SqlValue::Blob(bytes.to_vec()),
+    }
+}
 
 /// Error returned by [`SqliteDb`] operations.
 #[derive(Debug)]
@@ -83,6 +118,15 @@ impl SqliteTx<'_> {
         self.conn.execute_batch(sql)?;
         Ok(())
     }
+
+    /// Execute a parameterized SQL statement inside the active transaction.
+    /// Returns the number of modified rows.
+    pub fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<usize, SqliteError> {
+        let changed = self
+            .conn
+            .execute(sql, params_from_iter(params.iter().map(SqlParam)))?;
+        Ok(changed)
+    }
 }
 
 /// Thread-safe SQLite database handle enforcing Pi PRAGMAs and Law 3 isolation.
@@ -104,6 +148,22 @@ impl SqliteDb {
     pub fn open(path: &Path) -> Result<Self, SqliteError> {
         let conn = Connection::open(path)?;
         apply_pi_pragmas(&conn, true)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Open an existing SQLite database in read-only mode with Pi PRAGMAs.
+    pub fn open_read_only(path: &Path) -> Result<Self, SqliteError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch(&format!(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = {PI_BUSY_TIMEOUT_MS};
+             PRAGMA mmap_size = 0;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = {PI_CACHE_SIZE_KIB};"
+        ))?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -184,6 +244,48 @@ impl SqliteDb {
                 Err(err)
             }
         }
+    }
+
+    /// Execute a parameterized query and collect all rows as owned [`SqlValue`] vectors.
+    pub fn query_rows(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Vec<SqlValue>>, SqliteError> {
+        let mut out = Vec::new();
+        self.query_each(sql, params, |row| {
+            out.push(row.to_vec());
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Stream rows from a parameterized query without buffering the full result set.
+    pub fn query_each<F>(&self, sql: &str, params: &[SqlValue], mut f: F) -> Result<(), SqliteError>
+    where
+        F: FnMut(&[SqlValue]) -> Result<(), SqliteError>,
+    {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(sql)?;
+        let col_count = stmt.column_count();
+        let mut rows = stmt.query(params_from_iter(params.iter().map(SqlParam)))?;
+        let mut row_buf = Vec::with_capacity(col_count);
+        while let Some(row) = rows.next()? {
+            row_buf.clear();
+            for idx in 0..col_count {
+                row_buf.push(sql_value_from_ref(row.get_ref(idx)?));
+            }
+            f(&row_buf)?;
+        }
+        Ok(())
+    }
+
+    /// Return `true` when the bundled SQLite build includes FTS5 support.
+    pub fn has_fts5(&self) -> Result<bool, SqliteError> {
+        let count = self.query_i64(
+            "SELECT COUNT(*) FROM pragma_compile_options WHERE compile_options = 'ENABLE_FTS5';",
+        )?;
+        Ok(count > 0)
     }
 
     /// Execute a query returning a single `i64` column value from the first row.
