@@ -184,4 +184,9 @@ fn index_and_search_2000_titles_completes_under_200ms() {
     let hits = index.search("їжак і ґава", 20);
 
     assert_eq!(hits.len(), 20);
+    assert!(hits.iter().all(|h| h.id.starts_with("item-")));
+    assert!(hits.iter().all(|h| h.title.contains("Їжак і Ґава")));
+    assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+    let unique_ids: std::collections::HashSet<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(unique_ids.len(), hits.len());
 }
