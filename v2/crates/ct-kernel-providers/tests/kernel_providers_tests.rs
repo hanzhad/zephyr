@@ -26,9 +26,10 @@
 //!   and a `http_port::HostPolicy` derived from the provider's allowed hosts.
 //!   Verifies that:
 //!   1. A request to an allowed host succeeds and is recorded by `FakeHttpTransport`.
-//!   2. Requests to a disallowed host and host-confusion/SSRF URLs return
-//!      `Err(http_port::HttpError::SsrfBlocked { .. })` without reaching
-//!      `FakeHttpTransport` (recorded request count does not increase).
+//!   2. A valid unlisted host returns `Err(http_port::HttpError::HostDenied { host })`,
+//!      while malformed URLs, disallowed schemes, and host-confusion/SSRF authorities return
+//!      `Err(http_port::HttpError::SsrfBlocked { .. })` without reaching `FakeHttpTransport`
+//!      (recorded request count does not increase).
 //!   Panics on any policy or transport contract violation.
 
 use ct_kernel_providers::{
