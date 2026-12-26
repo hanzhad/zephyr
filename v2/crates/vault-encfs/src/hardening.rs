@@ -93,34 +93,41 @@ fn ensure_private_dir(dir: &Path, label: &str) -> Result<(), DataError> {
 
 fn load_or_create_keyfile(path: &Path) -> Result<[u8; KEY_LEN], DataError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() { return Err(storage_err("keyfile must not be a symlink")); }
-            if !meta.file_type().is_file() { return Err(storage_err("keyfile must be a regular file")); }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = meta.permissions().mode() & 0o777;
-                if (mode & 0o077) != 0 {
-                    return Err(storage_err(format!("keyfile permissions too permissive (mode {mode:04o})")));
-                }
-            }
-            check_owner_uid(&meta, "keyfile")?;
-            let mut buf = Vec::with_capacity(KEY_LEN + 1);
-            File::open(path).map_err(|e| storage_err(format!("open keyfile: {e}")))?
-                .take((KEY_LEN + 1) as u64).read_to_end(&mut buf)
-                .map_err(|e| storage_err(format!("read keyfile: {e}")))?;
-            if buf.len() != KEY_LEN {
-                zeroize_bytes(&mut buf);
-                return Err(storage_err("keyfile must be exactly 32 bytes in length"));
-            }
-            let mut key = [0u8; KEY_LEN];
-            key.copy_from_slice(&buf);
-            zeroize_bytes(&mut buf);
-            Ok(key)
-        }
+        Ok(meta) => read_validated_keyfile(path, &meta),
         Err(e) if e.kind() == io::ErrorKind::NotFound => create_keyfile_atomic(path),
         Err(e) => Err(storage_err(format!("inspect keyfile: {e}"))),
     }
+}
+
+fn read_validated_keyfile(path: &Path, meta: &fs::Metadata) -> Result<[u8; KEY_LEN], DataError> {
+    if meta.file_type().is_symlink() { return Err(storage_err("keyfile must not be a symlink")); }
+    if !meta.file_type().is_file() { return Err(storage_err("keyfile must be a regular file")); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(storage_err(format!("keyfile permissions too permissive (mode {mode:04o})")));
+        }
+    }
+    check_owner_uid(meta, "keyfile")?;
+    let mut buf = Vec::with_capacity(KEY_LEN + 1);
+    File::open(path).map_err(|e| storage_err(format!("open keyfile: {e}")))?
+        .take((KEY_LEN + 1) as u64).read_to_end(&mut buf)
+        .map_err(|e| storage_err(format!("read keyfile: {e}")))?;
+    if buf.len() != KEY_LEN {
+        zeroize_bytes(&mut buf);
+        return Err(storage_err("keyfile must be exactly 32 bytes in length"));
+    }
+    let mut key = [0u8; KEY_LEN];
+    key.copy_from_slice(&buf);
+    zeroize_bytes(&mut buf);
+    Ok(key)
+}
+
+fn load_existing_keyfile(path: &Path) -> Result<[u8; KEY_LEN], DataError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| storage_err(format!("inspect keyfile: {e}")))?;
+    read_validated_keyfile(path, &meta)
 }
 
 fn create_keyfile_atomic(path: &Path) -> Result<[u8; KEY_LEN], DataError> {
@@ -143,14 +150,20 @@ fn create_keyfile_atomic(path: &Path) -> Result<[u8; KEY_LEN], DataError> {
         file.write_all(&key)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)
+        fs::hard_link(&tmp, path)
     })();
-    if let Err(err) = res {
-        let _ = fs::remove_file(&tmp);
-        zeroize_bytes(&mut key);
-        return Err(storage_err(format!("create keyfile atomically: {err}")));
+    let _ = fs::remove_file(&tmp);
+    match res {
+        Ok(()) => Ok(key),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            zeroize_bytes(&mut key);
+            load_existing_keyfile(path)
+        }
+        Err(err) => {
+            zeroize_bytes(&mut key);
+            Err(storage_err(format!("create keyfile atomically: {err}")))
+        }
     }
-    Ok(key)
 }
 
 #[cfg(target_os = "linux")]
@@ -289,17 +302,70 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+fn find_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
+fn extract_attr_id(attrs: &str) -> Option<&str> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        if i >= bytes.len() || bytes[i] == b'/' { break; }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        if i >= bytes.len() || bytes[i] != b'=' { continue; }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        let Some(&quote) = bytes.get(i).filter(|&&b| b == b'"' || b == b'\'') else { continue };
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote { i += 1; }
+        let val_end = i;
+        if i < bytes.len() { i += 1; }
+        if name == "id" {
+            return Some(&attrs[val_start..val_end]);
+        }
+    }
+    None
+}
+
 fn parse_settings_xml(xml: &str) -> Vec<(String, String)> {
+    const OPEN: &str = "<setting";
+    const CLOSE: &str = "</setting>";
     let (mut entries, mut rest) = (Vec::new(), xml);
-    while let Some(idx) = rest.find("id=\"") {
-        let after_id = &rest[idx + 4..];
-        let Some(q) = after_id.find('"') else { break };
-        let Some(gt) = after_id[q..].find('>') else { break };
-        let val_start = &after_id[q + gt + 1..];
-        let Some(end) = val_start.find("</setting>") else { break };
-        let val = val_start[..end].trim();
-        rest = &val_start[end + "</setting>".len()..];
-        let dest = match &after_id[..q] {
+    while let Some(idx) = rest.find(OPEN) {
+        let after_open = &rest[idx + OPEN.len()..];
+        let next = after_open.as_bytes().first().copied();
+        if !matches!(next, Some(b) if b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+            rest = after_open;
+            continue;
+        }
+        let Some(gt) = find_tag_end(after_open) else { break };
+        let attrs = &after_open[..gt];
+        rest = &after_open[gt + 1..];
+        if attrs.trim_end().ends_with('/') {
+            continue;
+        }
+        let Some(end) = rest.find(CLOSE) else { break };
+        let val = rest[..end].trim();
+        rest = &rest[end + CLOSE.len()..];
+        let Some(id) = extract_attr_id(attrs) else { continue };
+        let dest = match id {
             "bearer" | "access_token" | "token" => "access_token",
             "refresh_token" => "refresh_token",
             "api_key" => "api_key",
