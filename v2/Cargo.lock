@@ -48,6 +48,11 @@ version = "0.1.0"
 [[package]]
 name = "audio-hdmi"
 version = "0.1.0"
+dependencies = [
+ "audio",
+ "contracts",
+ "hal-alsa",
+]
 
 [[package]]
 name = "audio-jack"
