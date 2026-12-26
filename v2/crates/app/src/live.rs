@@ -20,7 +20,7 @@ const DEFAULT_DRM_CARD: &str = "/dev/dri/card0";
 const DEFAULT_DRM_SYSFS: &str = "/sys/class/drm";
 const DEFAULT_EVDEV_DEVICE: &str = "/dev/input/event0";
 /// Candidate ALSA HDMI devices tried in order (Pi 3B+ first, then Pi 4).
-pub const ALSA_HDMI_CANDIDATES: &[&str] = &["hw:vc4hdmi", "hw:vc4hdmi0"];
+pub const ALSA_HDMI_CANDIDATES: &[&str] = &["plughw:vc4hdmi", "plughw:vc4hdmi0"];
 const DEFAULT_ALSA_JACK: &str = "hw:Headphones";
 #[cfg(target_os = "linux")]
 const DEFAULT_MPV_IPC: &str = "/tmp/zephyr-mpv.sock";

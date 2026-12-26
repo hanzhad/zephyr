@@ -139,7 +139,7 @@ fn read_invoked_devices(log_path: &Path) -> Vec<String> {
 
 #[test]
 fn alsa_hdmi_candidates_matches_pi3_then_pi4_order() {
-    assert_eq!(ALSA_HDMI_CANDIDATES, &["hw:vc4hdmi", "hw:vc4hdmi0"]);
+    assert_eq!(ALSA_HDMI_CANDIDATES, &["plughw:vc4hdmi", "plughw:vc4hdmi0"]);
 }
 
 #[test]
@@ -161,24 +161,27 @@ fn run_audio_smoke_candidates_returns_backend_error_on_empty_slice() {
 #[cfg(target_os = "linux")]
 #[test]
 fn run_audio_smoke_candidates_succeeds_on_first_without_invoking_second() {
-    let env = StubAplayEnv::install(&["hw:vc4hdmi", "hw:vc4hdmi0"]);
-    let report = run_audio_smoke_candidates(SmokeTarget::AudioHdmi, &["hw:vc4hdmi", "hw:vc4hdmi0"])
-        .expect("first candidate should succeed");
+    let env = StubAplayEnv::install(&["plughw:vc4hdmi", "plughw:vc4hdmi0"]);
+    let report = run_audio_smoke_candidates(
+        SmokeTarget::AudioHdmi,
+        &["plughw:vc4hdmi", "plughw:vc4hdmi0"],
+    )
+    .expect("first candidate should succeed");
 
     assert_eq!(report.target, SmokeTarget::AudioHdmi);
     assert!(
-        report.detail.contains("hw:vc4hdmi"),
-        "report detail should mention winning device hw:vc4hdmi, got: {}",
+        report.detail.contains("plughw:vc4hdmi"),
+        "report detail should mention winning device plughw:vc4hdmi, got: {}",
         report.detail
     );
     assert!(
-        !report.detail.contains("hw:vc4hdmi0"),
-        "report detail should not mention skipped device hw:vc4hdmi0, got: {}",
+        !report.detail.contains("plughw:vc4hdmi0"),
+        "report detail should not mention skipped device plughw:vc4hdmi0, got: {}",
         report.detail
     );
     assert_eq!(
         env.invoked_devices(),
-        vec!["hw:vc4hdmi"],
+        vec!["plughw:vc4hdmi"],
         "must stop after first working candidate and not invoke second"
     );
 }
@@ -186,19 +189,22 @@ fn run_audio_smoke_candidates_succeeds_on_first_without_invoking_second() {
 #[cfg(target_os = "linux")]
 #[test]
 fn run_audio_smoke_candidates_falls_back_to_second_when_first_fails() {
-    let env = StubAplayEnv::install(&["hw:vc4hdmi0"]);
-    let report = run_audio_smoke_candidates(SmokeTarget::AudioHdmi, &["hw:vc4hdmi", "hw:vc4hdmi0"])
-        .expect("should fall back to second candidate when first fails");
+    let env = StubAplayEnv::install(&["plughw:vc4hdmi0"]);
+    let report = run_audio_smoke_candidates(
+        SmokeTarget::AudioHdmi,
+        &["plughw:vc4hdmi", "plughw:vc4hdmi0"],
+    )
+    .expect("should fall back to second candidate when first fails");
 
     assert_eq!(report.target, SmokeTarget::AudioHdmi);
     assert!(
-        report.detail.contains("hw:vc4hdmi0"),
-        "report detail should mention winning fallback device hw:vc4hdmi0, got: {}",
+        report.detail.contains("plughw:vc4hdmi0"),
+        "report detail should mention winning fallback device plughw:vc4hdmi0, got: {}",
         report.detail
     );
     assert_eq!(
         env.invoked_devices(),
-        vec!["hw:vc4hdmi", "hw:vc4hdmi0"],
+        vec!["plughw:vc4hdmi", "plughw:vc4hdmi0"],
         "must try first candidate, then fall back to second"
     );
 }
@@ -207,8 +213,11 @@ fn run_audio_smoke_candidates_falls_back_to_second_when_first_fails() {
 #[test]
 fn run_audio_smoke_candidates_returns_backend_error_when_all_candidates_fail() {
     let env = StubAplayEnv::install(&[]);
-    let err = run_audio_smoke_candidates(SmokeTarget::AudioHdmi, &["hw:vc4hdmi", "hw:vc4hdmi0"])
-        .expect_err("all failing candidates must return AppError::Backend");
+    let err = run_audio_smoke_candidates(
+        SmokeTarget::AudioHdmi,
+        &["plughw:vc4hdmi", "plughw:vc4hdmi0"],
+    )
+    .expect_err("all failing candidates must return AppError::Backend");
 
     match err {
         AppError::Backend { target, reason } => {
@@ -222,7 +231,7 @@ fn run_audio_smoke_candidates_returns_backend_error_when_all_candidates_fail() {
     }
     assert_eq!(
         env.invoked_devices(),
-        vec!["hw:vc4hdmi", "hw:vc4hdmi0"],
+        vec!["plughw:vc4hdmi", "plughw:vc4hdmi0"],
         "must attempt every candidate before returning error"
     );
 }
