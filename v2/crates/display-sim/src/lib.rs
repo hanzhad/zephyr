@@ -1,21 +1,37 @@
-//! Offline headless RGBA8 display simulator implementing [`display::DisplayOutput`].
+//! Offline headless RGBA8 display simulator implementing [`display::DisplayOutput`]
+//! and [`contracts::display::DisplaySurfacePort`].
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
+use bytes::Bytes;
 use contracts::common::RectU32;
-use contracts::display::{ColorRgba, DrawOp, SurfaceError, UiFrame, ViewportSpec};
-use display::{CompositorMode, check_surface_epoch, rect_clamp_to_viewport, DisplayOutput, VideoInteropToken};
+use contracts::display::{
+    ColorRgba, DisplaySurfacePort, DrawOp, SurfaceError, TextureFormat, TextureKey, UiFrame,
+    UvRect, ViewportSpec,
+};
+use display::{
+    check_surface_epoch, rect_clamp_to_viewport, CompositorMode, DisplayOutput, VideoInteropToken,
+};
 
 /// Default headless simulator viewport width (`1280`).
 pub const DEFAULT_WIDTH: u32 = 1280;
 /// Default headless simulator viewport height (`720`).
 pub const DEFAULT_HEIGHT: u32 = 720;
 
+struct CachedTexture {
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    bytes: Bytes,
+}
+
 struct SimState {
     width: u32,
     height: u32,
     surface_epoch: u64,
     pixels: Vec<u8>,
+    textures: HashMap<TextureKey, CachedTexture>,
     presented_frames: usize,
 }
 
@@ -38,48 +54,11 @@ impl SimState {
     }
 
     fn pixel_offset(&self, x: u32, y: u32) -> Option<usize> {
-        if x >= self.width || y >= self.height {
-            return None;
-        }
-        let idx = (y as usize)
-            .checked_mul(self.width as usize)?
-            .checked_add(x as usize)?;
-        idx.checked_mul(4)
+        pixel_offset(self.width, self.height, x, y)
     }
 
     fn blend_pixel(&mut self, x: u32, y: u32, src: ColorRgba) {
-        let Some(offset) = self.pixel_offset(x, y) else {
-            return;
-        };
-        if src.a == 255 {
-            self.pixels[offset] = src.r;
-            self.pixels[offset + 1] = src.g;
-            self.pixels[offset + 2] = src.b;
-            self.pixels[offset + 3] = 255;
-            return;
-        }
-        if src.a == 0 {
-            return;
-        }
-        let sa = src.a as f32 / 255.0;
-        let inv_sa = 1.0 - sa;
-        let dst_r = self.pixels[offset] as f32;
-        let dst_g = self.pixels[offset + 1] as f32;
-        let dst_b = self.pixels[offset + 2] as f32;
-        let dst_a = self.pixels[offset + 3] as f32 / 255.0;
-
-        let out_a = sa + dst_a * inv_sa;
-        if out_a <= f32::EPSILON {
-            self.pixels[offset..offset + 4].fill(0);
-            return;
-        }
-        self.pixels[offset] =
-            ((src.r as f32 * sa + dst_r * dst_a * inv_sa) / out_a).round().clamp(0.0, 255.0) as u8;
-        self.pixels[offset + 1] =
-            ((src.g as f32 * sa + dst_g * dst_a * inv_sa) / out_a).round().clamp(0.0, 255.0) as u8;
-        self.pixels[offset + 2] =
-            ((src.b as f32 * sa + dst_b * dst_a * inv_sa) / out_a).round().clamp(0.0, 255.0) as u8;
-        self.pixels[offset + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        blend_pixel_buf(&mut self.pixels, self.width, self.height, x, y, src);
     }
 
     fn fill_rect(&mut self, rect: RectU32, clip: RectU32, color: ColorRgba) {
@@ -92,6 +71,99 @@ impl SimState {
         for y in bounded.y..y_end {
             for x in bounded.x..x_end {
                 self.blend_pixel(x, y, color);
+            }
+        }
+    }
+
+    fn fill_rounded_rect(&mut self, dst: RectU32, clip: RectU32, color: ColorRgba, radius: f32) {
+        let bounded = rect_clamp_to_viewport(dst, clip);
+        if bounded.width == 0 || bounded.height == 0 {
+            return;
+        }
+        let y_end = bounded.y.saturating_add(bounded.height);
+        let x_end = bounded.x.saturating_add(bounded.width);
+        for y in bounded.y..y_end {
+            let py = y as f32 + 0.5;
+            for x in bounded.x..x_end {
+                let px = x as f32 + 0.5;
+                let dist = rounded_rect_sdf(px, py, dst, radius);
+                let coverage = (0.5 - dist).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let src = scale_alpha(color, coverage);
+                self.blend_pixel(x, y, src);
+            }
+        }
+    }
+
+    fn fill_shadow_quad(
+        &mut self,
+        dst: RectU32,
+        clip: RectU32,
+        color: ColorRgba,
+        spread: f32,
+        radius: f32,
+    ) {
+        let bounded = rect_clamp_to_viewport(dst, clip);
+        if bounded.width == 0 || bounded.height == 0 {
+            return;
+        }
+        let falloff = spread.max(1.0);
+        let y_end = bounded.y.saturating_add(bounded.height);
+        let x_end = bounded.x.saturating_add(bounded.width);
+        for y in bounded.y..y_end {
+            let py = y as f32 + 0.5;
+            for x in bounded.x..x_end {
+                let px = x as f32 + 0.5;
+                let dist = rounded_rect_sdf(px, py, dst, radius);
+                if dist >= 0.0 {
+                    continue;
+                }
+                let coverage = ((-dist) / falloff).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let src = scale_alpha(color, coverage);
+                self.blend_pixel(x, y, src);
+            }
+        }
+    }
+
+    fn fill_textured_quad(
+        &mut self,
+        key: &TextureKey,
+        src_uv: UvRect,
+        dst: RectU32,
+        clip: RectU32,
+        tint: ColorRgba,
+    ) {
+        let bounded = rect_clamp_to_viewport(dst, clip);
+        if bounded.width == 0 || bounded.height == 0 {
+            return;
+        }
+        let Some(tex) = self.textures.get(key) else {
+            self.fill_rect(dst, clip, tint);
+            return;
+        };
+
+        let dst_w = dst.width.max(1) as f32;
+        let dst_h = dst.height.max(1) as f32;
+        let tex_w = tex.width;
+        let tex_h = tex.height;
+        let y_end = bounded.y.saturating_add(bounded.height);
+        let x_end = bounded.x.saturating_add(bounded.width);
+
+        for y in bounded.y..y_end {
+            let ny = (y - dst.y) as f32 / dst_h;
+            let v = (src_uv.v0 + (src_uv.v1 - src_uv.v0) * ny).clamp(0.0, 1.0);
+            let ty = ((v * tex_h as f32) as u32).min(tex_h - 1);
+            for x in bounded.x..x_end {
+                let nx = (x - dst.x) as f32 / dst_w;
+                let u = (src_uv.u0 + (src_uv.u1 - src_uv.u0) * nx).clamp(0.0, 1.0);
+                let tx = ((u * tex_w as f32) as u32).min(tex_w - 1);
+                let src = sample_texel(tex, tx, ty, tint);
+                blend_pixel_buf(&mut self.pixels, self.width, self.height, x, y, src);
             }
         }
     }
@@ -142,6 +214,101 @@ impl SimState {
     }
 }
 
+fn pixel_offset(width: u32, height: u32, x: u32, y: u32) -> Option<usize> {
+    if x >= width || y >= height {
+        return None;
+    }
+    let idx = (y as usize)
+        .checked_mul(width as usize)?
+        .checked_add(x as usize)?;
+    idx.checked_mul(4)
+}
+
+fn blend_pixel_buf(pixels: &mut [u8], width: u32, height: u32, x: u32, y: u32, src: ColorRgba) {
+    let Some(offset) = pixel_offset(width, height, x, y) else {
+        return;
+    };
+    if src.a == 255 {
+        pixels[offset] = src.r;
+        pixels[offset + 1] = src.g;
+        pixels[offset + 2] = src.b;
+        pixels[offset + 3] = 255;
+        return;
+    }
+    if src.a == 0 {
+        return;
+    }
+    let sa = src.a as f32 / 255.0;
+    let inv_sa = 1.0 - sa;
+    let dst_r = pixels[offset] as f32;
+    let dst_g = pixels[offset + 1] as f32;
+    let dst_b = pixels[offset + 2] as f32;
+    let dst_a = pixels[offset + 3] as f32 / 255.0;
+
+    let out_a = sa + dst_a * inv_sa;
+    if out_a <= f32::EPSILON {
+        pixels[offset..offset + 4].fill(0);
+        return;
+    }
+    pixels[offset] = ((src.r as f32 * sa + dst_r * dst_a * inv_sa) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    pixels[offset + 1] = ((src.g as f32 * sa + dst_g * dst_a * inv_sa) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    pixels[offset + 2] = ((src.b as f32 * sa + dst_b * dst_a * inv_sa) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    pixels[offset + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+fn rounded_rect_sdf(px: f32, py: f32, dst: RectU32, radius: f32) -> f32 {
+    let half_w = dst.width as f32 * 0.5;
+    let half_h = dst.height as f32 * 0.5;
+    let r = radius.clamp(0.0, half_w.min(half_h));
+    let cx = dst.x as f32 + half_w;
+    let cy = dst.y as f32 + half_h;
+    let qx = (px - cx).abs() - (half_w - r);
+    let qy = (py - cy).abs() - (half_h - r);
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    outside + inside - r
+}
+
+fn scale_alpha(color: ColorRgba, coverage: f32) -> ColorRgba {
+    ColorRgba {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: (color.a as f32 * coverage).round().clamp(0.0, 255.0) as u8,
+    }
+}
+
+fn mul_u8(a: u8, b: u8) -> u8 {
+    ((a as u16 * b as u16 + 127) / 255) as u8
+}
+
+fn sample_texel(tex: &CachedTexture, tx: u32, ty: u32, tint: ColorRgba) -> ColorRgba {
+    let idx = (ty as usize) * (tex.width as usize) + (tx as usize);
+    match tex.format {
+        TextureFormat::Alpha8 => ColorRgba {
+            r: tint.r,
+            g: tint.g,
+            b: tint.b,
+            a: mul_u8(tint.a, tex.bytes[idx]),
+        },
+        TextureFormat::Rgba8 => {
+            let off = idx * 4;
+            ColorRgba {
+                r: mul_u8(tex.bytes[off], tint.r),
+                g: mul_u8(tex.bytes[off + 1], tint.g),
+                b: mul_u8(tex.bytes[off + 2], tint.b),
+                a: mul_u8(tex.bytes[off + 3], tint.a),
+            }
+        }
+    }
+}
+
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     let af = a as f32;
     let bf = b as f32;
@@ -157,7 +324,7 @@ fn lerp_rgba(start: ColorRgba, end: ColorRgba, t: f32) -> ColorRgba {
     }
 }
 
-/// Offline headless [`DisplayOutput`] simulator backed by an RGBA8 framebuffer.
+/// Offline headless [`DisplayOutput`] and [`DisplaySurfacePort`] simulator backed by an RGBA8 framebuffer.
 pub struct SimDisplayOutput {
     state: Mutex<SimState>,
 }
@@ -179,6 +346,7 @@ impl SimDisplayOutput {
                 height,
                 surface_epoch: 0,
                 pixels: vec![0u8; len],
+                textures: HashMap::new(),
                 presented_frames: 0,
             }),
         }
@@ -216,8 +384,12 @@ impl SimDisplayOutput {
         for op in &frame.ops {
             let active_clip = clip_stack.last().copied().unwrap_or(root_clip);
             match op {
-                DrawOp::Rect { dst, color, .. } => {
-                    state.fill_rect(*dst, active_clip, *color);
+                DrawOp::Rect { dst, color, radius } => {
+                    if *radius > 0.0 {
+                        state.fill_rounded_rect(*dst, active_clip, *color, *radius);
+                    } else {
+                        state.fill_rect(*dst, active_clip, *color);
+                    }
                 }
                 DrawOp::LinearGradient {
                     dst,
@@ -227,11 +399,21 @@ impl SimDisplayOutput {
                 } => {
                     state.fill_linear_gradient(*dst, active_clip, *start, *end, *angle_deg);
                 }
-                DrawOp::ShadowQuad { dst, color, .. } => {
-                    state.fill_rect(*dst, active_clip, *color);
+                DrawOp::ShadowQuad {
+                    dst,
+                    color,
+                    spread,
+                    radius,
+                } => {
+                    state.fill_shadow_quad(*dst, active_clip, *color, *spread, *radius);
                 }
-                DrawOp::TexturedQuad { dst, tint, .. } => {
-                    state.fill_rect(*dst, active_clip, *tint);
+                DrawOp::TexturedQuad {
+                    key,
+                    src_uv,
+                    dst,
+                    tint,
+                } => {
+                    state.fill_textured_quad(key, *src_uv, *dst, active_clip, *tint);
                 }
                 DrawOp::PushClip { rect } => {
                     let clipped = rect_clamp_to_viewport(*rect, active_clip);
@@ -305,6 +487,63 @@ impl DisplayOutput for SimDisplayOutput {
     fn handle_context_reset(&self, new_epoch: u64) -> ViewportSpec {
         let mut state = self.lock_state();
         state.surface_epoch = new_epoch;
+        state.textures.clear();
         state.viewport_spec()
+    }
+}
+
+impl DisplaySurfacePort for SimDisplayOutput {
+    fn viewport(&self) -> ViewportSpec {
+        self.lock_state().viewport_spec()
+    }
+
+    fn upload_texture(
+        &self,
+        epoch: u64,
+        key: TextureKey,
+        w: u32,
+        h: u32,
+        fmt: TextureFormat,
+        bytes: Bytes,
+    ) -> Result<(), SurfaceError> {
+        let mut state = self.lock_state();
+        check_surface_epoch(state.surface_epoch, epoch)?;
+        if w == 0 || h == 0 {
+            return Err(SurfaceError::UploadFailed {
+                message: format!("texture dimensions must be non-zero, got {w}x{h}"),
+            });
+        }
+        let bpp = match fmt {
+            TextureFormat::Rgba8 => 4usize,
+            TextureFormat::Alpha8 => 1usize,
+        };
+        let expected = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(bpp))
+            .ok_or_else(|| SurfaceError::UploadFailed {
+                message: format!("texture byte size overflow for {w}x{h}"),
+            })?;
+        if bytes.len() != expected {
+            return Err(SurfaceError::UploadFailed {
+                message: format!(
+                    "texture byte length mismatch for {fmt:?} {w}x{h}: expected {expected}, got {}",
+                    bytes.len()
+                ),
+            });
+        }
+        state.textures.insert(
+            key,
+            CachedTexture {
+                width: w,
+                height: h,
+                format: fmt,
+                bytes,
+            },
+        );
+        Ok(())
+    }
+
+    fn submit_ui_frame(&self, frame: UiFrame) -> Result<(), SurfaceError> {
+        self.render_frame(&frame)
     }
 }
