@@ -152,6 +152,12 @@ version = "0.1.0"
 [[package]]
 name = "ct-kernel-providers"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "http-port",
+ "provider-mock",
+ "provider-testkit",
+]
 
 [[package]]
 name = "ct-kernel-ui"
