@@ -1,0 +1,6 @@
+[
+  { "Toast": { "kind": "AudioFallback", "message": "Switched to HDMI audio" } },
+  { "PlaybackState": { "state_rev": 20, "snapshot": { "phase": "Playing", "gen": 7, "media_id": "ch-101", "position_sec": 120 } } },
+  { "AudioState": { "state_rev": 21, "snapshot": { "volume_pct": 65, "muted": false, "active_route": { "kind": "Hdmi", "device_id": "hdmi-0", "label": "HDMI Audio" }, "is_fallback": true } } },
+  { "HardwareKey": "VolumeUp" }
+]

@@ -1,0 +1,5 @@
+[
+  { "AudioRouteLost": { "device_id": "bt-headphones-1", "reason": "disconnected" } },
+  { "AudioRouteChanged": { "route": { "kind": "Hdmi", "device_id": "hdmi-0", "label": "HDMI Audio" }, "is_fallback": true } },
+  { "HardwareKey": "PlayPause" }
+]

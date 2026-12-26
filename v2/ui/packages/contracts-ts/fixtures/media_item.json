@@ -1,0 +1,4 @@
+[
+  { "id": "ch-101", "provider": "demo-iptv", "kind": "LiveChannel", "title": "News HD", "category": "News", "poster_asset": "poster-001", "duration_sec": null, "drm_scheme": "None" },
+  { "id": "mv-202", "provider": "demo-vod", "kind": "Movie", "title": "Night Horizon", "category": null, "poster_asset": null, "duration_sec": 5400, "drm_scheme": "Widevine" }
+]
