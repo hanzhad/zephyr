@@ -3,3 +3,11 @@ name = "kernel-router"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+contracts = { path = "../contracts" }
+kernel-catalog = { path = "../kernel-catalog" }
+kernel-device = { path = "../kernel-device" }
+kernel-eventbus = { path = "../kernel-eventbus" }
+kernel-playback = { path = "../kernel-playback" }
+kernel-ports = { path = "../kernel-ports" }

@@ -740,6 +740,14 @@ dependencies = [
 [[package]]
 name = "kernel-router"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "kernel-catalog",
+ "kernel-device",
+ "kernel-eventbus",
+ "kernel-playback",
+ "kernel-ports",
+]
 
 [[package]]
 name = "kernel-transport-inproc"
