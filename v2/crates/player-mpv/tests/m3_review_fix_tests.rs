@@ -57,6 +57,7 @@ struct ReviewFakeState {
     pending_events: VecDeque<QueuedEvent>,
     observed_properties: Vec<(u64, String, c_int)>,
     active_event: Option<Box<ActiveEvent>>,
+    fail_next_command: bool,
 }
 
 struct ActiveEvent {
@@ -110,6 +111,11 @@ unsafe extern "C" fn fake_set_option_string(
 }
 
 unsafe extern "C" fn fake_command(_ctx: *mut MpvHandle, _args: *const *const c_char) -> c_int {
+    let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+    if s.fail_next_command {
+        s.fail_next_command = false;
+        return -1;
+    }
     0
 }
 
@@ -525,5 +531,122 @@ fn zero_userdata_lifecycle_events_are_dropped_when_active_gen_is_zero() {
     assert!(
         events.is_empty(),
         "zero-userdata lifecycle events must be dropped when active_gen is 0, got {events:?}"
+    );
+}
+
+#[test]
+fn set_active_generation_without_load_file_does_not_shift_start_file_attribution() {
+    let _guard = lock_test_guard();
+    let mut initial = ReviewFakeState::default();
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_START_FILE,
+        reply_userdata: 0,
+    });
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_FILE_LOADED,
+        reply_userdata: 0,
+    });
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_SHUTDOWN,
+        reply_userdata: 0,
+    });
+    reset_state(initial);
+
+    let mut driver = LibMpvDriver::from_api(fake_api()).expect("from_api should succeed");
+    // Gen 1 sets active generation without calling load_file.
+    driver.set_active_generation(PlaybackGen(1));
+    // Gen 2 actually loads a file; START_FILE must attribute to gen 2, not gen 1.
+    driver.set_active_generation(PlaybackGen(2));
+    driver
+        .load_file("https://stream.example.invalid/gen2.m3u8")
+        .expect("load_file gen 2");
+
+    let events = drain_events(&mut driver);
+    assert_eq!(
+        events,
+        vec![MediaEvent::StreamReady {
+            gen: PlaybackGen(2),
+        }],
+        "set_active_generation without load_file must not shift START_FILE attribution; got {events:?}"
+    );
+}
+
+#[test]
+fn failed_load_file_and_stop_do_not_leave_stale_pending_starts() {
+    let _guard = lock_test_guard();
+    let mut initial = ReviewFakeState::default();
+    initial.fail_next_command = true;
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_START_FILE,
+        reply_userdata: 0,
+    });
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_FILE_LOADED,
+        reply_userdata: 0,
+    });
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_SHUTDOWN,
+        reply_userdata: 0,
+    });
+    reset_state(initial);
+
+    let mut driver = LibMpvDriver::from_api(fake_api()).expect("from_api should succeed");
+    driver.set_active_generation(PlaybackGen(1));
+    assert!(
+        driver
+            .load_file("https://stream.example.invalid/fail.m3u8")
+            .is_err(),
+        "failing load_file should return Err"
+    );
+    driver.set_active_generation(PlaybackGen(2));
+    driver
+        .load_file("https://stream.example.invalid/ok.m3u8")
+        .expect("load_file gen 2");
+
+    let events = drain_events(&mut driver);
+    assert_eq!(
+        events,
+        vec![MediaEvent::StreamReady {
+            gen: PlaybackGen(2),
+        }],
+        "failed load_file must not leave stale pending_starts entry; got {events:?}"
+    );
+
+    // Also verify stop_nonblocking and set_active_generation(0) clear stale pending_starts.
+    let mut second = ReviewFakeState::default();
+    second.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_START_FILE,
+        reply_userdata: 0,
+    });
+    second.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_FILE_LOADED,
+        reply_userdata: 0,
+    });
+    second.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_SHUTDOWN,
+        reply_userdata: 0,
+    });
+    reset_state(second);
+
+    driver.set_active_generation(PlaybackGen(3));
+    driver
+        .load_file("https://stream.example.invalid/stale.m3u8")
+        .expect("load_file gen 3");
+    driver
+        .stop_nonblocking()
+        .expect("stop_nonblocking should succeed");
+    driver.set_active_generation(PlaybackGen(0));
+    driver.set_active_generation(PlaybackGen(4));
+    driver
+        .load_file("https://stream.example.invalid/gen4.m3u8")
+        .expect("load_file gen 4");
+
+    let events = drain_events(&mut driver);
+    assert_eq!(
+        events,
+        vec![MediaEvent::StreamReady {
+            gen: PlaybackGen(4),
+        }],
+        "stop_nonblocking / gen 0 must clear stale pending_starts; got {events:?}"
     );
 }

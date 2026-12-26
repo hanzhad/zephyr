@@ -210,7 +210,6 @@ pub struct LibMpvDriver {
     redacted_logs: Vec<String>,
     active_gen: Arc<Mutex<Option<PlaybackGen>>>,
     pending_starts: Arc<Mutex<VecDeque<PlaybackGen>>>,
-    pending_from_set_gen: Option<PlaybackGen>,
     pump_stop: Arc<AtomicBool>,
     pump_thread: Option<JoinHandle<()>>,
 }
@@ -283,7 +282,6 @@ impl LibMpvDriver {
             redacted_logs: Vec::new(),
             active_gen: Arc::new(Mutex::new(None)),
             pending_starts: Arc::new(Mutex::new(VecDeque::new())),
-            pending_from_set_gen: None,
             pump_stop: Arc::new(AtomicBool::new(false)),
             pump_thread: None,
         };
@@ -372,11 +370,12 @@ impl LibMpvDriver {
     /// Sets the active playback generation used to fence events from the event pump.
     pub fn set_active_generation(&mut self, gen: PlaybackGen) {
         *self.active_gen.lock().unwrap_or_else(|e| e.into_inner()) = Some(gen);
-        self.pending_starts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(gen);
-        self.pending_from_set_gen = Some(gen);
+        if gen.0 == 0 {
+            self.pending_starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
     }
 
     /// Returns the currently active playback generation, if any.
@@ -416,6 +415,10 @@ impl LibMpvDriver {
     pub fn stop_nonblocking(&mut self) -> Result<(), MpvError> {
         let res = self.send_command(&["stop"]);
         *self.active_gen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.pending_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         res
     }
 
@@ -492,7 +495,7 @@ impl MpvDriver for LibMpvDriver {
         if res.is_ok() {
             let active = *self.active_gen.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(gen) = active {
-                if self.pending_from_set_gen.take() != Some(gen) {
+                if gen.0 != 0 {
                     self.pending_starts
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
