@@ -9,6 +9,7 @@ import type {
   KeyCode,
   PlaybackGen,
   PlaybackSnapshot,
+  ProviderError,
   ToastKind,
 } from "contracts-ts";
 import type { KernelClientPort, Unsubscribe } from "ui-ports";
@@ -30,6 +31,20 @@ export interface RemoteState {
 /** Listener notified whenever RemoteState changes. */
 export type RemoteStateListener = (state: RemoteState) => void;
 
+/** Minimal catalog search response item. */
+export interface CatalogSearchItem {
+  id: string;
+  title: string;
+  [key: string]: unknown;
+}
+
+/** Minimal fetch signature used by searchCatalog. */
+export type FetchLike = (url: string) => Promise<{
+  ok: boolean;
+  status: number;
+  json(): Promise<unknown>;
+}>;
+
 /** Companion remote controller interface. */
 export interface RemoteController {
   pressKey(key: KeyCode): Promise<void>;
@@ -45,6 +60,214 @@ export interface RemoteController {
   getState(): RemoteState;
   subscribe(listener: RemoteStateListener): Unsubscribe;
   dispose(): void;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/** Map a typed ProviderError to a user-facing ToastNotification. */
+export function formatProviderErrorToast(error: ProviderError): ToastNotification {
+  if ("DrmUnsupported" in error) {
+    return {
+      kind: "Error",
+      message: `DRM unsupported: ${error.DrmUnsupported.scheme}`,
+    };
+  }
+  if ("AuthRequired" in error) {
+    return {
+      kind: "Error",
+      message: `Authentication required: ${error.AuthRequired.provider}`,
+    };
+  }
+  if ("VaultLocked" in error) {
+    return {
+      kind: "Warning",
+      message: `Vault locked: ${error.VaultLocked.provider}`,
+    };
+  }
+  if ("RateLimited" in error) {
+    const retry = error.RateLimited.retry_after_sec;
+    return {
+      kind: "Warning",
+      message: retry !== null ? `Rate limited; retry in ${retry}s` : "Rate limited; retry shortly",
+    };
+  }
+  if ("Network" in error) {
+    return {
+      kind: "Error",
+      message: `Network error: ${error.Network.message}`,
+    };
+  }
+  return {
+    kind: "Warning",
+    message: `Not found: ${error.NotFound.resource}`,
+  };
+}
+
+/** Query the local catalog search endpoint with a URL-encoded query string. */
+export async function searchCatalog(
+  query: string,
+  fetchImpl?: FetchLike,
+): Promise<CatalogSearchItem[]> {
+  const fn = fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+  const url = `/api/v1/catalog/search?q=${encodeURIComponent(query)}`;
+  const res = await fn(url);
+  if (!res.ok) {
+    throw new Error(`Catalog search failed with HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return Array.isArray(data) ? (data as CatalogSearchItem[]) : [];
+}
+
+/** Render the dark-glass companion Phone Remote PWA HTML speaking protocol v1 WS envelopes. */
+export function renderRemoteHtml(state?: Partial<RemoteState>): string {
+  const toast = state?.lastToast ?? null;
+  const volume = state?.audio?.volume_pct ?? 100;
+  const muted = state?.audio?.muted ?? false;
+  const query = escapeHtml(state?.searchQuery ?? "");
+  const phase = escapeHtml(state?.playback?.phase ?? "Idle");
+  const toastHtml = toast
+    ? `<div id="toast" class="toast toast-${escapeHtml(toast.kind.toLowerCase())}" role="status">${escapeHtml(toast.kind)}: ${escapeHtml(toast.message)}</div>`
+    : `<div id="toast" class="toast hidden" role="status"></div>`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Phone Remote</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    font-family: system-ui, -apple-system, sans-serif;
+    background: radial-gradient(circle at top, #1f2937, #0b0f17 65%);
+    color: #f3f4f6;
+    display: flex;
+    justify-content: center;
+    padding: 16px;
+  }
+  .shell { width: 100%; max-width: 420px; display: grid; gap: 14px; }
+  .glass {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 18px;
+    padding: 14px;
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+  }
+  .toast { padding: 10px 12px; border-radius: 12px; font-size: 13px; }
+  .toast.hidden { display: none; }
+  .toast-error { background: rgba(220, 38, 38, 0.25); border: 1px solid rgba(248, 113, 113, 0.5); }
+  .toast-warning { background: rgba(217, 119, 6, 0.25); border: 1px solid rgba(251, 191, 36, 0.5); }
+  .row { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+  .dpad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  button {
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.1);
+    color: inherit;
+    border-radius: 12px;
+    padding: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  input[type="search"] {
+    flex: 1;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(0, 0, 0, 0.28);
+    color: inherit;
+    border-radius: 12px;
+    padding: 10px 12px;
+  }
+  input[type="range"] { flex: 1; }
+  h2 { margin: 0 0 8px; font-size: 14px; opacity: 0.85; }
+  ul { margin: 8px 0 0; padding-left: 18px; font-size: 13px; }
+</style>
+</head>
+<body>
+  <main class="shell">
+    ${toastHtml}
+    <section class="glass row" aria-label="Playback status">
+      <span>State: <strong id="phase">${phase}</strong></span>
+      <button type="button" data-key="PlayPause">Play / Pause</button>
+    </section>
+    <section class="glass" aria-label="Search">
+      <form id="search-form" class="row">
+        <input id="search-input" type="search" value="${query}" placeholder="Search catalog..." />
+        <button type="submit">Search</button>
+      </form>
+      <ul id="search-results"></ul>
+    </section>
+    <section class="glass dpad" aria-label="D-Pad">
+      <span></span>
+      <button type="button" data-key="Up">Up</button>
+      <span></span>
+      <button type="button" data-key="Left">Left</button>
+      <button type="button" data-key="Select">OK</button>
+      <button type="button" data-key="Right">Right</button>
+      <span></span>
+      <button type="button" data-key="Down">Down</button>
+      <span></span>
+    </section>
+    <section class="glass row" aria-label="Navigation">
+      <button type="button" data-key="Back">Back</button>
+      <button type="button" data-key="Home">Home</button>
+    </section>
+    <section class="glass row" aria-label="Volume and Mute">
+      <button type="button" data-key="VolumeDown">Vol -</button>
+      <input id="volume-slider" type="range" min="0" max="100" value="${volume}" aria-label="Volume" />
+      <button type="button" data-key="VolumeUp">Vol +</button>
+      <button type="button" data-key="Mute" aria-pressed="${muted ? "true" : "false"}">Mute</button>
+    </section>
+    <section class="glass" aria-label="Browse and EPG">
+      <h2>Browse / EPG</h2>
+      <div id="epg-list">Live channels and guide ready.</div>
+    </section>
+  </main>
+  <script>
+    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+    const SocketCtor = Reflect.get(globalThis, "WebSocket");
+    const ws = typeof SocketCtor === "function"
+      ? new SocketCtor(wsProto + "//" + location.host + "/ws")
+      : null;
+    function sendCmd(payload) {
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ protocol: { version: 1 }, payload }));
+      }
+    }
+    document.querySelectorAll("[data-key]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        sendCmd({ HardwareKey: btn.getAttribute("data-key") });
+      });
+    });
+    document.getElementById("volume-slider").addEventListener("input", (ev) => {
+      const level_pct = Number(ev.target.value);
+      sendCmd({ AudioControl: { SetVolume: { level_pct } } });
+    });
+    document.getElementById("search-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const q = document.getElementById("search-input").value;
+      const res = await fetch("/api/v1/catalog/search?q=" + encodeURIComponent(q));
+      const items = res.ok ? await res.json() : [];
+      const list = document.getElementById("search-results");
+      list.textContent = "";
+      for (const item of items) {
+        const li = document.createElement("li");
+        li.textContent = item.title || item.id;
+        list.appendChild(li);
+      }
+    });
+  </script>
+</body>
+</html>`;
 }
 
 function clampVolumePct(levelPct: number): number {
