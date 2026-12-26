@@ -28,10 +28,38 @@ pub fn parse_operstate(raw: &str) -> bool {
     raw.trim() == "up"
 }
 
+/// Parses signal level in dBm for `iface` from Linux `/proc/net/wireless` contents.
+///
+/// Returns `None` when the interface is absent, the content is empty or contains
+/// only headers, or the signal level column cannot be parsed as an integer.
+pub fn parse_proc_net_wireless(content: &str, iface: &str) -> Option<i32> {
+    for line in content.lines() {
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim() != iface {
+            continue;
+        }
+        let level_raw = rest.split_whitespace().nth(2)?;
+        let normalized = level_raw.strip_suffix('.').unwrap_or(level_raw);
+        return normalized.parse::<i32>().ok();
+    }
+    None
+}
+
 /// Read-only port for querying the current network status snapshot.
 pub trait WifiStatusPort: Send + Sync {
     /// Returns the current network status snapshot.
     fn status(&self) -> NetworkStatus;
+}
+
+/// Read-only probe for wireless interface metadata (SSID and signal strength).
+pub trait WifiProbe: Send + Sync {
+    /// Returns the associated Wi-Fi SSID for `iface`, if available.
+    fn ssid(&self, iface: &str) -> Option<String>;
+
+    /// Returns the signal strength in dBm for `iface`, if available.
+    fn signal_dbm(&self, iface: &str) -> Option<i32>;
 }
 
 /// In-memory fake implementation of [`WifiStatusPort`] for tests and callers.
