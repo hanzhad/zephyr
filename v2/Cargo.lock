@@ -683,6 +683,10 @@ version = "0.1.0"
 [[package]]
 name = "kernel-eventbus"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "kernel-ports",
+]
 
 [[package]]
 name = "kernel-health"
@@ -1407,6 +1411,12 @@ dependencies = [
 [[package]]
 name = "ui-screen-tv"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "contracts",
+ "ct-screen-os-assets",
+ "ui-scene-ir",
+]
 
 [[package]]
 name = "unicode-ident"
