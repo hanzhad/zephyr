@@ -174,6 +174,7 @@ fn bounded_bus_is_drop_safe_and_never_panics_when_subscriber_is_slow() {
     for event in &received {
         assert!(published.contains(event));
     }
+    assert_eq!(received, vec![toast("e4"), toast("e5")]);
 }
 
 #[test]

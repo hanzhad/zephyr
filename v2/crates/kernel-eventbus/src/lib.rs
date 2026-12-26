@@ -86,26 +86,14 @@ impl EventBus {
     ///
     /// Publishing with zero subscribers is a no-op and always returns `Ok(())`.
     pub fn publish(&self, event: CoreEvent) -> Result<(), PortError> {
-        let (capacity, targets): (Option<usize>, Vec<Arc<Mutex<VecDeque<CoreEvent>>>>) = {
-            let state = lock_unpoisoned(&self.inner);
-            if state.subscribers.is_empty() {
-                return Ok(());
-            }
-            let targets = state
-                .subscribers
-                .iter()
-                .map(|entry| Arc::clone(&entry.queue))
-                .collect();
-            (state.capacity, targets)
-        };
-
-        if capacity == Some(0) {
+        let state = lock_unpoisoned(&self.inner);
+        if state.subscribers.is_empty() || state.capacity == Some(0) {
             return Ok(());
         }
 
-        let last_idx = targets.len() - 1;
+        let last_idx = state.subscribers.len() - 1;
         let mut event = Some(event);
-        for (idx, queue) in targets.into_iter().enumerate() {
+        for (idx, entry) in state.subscribers.iter().enumerate() {
             let item = if idx == last_idx {
                 match event.take() {
                     Some(ev) => ev,
@@ -117,8 +105,8 @@ impl EventBus {
                     None => break,
                 }
             };
-            let mut buf = lock_unpoisoned(&queue);
-            if let Some(cap) = capacity {
+            let mut buf = lock_unpoisoned(&entry.queue);
+            if let Some(cap) = state.capacity {
                 while buf.len() >= cap {
                     buf.pop_front();
                 }
@@ -158,5 +146,60 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         let mut state = lock_unpoisoned(&self.bus);
         state.subscribers.retain(|entry| entry.id != self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::kernel::ToastKind;
+    use std::sync::Barrier;
+    use std::thread;
+
+    fn toast(message: String) -> CoreEvent {
+        CoreEvent::Toast {
+            kind: ToastKind::Info,
+            message,
+        }
+    }
+
+    #[test]
+    fn concurrent_publishers_deliver_identical_fifo_order_to_all_subscribers() {
+        const EVENTS_PER_PUBLISHER: usize = 200;
+
+        let bus = EventBus::new();
+        let sub_a = bus.subscribe();
+        let sub_b = bus.subscribe();
+        let barrier = Arc::new(Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for publisher_id in 0..2 {
+            let bus = bus.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for i in 0..EVENTS_PER_PUBLISHER {
+                    let event = toast(format!("p{publisher_id}-{i}"));
+                    bus.publish(event).expect("publish should succeed");
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("publisher thread should finish");
+        }
+
+        let mut received_a = Vec::with_capacity(EVENTS_PER_PUBLISHER * 2);
+        while let Some(event) = sub_a.try_recv() {
+            received_a.push(event);
+        }
+
+        let mut received_b = Vec::with_capacity(EVENTS_PER_PUBLISHER * 2);
+        while let Some(event) = sub_b.try_recv() {
+            received_b.push(event);
+        }
+
+        assert_eq!(received_a.len(), EVENTS_PER_PUBLISHER * 2);
+        assert_eq!(received_a, received_b);
     }
 }
