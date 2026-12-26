@@ -199,12 +199,16 @@ export function createWsKernelTransport(
 
   return {
     send(command: ClientCommand): Promise<void> {
-      const frame = encodeCommandFrame(command);
-      if (disposed || socket === null || socket.readyState !== 1) {
-        return Promise.reject(new Error("WS transport is not connected"));
+      try {
+        const frame = encodeCommandFrame(command);
+        if (disposed || socket === null || socket.readyState !== 1) {
+          return Promise.reject(new Error("WS transport is not connected"));
+        }
+        socket.send(frame);
+        return Promise.resolve();
+      } catch (err) {
+        return Promise.reject(err);
       }
-      socket.send(frame);
-      return Promise.resolve();
     },
 
     subscribe(listener: EventListener): Unsubscribe {
