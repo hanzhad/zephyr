@@ -117,10 +117,12 @@ pub fn textured_quad_shader() -> ShaderProgramSource {
 precision mediump float;
 varying vec2 v_uv;
 uniform sampler2D u_tex;
+uniform vec4 u_src_uv;
 uniform vec4 u_tint;
 uniform float u_is_alpha8;
 void main() {
-    vec4 texel = texture2D(u_tex, v_uv);
+    vec2 uv = mix(u_src_uv.xy, u_src_uv.zw, v_uv);
+    vec4 texel = texture2D(u_tex, uv);
     vec3 rgb = mix(texel.rgb * u_tint.rgb, u_tint.rgb, u_is_alpha8);
     gl_FragColor = vec4(rgb, texel.a * u_tint.a);
 }
@@ -201,9 +203,10 @@ impl GlesRenderer {
         let texture_id = self.gl.gen_texture().map_err(upload_err)?;
         self.gl.bind_texture(texture_id);
         self.gl.pixel_storei(GL_UNPACK_ALIGNMENT, alignment);
-        self.gl
-            .tex_image_2d(width, height, gl_format, bytes)
-            .map_err(upload_err)?;
+        if let Err(err) = self.gl.tex_image_2d(width, height, gl_format, bytes) {
+            self.gl.delete_texture(texture_id);
+            return Err(upload_err(err));
+        }
 
         let previous = lock_unpoisoned(&self.textures).insert(
             key,
