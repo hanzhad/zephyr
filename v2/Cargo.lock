@@ -891,6 +891,13 @@ dependencies = [
 [[package]]
 name = "provider-sweettv"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "http-port",
+ "provider-testkit",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "provider-testkit"
