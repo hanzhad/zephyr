@@ -74,7 +74,7 @@ fn encode_frame<T: Serialize>(payload: &T) -> Result<String, FrameError> {
 
 fn decode_frame<T: DeserializeOwned>(raw: &str) -> Result<T, FrameError> {
     validate_frame_size(raw, MAX_FRAME_BYTES)?;
-    let envelope: FrameEnvelope<T> =
+    let envelope: FrameEnvelope<serde_json::Value> =
         serde_json::from_str(raw).map_err(|_| FrameError::MalformedJson)?;
     if envelope.protocol.version != KERNEL_PROTOCOL_VERSION {
         return Err(FrameError::VersionMismatch {
@@ -82,5 +82,22 @@ fn decode_frame<T: DeserializeOwned>(raw: &str) -> Result<T, FrameError> {
             actual: envelope.protocol.version,
         });
     }
-    Ok(envelope.payload)
+    serde_json::from_value(envelope.payload).map_err(|_| FrameError::MalformedJson)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_v2_frame_with_unknown_payload_shape_as_version_mismatch() {
+        let raw = r#"{"protocol":{"version":2},"payload":{"NewV2Variant":{}}}"#;
+        let expected = FrameError::VersionMismatch {
+            expected: KERNEL_PROTOCOL_VERSION,
+            actual: 2,
+        };
+
+        assert_eq!(decode_command_frame(raw), Err(expected.clone()));
+        assert_eq!(decode_event_frame(raw), Err(expected));
+    }
 }
