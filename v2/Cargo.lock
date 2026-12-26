@@ -697,6 +697,33 @@ dependencies = [
 [[package]]
 name = "kernel"
 version = "0.1.0"
+dependencies = [
+ "audio",
+ "bytes",
+ "catalog",
+ "compositor",
+ "contracts",
+ "data-bundle",
+ "display",
+ "hal-cec",
+ "hal-input",
+ "hal-wifi",
+ "kernel-catalog",
+ "kernel-device",
+ "kernel-eventbus",
+ "kernel-playback",
+ "kernel-ports",
+ "kernel-router",
+ "kernel-transport-inproc",
+ "kernel-transport-ws",
+ "os-runtime",
+ "player-mpv",
+ "provider-registry",
+ "search",
+ "thiserror",
+ "userstate",
+ "vault",
+]
 
 [[package]]
 name = "kernel-catalog"
