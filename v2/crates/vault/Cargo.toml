@@ -3,3 +3,9 @@ name = "vault"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+contracts = { path = "../contracts" }
+
+[dev-dependencies]
+ct-kernel-data = { path = "../ct-kernel-data" }
