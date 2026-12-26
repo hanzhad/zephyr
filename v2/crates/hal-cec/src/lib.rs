@@ -8,9 +8,11 @@ use contracts::common::KeyCode;
 
 mod linux;
 
+#[cfg(target_os = "linux")]
+pub use linux::LinuxCecFdApi;
 pub use linux::{
-    parse_cec_frame, CecFdApi, CecReceiveError, LinuxCecInput, CEC_MODE_FOLLOWER,
-    CEC_OPEN_FLAGS_RDWR_NONBLOCK,
+    parse_cec_frame, CecFdApi, CecMsg, CecReceiveError, LinuxCecInput, CEC_IOCTL_RECEIVE,
+    CEC_IOCTL_S_MODE, CEC_MODE_FOLLOWER, CEC_OPEN_FLAGS_RDWR_NONBLOCK,
 };
 
 /// Maps an HDMI-CEC User Control Code byte to a canonical [`KeyCode`].
