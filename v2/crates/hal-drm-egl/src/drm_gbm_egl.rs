@@ -36,6 +36,28 @@ pub trait DrmGbmEglApi: Send + Sync {
 
     /// Terminates an EGL display handle previously returned by [`Self::init_egl`].
     fn terminate_egl(&self, _egl_handle: u64) {}
+
+    /// Creates an EGL surface for the given display handle and dimensions.
+    fn create_egl_surface(
+        &self,
+        _egl_handle: u64,
+        _width: u32,
+        _height: u32,
+    ) -> Result<u64, DrmError> {
+        Err(DrmError::Unsupported(
+            "create_egl_surface is not implemented by this DrmGbmEglApi".into(),
+        ))
+    }
+
+    /// Makes `surface_handle` current on `egl_handle`.
+    fn make_current(&self, _egl_handle: u64, _surface_handle: u64) -> Result<(), DrmError> {
+        Err(DrmError::Unsupported(
+            "make_current is not implemented by this DrmGbmEglApi".into(),
+        ))
+    }
+
+    /// Destroys an EGL surface previously returned by [`Self::create_egl_surface`].
+    fn destroy_egl_surface(&self, _egl_handle: u64, _surface_handle: u64) {}
 }
 
 /// Builds a [`GlProcResolver`] closure backed by the given [`DrmGbmEglApi`].
@@ -107,10 +129,14 @@ pub struct DrmGbmEglBackend {
     egl_handle: u64,
     tracker: PageFlipTracker,
     dimensions: Mutex<(u32, u32)>,
+    active_surface: Mutex<Option<u64>>,
 }
 
 impl Drop for DrmGbmEglBackend {
     fn drop(&mut self) {
+        if let Some(surface) = lock_unpoisoned(&self.active_surface).take() {
+            self.api.destroy_egl_surface(self.egl_handle, surface);
+        }
         self.api.terminate_egl(self.egl_handle);
         self.api.destroy_gbm_device(self.gbm_device);
         self.api.close_drm(self.drm_fd);
@@ -151,6 +177,7 @@ impl DrmGbmEglBackend {
             egl_handle,
             tracker: PageFlipTracker::new(1),
             dimensions: Mutex::new((width, height)),
+            active_surface: Mutex::new(None),
         })
     }
 
@@ -164,6 +191,27 @@ impl DrmGbmEglBackend {
 
     pub fn current_epoch(&self) -> u64 {
         self.tracker.current_epoch()
+    }
+
+    /// Returns the handle of the currently bound EGL surface, if any.
+    pub fn active_surface(&self) -> Option<u64> {
+        *lock_unpoisoned(&self.active_surface)
+    }
+
+    /// Creates an EGL surface for the current dimensions, makes it current,
+    /// and stores it as the active surface for teardown before `terminate_egl`.
+    pub fn bind_egl_surface(&self) -> Result<u64, DrmError> {
+        let (width, height) = *lock_unpoisoned(&self.dimensions);
+        let surface = self.api.create_egl_surface(self.egl_handle, width, height)?;
+        if let Err(err) = self.api.make_current(self.egl_handle, surface) {
+            self.api.destroy_egl_surface(self.egl_handle, surface);
+            return Err(err);
+        }
+        let previous = lock_unpoisoned(&self.active_surface).replace(surface);
+        if let Some(prev_surface) = previous {
+            self.api.destroy_egl_surface(self.egl_handle, prev_surface);
+        }
+        Ok(surface)
     }
 
     /// Advances the surface epoch and updates viewport dimensions.

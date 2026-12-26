@@ -10,6 +10,7 @@ use contracts::display::{SurfaceError, ViewportSpec};
 
 mod drm_gbm_egl;
 mod fb;
+mod gles;
 mod linux;
 
 pub use drm_gbm_egl::{
@@ -17,6 +18,11 @@ pub use drm_gbm_egl::{
     RuntimeDrmGbmEglApi, LIBDRM_SONAME, LIBEGL_SONAME, LIBGBM_SONAME,
 };
 pub use fb::{DrmError, LinuxFbScanout};
+pub use gles::{
+    linear_gradient_shader, rect_sdf_shader, shadow_quad_shader, textured_quad_shader, GlesApi,
+    GlesRenderer, ShaderProgramSource, GL_ALPHA, GL_RGBA, GL_SCISSOR_TEST, GL_UNPACK_ALIGNMENT,
+    LIBGLESV2_SONAME,
+};
 pub use linux::LinuxDrmBackend;
 
 /// Object-safe boundary for DRM/GBM/EGL display presentation and hotplug events.
