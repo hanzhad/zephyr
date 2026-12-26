@@ -81,7 +81,8 @@ impl<T: HttpTransport> MediaProvider for SweetTvProvider<T> {
     }
 
     fn fetch_catalog(&self, scope: &str) -> Result<Vec<MediaItem>, ProviderError> {
-        let url = format!("{}/v1/catalog?scope={scope}", self.base_url);
+        let encoded_scope = encode_uri_component(scope);
+        let url = format!("{}/v1/catalog?scope={encoded_scope}", self.base_url);
         let payload: CatalogResponse = self.get_json(&url, &format!("catalog:{scope}"))?;
 
         Ok(payload
@@ -101,8 +102,10 @@ impl<T: HttpTransport> MediaProvider for SweetTvProvider<T> {
     }
 
     fn fetch_epg(&self, channel_id: &str, day_utc: &str) -> Result<Vec<EpgEntry>, ProviderError> {
+        let encoded_channel_id = encode_uri_component(channel_id);
+        let encoded_day = encode_uri_component(day_utc);
         let url = format!(
-            "{}/v1/epg?channel_id={channel_id}&day={day_utc}",
+            "{}/v1/epg?channel_id={encoded_channel_id}&day={encoded_day}",
             self.base_url
         );
         let payload: EpgResponse = self.get_json(&url, &format!("epg:{channel_id}:{day_utc}"))?;
@@ -121,7 +124,8 @@ impl<T: HttpTransport> MediaProvider for SweetTvProvider<T> {
     }
 
     fn resolve_stream(&self, media_id: &str) -> Result<ResolvedStream, ProviderError> {
-        let url = format!("{}/v1/stream/{media_id}", self.base_url);
+        let encoded_media_id = encode_uri_component(media_id);
+        let url = format!("{}/v1/stream/{encoded_media_id}", self.base_url);
         let payload: StreamResponse = self.get_json(&url, &format!("stream:{media_id}"))?;
         let drm_scheme: DrmScheme = payload.drm_scheme.into();
 
@@ -137,6 +141,21 @@ impl<T: HttpTransport> MediaProvider for SweetTvProvider<T> {
             is_live: payload.is_live,
         })
     }
+}
+
+fn encode_uri_component(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    encoded
 }
 
 fn parse_retry_after(headers: &[(String, String)]) -> Option<u64> {
@@ -224,5 +243,78 @@ impl From<DrmSchemeWire> for DrmScheme {
             DrmSchemeWire::PlayReady => Self::PlayReady,
             DrmSchemeWire::FairPlay => Self::FairPlay,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_port::fake::FakeHttpTransport;
+    use http_port::{HostPolicy, HttpResponse};
+
+    fn make_test_provider() -> (SweetTvProvider<FakeHttpTransport>, FakeHttpTransport) {
+        let transport = FakeHttpTransport::new();
+        let policy = HostPolicy::from_allowed_hosts(["api.sweet.tv"]);
+        let http = HostScopedHttp::new(transport.clone(), policy);
+        (SweetTvProvider::new(http, "https://api.sweet.tv"), transport)
+    }
+
+    #[test]
+    fn encode_uri_component_encodes_reserved_and_utf8_bytes() {
+        assert_eq!(encode_uri_component("AZaz09-_.~"), "AZaz09-_.~");
+        assert_eq!(encode_uri_component("a&b=c#d/e?f g"), "a%26b%3Dc%23d%2Fe%3Ff%20g");
+        assert_eq!(encode_uri_component("é"), "%C3%A9");
+    }
+
+    #[test]
+    fn fetch_catalog_percent_encodes_scope() {
+        let (provider, transport) = make_test_provider();
+        transport.push_response(Ok(HttpResponse::new(200, br#"{"items":[]}"#.to_vec())));
+
+        let _ = provider.fetch_catalog("all&extra=1").expect("catalog ok");
+
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].url,
+            "https://api.sweet.tv/v1/catalog?scope=all%26extra%3D1"
+        );
+    }
+
+    #[test]
+    fn fetch_epg_percent_encodes_channel_and_day() {
+        let (provider, transport) = make_test_provider();
+        transport.push_response(Ok(HttpResponse::new(200, br#"{"entries":[]}"#.to_vec())));
+
+        let _ = provider
+            .fetch_epg("stv-live-1&day=1999-01-01#", "2026-01-01")
+            .expect("epg ok");
+
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].url,
+            "https://api.sweet.tv/v1/epg?channel_id=stv-live-1%26day%3D1999-01-01%23&day=2026-01-01"
+        );
+    }
+
+    #[test]
+    fn resolve_stream_percent_encodes_media_id() {
+        let (provider, transport) = make_test_provider();
+        transport.push_response(Ok(HttpResponse::new(
+            200,
+            br#"{"media_id":"x","uri":"https://api.sweet.tv/s","drm_scheme":"none","expires_at_epoch_sec":null,"is_live":false}"#.to_vec(),
+        )));
+
+        let _ = provider
+            .resolve_stream("../catalog?scope=all")
+            .expect("stream ok");
+
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].url,
+            "https://api.sweet.tv/v1/stream/..%2Fcatalog%3Fscope%3Dall"
+        );
     }
 }
