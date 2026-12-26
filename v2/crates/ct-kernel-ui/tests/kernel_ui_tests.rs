@@ -157,8 +157,8 @@ fn fixture_ui_frame_round_trips_cleanly() {
 fn fixture_os_event_round_trips_cleanly() {
     let (events, _): (Vec<OsEvent>, Value) = assert_round_trip(
         "os_event.json",
-        serde_json::from_str,
-        serde_json::to_value,
+        |s| serde_json::from_str(s),
+        |v| serde_json::to_value(v),
     );
     assert_eq!(events.len(), 3);
     assert!(events
@@ -174,8 +174,8 @@ fn fixture_os_event_round_trips_cleanly() {
 fn fixture_client_command_round_trips_cleanly() {
     let (commands, raw_values): (Vec<ClientCommand>, Value) = assert_round_trip(
         "client_command.json",
-        serde_json::from_str,
-        serde_json::to_value,
+        |s| serde_json::from_str(s),
+        |v| serde_json::to_value(v),
     );
     assert_eq!(commands.len(), 10);
     assert!(commands.iter().any(|cmd| matches!(
@@ -209,8 +209,8 @@ fn fixture_client_command_round_trips_cleanly() {
 fn fixture_core_event_round_trips_cleanly() {
     let (events, _): (Vec<CoreEvent>, Value) = assert_round_trip(
         "core_event.json",
-        serde_json::from_str,
-        serde_json::to_value,
+        |s| serde_json::from_str(s),
+        |v| serde_json::to_value(v),
     );
     assert_eq!(events.len(), 4);
     assert!(events.iter().any(|e| matches!(e, CoreEvent::Toast { .. })));
@@ -229,8 +229,8 @@ fn fixture_core_event_round_trips_cleanly() {
 fn fixture_provider_error_round_trips_cleanly() {
     let (errors, _): (Vec<ProviderError>, Value) = assert_round_trip(
         "provider_error.json",
-        serde_json::from_str,
-        serde_json::to_value,
+        |s| serde_json::from_str(s),
+        |v| serde_json::to_value(v),
     );
     assert_eq!(errors.len(), 7);
     assert!(errors
@@ -266,8 +266,8 @@ fn fixture_provider_error_round_trips_cleanly() {
 fn fixture_media_item_round_trips_cleanly() {
     let (items, _): (Vec<MediaItem>, Value) = assert_round_trip(
         "media_item.json",
-        serde_json::from_str,
-        serde_json::to_value,
+        |s| serde_json::from_str(s),
+        |v| serde_json::to_value(v),
     );
     assert_eq!(items.len(), 2);
 }
