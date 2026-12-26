@@ -8,9 +8,14 @@ use std::sync::{Mutex, MutexGuard};
 
 use contracts::display::{SurfaceError, ViewportSpec};
 
+mod drm_gbm_egl;
 mod fb;
 mod linux;
 
+pub use drm_gbm_egl::{
+    make_gl_proc_resolver, DrmGbmEglApi, DrmGbmEglBackend, GlProcResolver, PageFlipTracker,
+    RuntimeDrmGbmEglApi, LIBDRM_SONAME, LIBEGL_SONAME, LIBGBM_SONAME,
+};
 pub use fb::{DrmError, LinuxFbScanout};
 pub use linux::LinuxDrmBackend;
 

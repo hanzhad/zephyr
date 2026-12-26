@@ -15,6 +15,8 @@ pub enum DrmError {
     Io(io::Error),
     /// A sysfs metadata file contained invalid or unsupported geometry.
     InvalidGeometry(String),
+    /// The requested operation is not supported by the active backend.
+    Unsupported(String),
     /// The framebuffer reported an unsupported bits-per-pixel value.
     UnsupportedBpp(u32),
     /// The supplied RGBA frame dimensions did not match the framebuffer geometry.
@@ -36,6 +38,7 @@ impl fmt::Display for DrmError {
         match self {
             Self::Io(err) => write!(f, "framebuffer I/O error: {err}"),
             Self::InvalidGeometry(msg) => write!(f, "invalid framebuffer geometry: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported DRM/EGL operation: {msg}"),
             Self::UnsupportedBpp(bpp) => write!(f, "unsupported framebuffer bits per pixel: {bpp}"),
             Self::DimensionMismatch {
                 expected_width,
