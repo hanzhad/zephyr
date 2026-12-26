@@ -64,7 +64,7 @@ pub enum SceneNode {
 /// rather than emitting solid-rectangle placeholders.
 pub fn lower_to_frame(root: &SceneNode, frame_id: u64, viewport: ViewportSpec) -> UiFrame {
     let mut ops = Vec::new();
-    lower_node(root, None, &mut ops);
+    let _ = lower_node(root, None, false, &mut ops);
     UiFrame {
         frame_id,
         surface_epoch: viewport.surface_epoch,
@@ -88,7 +88,7 @@ pub fn lower_to_frame_with_atlas(
     atlas: &mut FontAtlas,
 ) -> UiFrame {
     let mut ops = Vec::new();
-    lower_node(root, Some(atlas), &mut ops);
+    let _ = lower_node(root, Some(atlas), false, &mut ops);
     UiFrame {
         frame_id,
         surface_epoch: viewport.surface_epoch,
@@ -103,11 +103,41 @@ pub fn lower_to_frame_with_atlas(
     }
 }
 
-fn lower_node(node: &SceneNode, mut atlas: Option<&mut FontAtlas>, ops: &mut Vec<DrawOp>) {
+/// Lowers a `SceneNode` tree into a canonical `UiFrame`, rasterizing
+/// `SceneNode::Text` nodes into per-glyph `DrawOp::TexturedQuad` ops via `atlas`
+/// and returning `Err(FontError)` if any glyph fails to rasterize.
+pub fn lower_to_frame_with_atlas_checked(
+    root: &SceneNode,
+    frame_id: u64,
+    viewport: ViewportSpec,
+    atlas: &mut FontAtlas,
+) -> Result<UiFrame, FontError> {
+    let mut ops = Vec::new();
+    lower_node(root, Some(atlas), true, &mut ops)?;
+    Ok(UiFrame {
+        frame_id,
+        surface_epoch: viewport.surface_epoch,
+        viewport: RectU32 {
+            x: 0,
+            y: 0,
+            width: viewport.width,
+            height: viewport.height,
+        },
+        dirty_rects: Vec::new(),
+        ops,
+    })
+}
+
+fn lower_node(
+    node: &SceneNode,
+    mut atlas: Option<&mut FontAtlas>,
+    strict_fonts: bool,
+    ops: &mut Vec<DrawOp>,
+) -> Result<(), FontError> {
     match node {
         SceneNode::Group { children } => {
             for child in children {
-                lower_node(child, atlas.as_deref_mut(), ops);
+                lower_node(child, atlas.as_deref_mut(), strict_fonts, ops)?;
             }
         }
         SceneNode::Rect { dst, color, radius } => {
@@ -164,15 +194,20 @@ fn lower_node(node: &SceneNode, mut atlas: Option<&mut FontAtlas>, ops: &mut Vec
             color,
         } => {
             if let Some(atlas) = atlas.as_deref_mut() {
-                atlas.layout_text_ops(text, *x, *y, *font_size, *color, ops);
+                if strict_fonts {
+                    atlas.layout_text_ops_checked(text, *x, *y, *font_size, *color, ops)?;
+                } else {
+                    atlas.layout_text_ops(text, *x, *y, *font_size, *color, ops);
+                }
             }
         }
         SceneNode::Clip { rect, children } => {
             ops.push(DrawOp::PushClip { rect: *rect });
             for child in children {
-                lower_node(child, atlas.as_deref_mut(), ops);
+                lower_node(child, atlas.as_deref_mut(), strict_fonts, ops)?;
             }
             ops.push(DrawOp::PopClip);
         }
     }
+    Ok(())
 }

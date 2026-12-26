@@ -181,23 +181,77 @@ impl FontAtlas {
         Ok(entry)
     }
 
-    /// Lowers `text` into per-glyph `DrawOp::TexturedQuad` ops (zero rect placeholders).
-    pub fn layout_text_ops(&mut self, text: &str, x: u32, y: u32, px: f32, color: ColorRgba, ops: &mut Vec<DrawOp>) {
+    /// Lowers `text` into per-glyph `DrawOp::TexturedQuad` ops (zero rect placeholders),
+    /// returning `Err(FontError)` if any glyph fails to rasterize into an atlas page.
+    pub fn layout_text_ops_checked(
+        &mut self,
+        text: &str,
+        x: u32,
+        y: u32,
+        px: f32,
+        color: ColorRgba,
+        ops: &mut Vec<DrawOp>,
+    ) -> Result<(), FontError> {
         let baseline_y = y as f32 + px;
         let mut cursor_x = x as f32;
         for ch in text.chars() {
-            let Ok(entry) = self.rasterize_glyph(ch, px) else { continue };
+            let entry = self.rasterize_glyph(ch, px)?;
             if !ch.is_whitespace() && entry.width > 0 && entry.height > 0 {
-                let gx = (cursor_x + entry.bearing_x as f32).round().max(0.0) as u32;
-                let gy = (baseline_y - entry.height as f32 - entry.bearing_y as f32).round().max(0.0) as u32;
-                ops.push(DrawOp::TexturedQuad {
-                    key: TextureKey::GlyphAtlas(entry.page),
-                    src_uv: entry.uv,
-                    dst: RectU32 { x: gx, y: gy, width: entry.width, height: entry.height },
-                    tint: color,
-                });
+                push_glyph_quad(entry, cursor_x, baseline_y, color, ops);
             }
             cursor_x += entry.advance;
         }
+        Ok(())
     }
+
+    /// Lowers `text` into per-glyph `DrawOp::TexturedQuad` ops (zero rect placeholders).
+    ///
+    /// When a glyph fails to rasterize (e.g., exceeds [`ATLAS_PAGE_SIZE`]), its quad is
+    /// omitted while `cursor_x` still advances by the glyph's horizontal advance so
+    /// subsequent characters never collide or shift left.
+    pub fn layout_text_ops(
+        &mut self,
+        text: &str,
+        x: u32,
+        y: u32,
+        px: f32,
+        color: ColorRgba,
+        ops: &mut Vec<DrawOp>,
+    ) {
+        let px_key = px.max(1.0).round() as u16;
+        let baseline_y = y as f32 + px;
+        let mut cursor_x = x as f32;
+        for ch in text.chars() {
+            match self.rasterize_glyph(ch, px) {
+                Ok(entry) => {
+                    if !ch.is_whitespace() && entry.width > 0 && entry.height > 0 {
+                        push_glyph_quad(entry, cursor_x, baseline_y, color, ops);
+                    }
+                    cursor_x += entry.advance;
+                }
+                Err(_) => {
+                    cursor_x += self.font.metrics(ch, px_key as f32).advance_width;
+                }
+            }
+        }
+    }
+}
+
+fn push_glyph_quad(
+    entry: GlyphEntry,
+    cursor_x: f32,
+    baseline_y: f32,
+    color: ColorRgba,
+    ops: &mut Vec<DrawOp>,
+) {
+    let gx = (cursor_x + entry.bearing_x as f32).round().max(0.0) as u32;
+    let gy = (baseline_y - entry.height as f32 - entry.bearing_y as f32)
+        .round()
+        .max(0.0) as u32;
+    ops.push(DrawOp::TexturedQuad {
+        key: TextureKey::GlyphAtlas(entry.page),
+        src_uv: entry.uv,
+        dst: RectU32 { x: gx, y: gy, width: entry.width, height: entry.height },
+        tint: color,
+    });
 }
