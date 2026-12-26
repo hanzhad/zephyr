@@ -7,10 +7,18 @@ use contracts::common::KeyCode;
 
 mod linux;
 
-pub use linux::{parse_evdev_event, LinuxEvdevInput};
+pub use linux::{
+    classify_evdev_io_error, decode_evdev_event, discover_event_paths, parse_evdev_event,
+    EvdevEvent, EvdevIoAction, EvdevKeyState, LinuxEvdevInput, EVDEV_EVENT_SIZE,
+};
+#[cfg(target_os = "linux")]
+pub use linux::O_NONBLOCK_FLAG;
 
 // Standard Linux `evdev` keycodes from `<linux/input-event-codes.h>`.
+const KEY_ESC: u16 = 1;
 const KEY_ENTER: u16 = 28;
+const KEY_SPACE: u16 = 57;
+const KEY_KPENTER: u16 = 96;
 const KEY_HOME: u16 = 102;
 const KEY_UP: u16 = 103;
 const KEY_LEFT: u16 = 105;
@@ -19,8 +27,15 @@ const KEY_DOWN: u16 = 108;
 const KEY_MUTE: u16 = 113;
 const KEY_VOLUMEDOWN: u16 = 114;
 const KEY_VOLUMEUP: u16 = 115;
+const KEY_PAUSE: u16 = 119;
+const KEY_MENU: u16 = 139;
 const KEY_BACK: u16 = 158;
 const KEY_PLAYPAUSE: u16 = 164;
+const KEY_HOMEPAGE: u16 = 172;
+const KEY_EXIT: u16 = 174;
+const KEY_PLAY: u16 = 207;
+const KEY_OK: u16 = 352;
+const KEY_SELECT: u16 = 353;
 
 /// Maps a raw Linux `evdev` keycode to a canonical [`KeyCode`].
 ///
@@ -31,10 +46,10 @@ pub fn map_evdev_keycode(code: u16) -> Option<KeyCode> {
         KEY_DOWN => Some(KeyCode::Down),
         KEY_LEFT => Some(KeyCode::Left),
         KEY_RIGHT => Some(KeyCode::Right),
-        KEY_ENTER => Some(KeyCode::Select),
-        KEY_BACK => Some(KeyCode::Back),
-        KEY_HOME => Some(KeyCode::Home),
-        KEY_PLAYPAUSE => Some(KeyCode::PlayPause),
+        KEY_ENTER | KEY_KPENTER | KEY_OK | KEY_SELECT => Some(KeyCode::Select),
+        KEY_BACK | KEY_ESC | KEY_EXIT => Some(KeyCode::Back),
+        KEY_HOME | KEY_HOMEPAGE | KEY_MENU => Some(KeyCode::Home),
+        KEY_PLAYPAUSE | KEY_SPACE | KEY_PLAY | KEY_PAUSE => Some(KeyCode::PlayPause),
         KEY_VOLUMEUP => Some(KeyCode::VolumeUp),
         KEY_VOLUMEDOWN => Some(KeyCode::VolumeDown),
         KEY_MUTE => Some(KeyCode::Mute),
