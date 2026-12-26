@@ -85,7 +85,7 @@ fn font_atlas_shelf_packs_multiple_512x512_alpha8_pages() {
     let mut seen_pages = HashSet::new();
     for ch in chars {
         let entry = atlas
-            .rasterize_glyph(ch, 72.0)
+            .rasterize_glyph(ch, 112.0)
             .expect("large glyph rasterization must succeed");
         seen_pages.insert(entry.page);
         assert!(entry.uv.u0 >= 0.0 && entry.uv.u1 <= 1.0);
