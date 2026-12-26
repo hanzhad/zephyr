@@ -8,12 +8,14 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use contracts::common::{DeviceId, KeyCode, PlaybackGen};
-use contracts::kernel::{AudioControlCmd, AudioSnapshot, ClientCommand, CoreEvent};
+use contracts::kernel::{
+    AudioControlCmd, AudioSnapshot, ClientCommand, CoreEvent, PlaybackPhase, PlaybackSnapshot,
+};
 use contracts::os::{AudioOutputKind, AudioRoute};
 use contracts::provider::{EpgEntry, ProviderId};
 use kernel_catalog::{CatalogBackend, CatalogError, CatalogSection, CatalogService, SearchResult};
 use kernel_device::{AudioRouteInfo, AudioRouteKind, DeviceError, DevicePorts, DeviceService};
-use kernel_eventbus::EventBus;
+use kernel_eventbus::{EventBus, Subscription};
 use kernel_playback::PlaybackService;
 use kernel_ports::{ClockPort, PortError};
 
@@ -192,8 +194,9 @@ where
     device: DeviceService<D>,
     catalog: CatalogService<B, C>,
     eventbus: EventBus,
+    playback_sub: Subscription,
     bus: CommandBus,
-    audio_state_rev: u64,
+    state_rev: u64,
 }
 
 impl<D, B, C> KernelRouter<D, B, C>
@@ -220,13 +223,18 @@ where
         eventbus: EventBus,
         bus: CommandBus,
     ) -> Self {
+        let internal_bus = EventBus::new();
+        let playback_sub = internal_bus.subscribe();
+        let mut internal_playback = PlaybackService::new(internal_bus);
+        seed_playback(&mut internal_playback, &playback_sub, playback.snapshot());
         Self {
-            playback,
+            playback: internal_playback,
             device,
             catalog,
             eventbus,
+            playback_sub,
             bus,
-            audio_state_rev: 0,
+            state_rev: 0,
         }
     }
 
@@ -279,12 +287,14 @@ where
                 self.playback
                     .handle_command(client_cmd)
                     .map_err(RouterError::Port)?;
+                self.forward_playback_events()?;
                 Ok(None)
             }
             RouterCommand::StreamReady { gen } => {
                 self.playback
                     .on_stream_ready(gen)
                     .map_err(RouterError::Port)?;
+                self.forward_playback_events()?;
                 Ok(None)
             }
             RouterCommand::Catalog(req) => {
@@ -308,7 +318,7 @@ where
         }
 
         let dev_snap = self.device.snapshot();
-        let next_rev = self.audio_state_rev.saturating_add(1);
+        let next_rev = self.next_state_rev();
         let event = CoreEvent::AudioState {
             state_rev: next_rev,
             snapshot: AudioSnapshot {
@@ -319,7 +329,38 @@ where
             },
         };
         self.eventbus.publish(event)?;
-        self.audio_state_rev = next_rev;
+        self.state_rev = next_rev;
+        Ok(())
+    }
+
+    fn next_state_rev(&self) -> u64 {
+        self.state_rev.saturating_add(1)
+    }
+
+    fn forward_playback_events(&mut self) -> Result<(), RouterError> {
+        while let Some(event) = self.playback_sub.try_recv() {
+            match event {
+                CoreEvent::PlaybackState { snapshot, .. } => {
+                    let next_rev = self.next_state_rev();
+                    self.eventbus.publish(CoreEvent::PlaybackState {
+                        state_rev: next_rev,
+                        snapshot,
+                    })?;
+                    self.state_rev = next_rev;
+                }
+                CoreEvent::AudioState { snapshot, .. } => {
+                    let next_rev = self.next_state_rev();
+                    self.eventbus.publish(CoreEvent::AudioState {
+                        state_rev: next_rev,
+                        snapshot,
+                    })?;
+                    self.state_rev = next_rev;
+                }
+                other => {
+                    self.eventbus.publish(other)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -355,5 +396,158 @@ fn convert_route(info: &AudioRouteInfo) -> AudioRoute {
         kind,
         device_id: DeviceId(info.device_id.clone()),
         label: info.label.clone(),
+    }
+}
+
+fn seed_playback(
+    target: &mut PlaybackService<EventBus>,
+    sub: &Subscription,
+    snap: &PlaybackSnapshot,
+) {
+    if snap.gen.0 == 0 || snap.phase == PlaybackPhase::Idle {
+        return;
+    }
+    let media_id = snap.media_id.clone().unwrap_or_default();
+    let _ = target.handle_command(ClientCommand::Play {
+        media_id,
+        gen: snap.gen,
+    });
+    if matches!(snap.phase, PlaybackPhase::Playing | PlaybackPhase::Paused) {
+        let _ = target.on_stream_ready(snap.gen);
+        if snap.position_sec > 0 {
+            let _ = target.handle_command(ClientCommand::Seek {
+                expected_gen: snap.gen,
+                position_sec: snap.position_sec,
+            });
+        }
+        if snap.phase == PlaybackPhase::Paused {
+            let _ = target.handle_command(ClientCommand::Pause {
+                expected_gen: snap.gen,
+            });
+        }
+    }
+    while sub.try_recv().is_some() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::data::DataError;
+    use kernel_device::NetworkSnapshot;
+    use kernel_ports::fake::FakeClock;
+
+    #[derive(Clone, Default)]
+    struct TestDevicePorts;
+
+    impl DevicePorts for TestDevicePorts {
+        fn apply_volume(&self, _level_pct: u8) -> Result<(), DeviceError> {
+            Ok(())
+        }
+
+        fn apply_mute(&self, _muted: bool) -> Result<(), DeviceError> {
+            Ok(())
+        }
+
+        fn select_audio_route(&self, device_id: &str) -> Result<AudioRouteInfo, DeviceError> {
+            Ok(AudioRouteInfo {
+                kind: AudioRouteKind::Hdmi,
+                device_id: device_id.to_owned(),
+                label: "HDMI".to_owned(),
+            })
+        }
+
+        fn network_status(&self) -> Result<NetworkSnapshot, DeviceError> {
+            Ok(NetworkSnapshot {
+                connected: true,
+                interface: Some("eth0".to_owned()),
+                ssid: None,
+                signal_dbm: None,
+            })
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestCatalogBackend;
+
+    impl CatalogBackend for TestCatalogBackend {
+        fn browse_sections(
+            &self,
+            _provider: &ProviderId,
+            _scope: &str,
+        ) -> Result<Vec<CatalogSection>, DataError> {
+            Ok(Vec::new())
+        }
+
+        fn search(&self, _query: &str, _limit: usize) -> Result<Vec<SearchResult>, DataError> {
+            Ok(Vec::new())
+        }
+
+        fn list_epg(
+            &self,
+            _provider: &ProviderId,
+            _channel_id: &str,
+            _day_utc: &str,
+        ) -> Result<Vec<EpgEntry>, DataError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn shared_state_rev_is_strictly_monotonic_across_playback_and_audio_events() {
+        let eventbus = EventBus::new();
+        let sub = eventbus.subscribe();
+        let playback = PlaybackService::new(eventbus.clone());
+        let device = DeviceService::new(
+            TestDevicePorts,
+            AudioRouteInfo {
+                kind: AudioRouteKind::Hdmi,
+                device_id: "hdmi-0".to_owned(),
+                label: "HDMI".to_owned(),
+            },
+        );
+        let catalog = CatalogService::new(TestCatalogBackend, FakeClock::new(1_000, 1_000));
+        let mut router = KernelRouter::new(playback, device, catalog, eventbus);
+
+        router
+            .submit(RouterCommand::Client(ClientCommand::Play {
+                media_id: "movie-1".to_owned(),
+                gen: PlaybackGen(1),
+            }))
+            .unwrap();
+        router
+            .submit(RouterCommand::StreamReady {
+                gen: PlaybackGen(1),
+            })
+            .unwrap();
+        router.drain_all().unwrap();
+
+        router
+            .submit(RouterCommand::Client(ClientCommand::AudioControl(
+                AudioControlCmd::SetVolume { level_pct: 60 },
+            )))
+            .unwrap();
+        router
+            .submit(RouterCommand::Client(ClientCommand::AudioControl(
+                AudioControlCmd::SetMute { muted: true },
+            )))
+            .unwrap();
+        router
+            .submit(RouterCommand::Client(ClientCommand::HardwareKey(
+                KeyCode::Back,
+            )))
+            .unwrap();
+        router.drain_all().unwrap();
+
+        let mut revs = Vec::new();
+        while let Some(event) = sub.try_recv() {
+            match event {
+                CoreEvent::PlaybackState { state_rev, .. }
+                | CoreEvent::AudioState { state_rev, .. } => revs.push(state_rev),
+                _ => {}
+            }
+        }
+
+        assert_eq!(revs, vec![1, 2, 3, 4, 5]);
+        assert!(revs.windows(2).all(|w| w[0] < w[1]));
     }
 }
