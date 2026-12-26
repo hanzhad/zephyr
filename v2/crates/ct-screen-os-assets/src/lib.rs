@@ -207,3 +207,147 @@ pub fn verify_asset_roundtrip(
         )),
     }
 }
+
+fn window_ssim(
+    lhs_rgba: &[u8],
+    rhs_rgba: &[u8],
+    width: usize,
+    x0: usize,
+    y0: usize,
+    bw: usize,
+    bh: usize,
+    c1: f64,
+    c2: f64,
+) -> f64 {
+    let n = (bw * bh) as f64;
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut sum_xx = 0.0_f64;
+    let mut sum_yy = 0.0_f64;
+    let mut sum_xy = 0.0_f64;
+
+    for y in y0..(y0 + bh) {
+        let row = y * width;
+        for x in x0..(x0 + bw) {
+            let off = (row + x) * 4;
+            let lx = 0.299 * lhs_rgba[off] as f64
+                + 0.587 * lhs_rgba[off + 1] as f64
+                + 0.114 * lhs_rgba[off + 2] as f64;
+            let ly = 0.299 * rhs_rgba[off] as f64
+                + 0.587 * rhs_rgba[off + 1] as f64
+                + 0.114 * rhs_rgba[off + 2] as f64;
+            sum_x += lx;
+            sum_y += ly;
+            sum_xx += lx * lx;
+            sum_yy += ly * ly;
+            sum_xy += lx * ly;
+        }
+    }
+
+    let mu_x = sum_x / n;
+    let mu_y = sum_y / n;
+    let var_x = (sum_xx / n - mu_x * mu_x).max(0.0);
+    let var_y = (sum_yy / n - mu_y * mu_y).max(0.0);
+    let cov_xy = sum_xy / n - mu_x * mu_y;
+
+    let num = (2.0 * mu_x * mu_y + c1) * (2.0 * cov_xy + c2);
+    let den = (mu_x * mu_x + mu_y * mu_y + c1) * (var_x + var_y + c2);
+    num / den
+}
+
+/// Computes the Structural Similarity Index Measure (SSIM) between two equal-length
+/// row-major RGBA8 buffers of dimensions `width x height`. Returns a value in `[-1.0, 1.0]`
+/// where `1.0` indicates identical images.
+pub fn compute_ssim(lhs_rgba: &[u8], rhs_rgba: &[u8], width: u32, height: u32) -> f64 {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .expect("image dimensions overflow");
+    assert_eq!(
+        lhs_rgba.len(),
+        expected,
+        "lhs_rgba length {} does not match {width}x{height} RGBA8 ({expected})",
+        lhs_rgba.len()
+    );
+    assert_eq!(
+        rhs_rgba.len(),
+        expected,
+        "rhs_rgba length {} does not match {width}x{height} RGBA8 ({expected})",
+        rhs_rgba.len()
+    );
+    if expected == 0 {
+        return 1.0;
+    }
+
+    let c1 = (0.01_f64 * 255.0).powi(2);
+    let c2 = (0.03_f64 * 255.0).powi(2);
+    let w = width as usize;
+    let h = height as usize;
+    let win = 8usize;
+
+    if w < win || h < win {
+        return window_ssim(lhs_rgba, rhs_rgba, w, 0, 0, w, h, c1, c2).clamp(-1.0, 1.0);
+    }
+
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    let mut y0 = 0usize;
+    while y0 < h {
+        let bh = win.min(h - y0);
+        let mut x0 = 0usize;
+        while x0 < w {
+            let bw = win.min(w - x0);
+            sum += window_ssim(lhs_rgba, rhs_rgba, w, x0, y0, bw, bh, c1, c2);
+            count += 1;
+            x0 += win;
+        }
+        y0 += win;
+    }
+
+    (sum / count as f64).clamp(-1.0, 1.0)
+}
+
+/// Computes the fraction of pixels in `[0.0, 1.0]` whose maximum RGBA channel delta
+/// exceeds `channel_tolerance` between two equal-length row-major RGBA8 buffers.
+pub fn pixel_diff_ratio(
+    lhs_rgba: &[u8],
+    rhs_rgba: &[u8],
+    width: u32,
+    height: u32,
+    channel_tolerance: u8,
+) -> f64 {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .expect("image dimensions overflow");
+    assert_eq!(
+        lhs_rgba.len(),
+        expected,
+        "lhs_rgba length {} does not match {width}x{height} RGBA8 ({expected})",
+        lhs_rgba.len()
+    );
+    assert_eq!(
+        rhs_rgba.len(),
+        expected,
+        "rhs_rgba length {} does not match {width}x{height} RGBA8 ({expected})",
+        rhs_rgba.len()
+    );
+    let total_pixels = (width as usize) * (height as usize);
+    if total_pixels == 0 {
+        return 0.0;
+    }
+
+    let differing = lhs_rgba
+        .chunks_exact(4)
+        .zip(rhs_rgba.chunks_exact(4))
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0])
+                .max(a[1].abs_diff(b[1]))
+                .max(a[2].abs_diff(b[2]))
+                .max(a[3].abs_diff(b[3]))
+                > channel_tolerance
+        })
+        .count();
+
+    differing as f64 / total_pixels as f64
+}

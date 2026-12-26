@@ -1,7 +1,10 @@
 import type {
   ClientCommand,
+  ColorRgba,
   CoreEvent,
+  DrawOp,
   MediaItem,
+  RectU32,
 } from "../../contracts-ts/src/index.ts";
 import {
   createFocusState,
@@ -326,4 +329,240 @@ export function createUiSimulator(options: UiSimulatorOptions): UiSimulator {
       host.unmount();
     },
   };
+}
+
+function clampRect(rect: RectU32, bounds: RectU32): RectU32 {
+  const x0 = Math.max(rect.x, bounds.x);
+  const y0 = Math.max(rect.y, bounds.y);
+  const x1 = Math.min(rect.x + rect.width, bounds.x + bounds.width);
+  const y1 = Math.min(rect.y + rect.height, bounds.y + bounds.height);
+  if (x1 <= x0 || y1 <= y0) {
+    return { x: x0, y: y0, width: 0, height: 0 };
+  }
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+function blendPixel(
+  pixels: Uint8Array,
+  width: number,
+  x: number,
+  y: number,
+  r: number,
+  g: number,
+  b: number,
+  a: number,
+): void {
+  if (a <= 0) {
+    return;
+  }
+  const off = (y * width + x) * 4;
+  if (a >= 255) {
+    pixels[off] = r;
+    pixels[off + 1] = g;
+    pixels[off + 2] = b;
+    pixels[off + 3] = 255;
+    return;
+  }
+  const sa = a / 255;
+  const invSa = 1 - sa;
+  const dstA = pixels[off + 3] / 255;
+  const outA = sa + dstA * invSa;
+  if (outA <= 1e-6) {
+    pixels[off] = 0;
+    pixels[off + 1] = 0;
+    pixels[off + 2] = 0;
+    pixels[off + 3] = 0;
+    return;
+  }
+  pixels[off] = Math.min(
+    255,
+    Math.max(0, Math.round((r * sa + pixels[off] * dstA * invSa) / outA)),
+  );
+  pixels[off + 1] = Math.min(
+    255,
+    Math.max(0, Math.round((g * sa + pixels[off + 1] * dstA * invSa) / outA)),
+  );
+  pixels[off + 2] = Math.min(
+    255,
+    Math.max(0, Math.round((b * sa + pixels[off + 2] * dstA * invSa) / outA)),
+  );
+  pixels[off + 3] = Math.min(255, Math.max(0, Math.round(outA * 255)));
+}
+
+function roundedRectSdf(px: number, py: number, dst: RectU32, radius: number): number {
+  const halfW = dst.width * 0.5;
+  const halfH = dst.height * 0.5;
+  const r = Math.max(0, Math.min(radius, Math.min(halfW, halfH)));
+  const cx = dst.x + halfW;
+  const cy = dst.y + halfH;
+  const qx = Math.abs(px - cx) - (halfW - r);
+  const qy = Math.abs(py - cy) - (halfH - r);
+  const outside = Math.hypot(Math.max(qx, 0), Math.max(qy, 0));
+  const inside = Math.min(Math.max(qx, qy), 0);
+  return outside + inside - r;
+}
+
+function fillRect(
+  pixels: Uint8Array,
+  width: number,
+  dst: RectU32,
+  clip: RectU32,
+  color: ColorRgba,
+  radius: number,
+): void {
+  const bounded = clampRect(dst, clip);
+  if (bounded.width === 0 || bounded.height === 0) {
+    return;
+  }
+  const yEnd = bounded.y + bounded.height;
+  const xEnd = bounded.x + bounded.width;
+  if (radius > 0) {
+    for (let y = bounded.y; y < yEnd; y++) {
+      const py = y + 0.5;
+      for (let x = bounded.x; x < xEnd; x++) {
+        const dist = roundedRectSdf(x + 0.5, py, dst, radius);
+        const coverage = Math.min(1, Math.max(0, 0.5 - dist));
+        if (coverage <= 0) {
+          continue;
+        }
+        const alpha = Math.min(255, Math.max(0, Math.round(color.a * coverage)));
+        blendPixel(pixels, width, x, y, color.r, color.g, color.b, alpha);
+      }
+    }
+    return;
+  }
+  for (let y = bounded.y; y < yEnd; y++) {
+    for (let x = bounded.x; x < xEnd; x++) {
+      blendPixel(pixels, width, x, y, color.r, color.g, color.b, color.a);
+    }
+  }
+}
+
+function fillShadowQuad(
+  pixels: Uint8Array,
+  width: number,
+  dst: RectU32,
+  clip: RectU32,
+  color: ColorRgba,
+  spread: number,
+  radius: number,
+): void {
+  const bounded = clampRect(dst, clip);
+  if (bounded.width === 0 || bounded.height === 0) {
+    return;
+  }
+  const falloff = Math.max(1, spread);
+  const yEnd = bounded.y + bounded.height;
+  const xEnd = bounded.x + bounded.width;
+  for (let y = bounded.y; y < yEnd; y++) {
+    const py = y + 0.5;
+    for (let x = bounded.x; x < xEnd; x++) {
+      const dist = roundedRectSdf(x + 0.5, py, dst, radius);
+      if (dist >= 0) {
+        continue;
+      }
+      const coverage = Math.min(1, Math.max(0, -dist / falloff));
+      if (coverage <= 0) {
+        continue;
+      }
+      const alpha = Math.min(255, Math.max(0, Math.round(color.a * coverage)));
+      blendPixel(pixels, width, x, y, color.r, color.g, color.b, alpha);
+    }
+  }
+}
+
+function fillLinearGradient(
+  pixels: Uint8Array,
+  width: number,
+  dst: RectU32,
+  clip: RectU32,
+  start: ColorRgba,
+  end: ColorRgba,
+  angleDeg: number,
+): void {
+  const bounded = clampRect(dst, clip);
+  if (bounded.width === 0 || bounded.height === 0) {
+    return;
+  }
+  const rad = (angleDeg * Math.PI) / 180;
+  const dx = Math.cos(rad);
+  const dy = Math.sin(rad);
+  const halfLen = 0.5 * (Math.abs(dx) + Math.abs(dy));
+  const invSpan = halfLen > 1e-6 ? 1 / (2 * halfLen) : 0;
+  const w = Math.max(1, dst.width);
+  const h = Math.max(1, dst.height);
+  const yEnd = bounded.y + bounded.height;
+  const xEnd = bounded.x + bounded.width;
+
+  for (let y = bounded.y; y < yEnd; y++) {
+    const ny = (y + 0.5 - dst.y) / h - 0.5;
+    for (let x = bounded.x; x < xEnd; x++) {
+      const nx = (x + 0.5 - dst.x) / w - 0.5;
+      const t = Math.min(1, Math.max(0, (nx * dx + ny * dy + halfLen) * invSpan));
+      const r = Math.min(255, Math.max(0, Math.round(start.r + (end.r - start.r) * t)));
+      const g = Math.min(255, Math.max(0, Math.round(start.g + (end.g - start.g) * t)));
+      const b = Math.min(255, Math.max(0, Math.round(start.b + (end.b - start.b) * t)));
+      const a = Math.min(255, Math.max(0, Math.round(start.a + (end.a - start.a) * t)));
+      blendPixel(pixels, width, x, y, r, g, b, a);
+    }
+  }
+}
+
+export function renderFrameToRgba(frame: UiFrame): Uint8Array {
+  if (!frame || typeof frame !== "object" || !frame.viewport) {
+    throw new Error("renderFrameToRgba requires a valid UiFrame with viewport");
+  }
+  const { width, height } = frame.viewport;
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    throw new Error(
+      `renderFrameToRgba viewport must be positive integers, got ${width}x${height}`,
+    );
+  }
+
+  const pixels = new Uint8Array(width * height * 4);
+  const clipStack: RectU32[] = [{ x: 0, y: 0, width, height }];
+
+  for (const op of frame.ops as readonly DrawOp[]) {
+    const activeClip = clipStack[clipStack.length - 1];
+    if (op === "PopClip") {
+      if (clipStack.length > 1) {
+        clipStack.pop();
+      }
+      continue;
+    }
+    if ("PushClip" in op) {
+      clipStack.push(clampRect(op.PushClip.rect, activeClip));
+    } else if ("Rect" in op) {
+      fillRect(pixels, width, op.Rect.dst, activeClip, op.Rect.color, op.Rect.radius);
+    } else if ("LinearGradient" in op) {
+      fillLinearGradient(
+        pixels,
+        width,
+        op.LinearGradient.dst,
+        activeClip,
+        op.LinearGradient.start,
+        op.LinearGradient.end,
+        op.LinearGradient.angle_deg,
+      );
+    } else if ("ShadowQuad" in op) {
+      fillShadowQuad(
+        pixels,
+        width,
+        op.ShadowQuad.dst,
+        activeClip,
+        op.ShadowQuad.color,
+        op.ShadowQuad.spread,
+        op.ShadowQuad.radius,
+      );
+    } else if ("TexturedQuad" in op) {
+      fillRect(pixels, width, op.TexturedQuad.dst, activeClip, op.TexturedQuad.tint, 0);
+    }
+  }
+
+  return pixels;
 }

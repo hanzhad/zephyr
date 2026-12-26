@@ -309,6 +309,9 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "contracts",
+ "display-sim",
+ "ui-scene-ir",
+ "ui-screen-tv",
 ]
 
 [[package]]
