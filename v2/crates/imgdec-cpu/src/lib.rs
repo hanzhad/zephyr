@@ -326,17 +326,24 @@ fn read_dynamic_tables(reader: &mut BitReader<'_>) -> Result<(HuffTable, HuffTab
     let total = hlit + hdist;
     let mut lengths = Vec::with_capacity(total);
     while lengths.len() < total {
-        match code_table.decode(reader)? {
-            s @ 0..=15 => lengths.push(s as u8),
+        let (val, n) = match code_table.decode(reader)? {
+            s @ 0..=15 => {
+                lengths.push(s as u8);
+                continue;
+            }
             16 => {
                 let prev = *lengths.last().ok_or_else(|| invalid("invalid Huffman repeat code"))?;
-                let n = reader.read_bits(2)? as usize + 3;
-                lengths.resize((lengths.len() + n).min(total), prev);
+                (prev, reader.read_bits(2)? as usize + 3)
             }
-            17 => lengths.resize((lengths.len() + reader.read_bits(3)? as usize + 3).min(total), 0),
-            18 => lengths.resize((lengths.len() + reader.read_bits(7)? as usize + 11).min(total), 0),
+            17 => (0, reader.read_bits(3)? as usize + 3),
+            18 => (0, reader.read_bits(7)? as usize + 11),
             _ => return Err(invalid("invalid code-length Huffman symbol")),
+        };
+        let new_len = lengths.len() + n;
+        if new_len > total {
+            return Err(invalid("Huffman repeat code overflows table length"));
         }
+        lengths.resize(new_len, val);
     }
     Ok((HuffTable::from_lengths(&lengths[..hlit])?, HuffTable::from_lengths(&lengths[hlit..total])?))
 }
@@ -430,4 +437,103 @@ fn to_rgba8(raw: &[u8], pixel_count: usize, color_type: u8, output_len: usize) -
         _ => unreachable!(),
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BitWriter {
+        buf: Vec<u8>,
+        cur: u8,
+        bits: u8,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self { buf: Vec::new(), cur: 0, bits: 0 }
+        }
+
+        fn write_bits(&mut self, val: u32, count: u8) {
+            for i in 0..count {
+                self.cur |= (((val >> i) & 1) as u8) << self.bits;
+                self.bits += 1;
+                if self.bits == 8 {
+                    self.buf.push(self.cur);
+                    self.cur = 0;
+                    self.bits = 0;
+                }
+            }
+        }
+
+        fn write_huff_2bit(&mut self, b0: u32, b1: u32) {
+            self.write_bits(b0, 1);
+            self.write_bits(b1, 1);
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.buf.push(self.cur);
+            }
+            self.buf
+        }
+    }
+
+    fn dynamic_header_with_overflow(repeat_sym: u8) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        // hlit = 257 (0), hdist = 1 (0) => total = 258; hclen = 4 (0) => [16, 17, 18, 0]
+        w.write_bits(0, 5);
+        w.write_bits(0, 5);
+        w.write_bits(0, 4);
+        // Code lengths of 2 bits each for symbols 16, 17, 18, 0
+        // Canonical order by symbol value: 0->(0,0), 16->(0,1), 17->(1,0), 18->(1,1)
+        for _ in 0..4 {
+            w.write_bits(2, 3);
+        }
+        match repeat_sym {
+            16 => {
+                // 1 literal (0) + 128 + 128 = 257, then repeat-prev by 3 => 260 > 258
+                w.write_huff_2bit(0, 0);
+                for _ in 0..2 {
+                    w.write_huff_2bit(1, 1);
+                    w.write_bits(117, 7);
+                }
+                w.write_huff_2bit(0, 1);
+                w.write_bits(0, 2);
+            }
+            17 => {
+                // 128 + 128 = 256, then repeat-zero-short by 3 => 259 > 258
+                for _ in 0..2 {
+                    w.write_huff_2bit(1, 1);
+                    w.write_bits(117, 7);
+                }
+                w.write_huff_2bit(1, 0);
+                w.write_bits(0, 3);
+            }
+            18 => {
+                // 128 + 128 = 256, then repeat-zero-long by 11 => 267 > 258
+                for _ in 0..2 {
+                    w.write_huff_2bit(1, 1);
+                    w.write_bits(117, 7);
+                }
+                w.write_huff_2bit(1, 1);
+                w.write_bits(0, 7);
+            }
+            _ => unreachable!(),
+        }
+        w.finish()
+    }
+
+    #[test]
+    fn dynamic_huffman_repeat_overflow_returns_invalid_input() {
+        for sym in [16u8, 17, 18] {
+            let data = dynamic_header_with_overflow(sym);
+            let mut reader = BitReader::new(&data);
+            let err = read_dynamic_tables(&mut reader).err().expect("overflow must fail");
+            assert!(
+                matches!(err, ImageDecodeError::InvalidInput { .. }),
+                "expected InvalidInput for repeat symbol {sym}, got {err:?}"
+            );
+        }
+    }
 }
