@@ -2,7 +2,6 @@
 //!
 //! Uses [`sqlite_core::SqliteDb`] exclusively (Law 3: no direct `rusqlite` dependency).
 
-use std::cmp::Reverse;
 use std::path::Path;
 
 use contracts::common::DeviceId;
@@ -98,11 +97,12 @@ impl SqliteUserStateStore {
 
     /// Lists up to `limit` recently viewed media IDs, newest first.
     pub fn list_recent(&self, limit: usize) -> Result<Vec<String>, DataError> {
-        let sql = "SELECT COALESCE(json_group_array(json_array(media_id, seen_at_epoch_sec)), '[]') FROM recent_items;";
-        let raw = self.db.query_string(sql).map_err(map_sqlite_err)?;
-        let mut rows: Vec<(String, i64)> = serde_json::from_str(&raw).map_err(map_json_err)?;
-        rows.sort_by(|a, b| Reverse(a.1).cmp(&Reverse(b.1)).then_with(|| a.0.cmp(&b.0)));
-        Ok(rows.into_iter().take(limit).map(|(id, _)| id).collect())
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = list_recent_sql(limit);
+        let raw = self.db.query_string(&sql).map_err(map_sqlite_err)?;
+        serde_json::from_str(&raw).map_err(map_json_err)
     }
 
     /// Records `media_id` as recently viewed at `seen_at_epoch_sec`.
@@ -248,5 +248,86 @@ fn map_sqlite_err(err: SqliteError) -> DataError {
 fn map_json_err(err: serde_json::Error) -> DataError {
     DataError::Storage {
         message: format!("failed to decode sqlite json result: {err}"),
+    }
+}
+fn list_recent_sql(limit: usize) -> String {
+    let clamped = limit.min(i64::MAX as usize);
+    format!(
+        "SELECT COALESCE(json_group_array(media_id), '[]') \
+         FROM (SELECT media_id, seen_at_epoch_sec FROM recent_items \
+         ORDER BY seen_at_epoch_sec DESC, media_id ASC LIMIT {clamped});"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn list_recent_short_circuits_zero_and_enforces_sql_order_and_limit() {
+        let store = SqliteUserStateStore::open_in_memory().expect("open_in_memory");
+        store.record_recent("c", 10).expect("record c");
+        store.record_recent("b", 20).expect("record b");
+        store.record_recent("a", 20).expect("record a");
+        store.record_recent("d", 30).expect("record d");
+
+        assert!(store.list_recent(0).expect("limit 0").is_empty());
+        assert_eq!(
+            store.list_recent(3).expect("limit 3"),
+            vec!["d".to_owned(), "a".to_owned(), "b".to_owned()]
+        );
+        assert_eq!(
+            store.list_recent(10).expect("limit 10"),
+            vec![
+                "d".to_owned(),
+                "a".to_owned(),
+                "b".to_owned(),
+                "c".to_owned()
+            ]
+        );
+
+        let sql = list_recent_sql(5);
+        assert!(sql.contains("ORDER BY seen_at_epoch_sec DESC, media_id ASC"));
+        assert!(sql.contains("LIMIT 5"));
+    }
+
+    #[test]
+    fn list_recent_explain_query_plan_uses_index_and_order_by() {
+        let store = SqliteUserStateStore::open_in_memory().expect("open_in_memory");
+        let sql = list_recent_sql(5);
+        let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        // Verify SQLite compiles and produces a query plan row through sqlite-core.
+        let plan_root_id = store
+            .db
+            .query_i64(&explain_sql)
+            .expect("EXPLAIN QUERY PLAN should succeed");
+        assert!(plan_root_id >= 0);
+
+        // sqlite-core only exposes column 0 from query_row; inspect the detail column (index 3)
+        // for the exact schema and query via python3's stdlib sqlite3 module.
+        let output = Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3, sys; c = sqlite3.connect(':memory:'); c.executescript(sys.argv[1]); print(chr(10).join(row[3] for row in c.execute('EXPLAIN QUERY PLAN ' + sys.argv[2]).fetchall()))",
+                MIGRATIONS[0].sql,
+                &sql,
+            ])
+            .output()
+            .expect("run python3 to inspect EXPLAIN QUERY PLAN detail");
+        assert!(
+            output.status.success(),
+            "python3 failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let plan = String::from_utf8(output.stdout).expect("utf-8 query plan");
+        assert!(
+            plan.contains("idx_recent_items_seen_at"),
+            "expected idx_recent_items_seen_at in query plan, got:\n{plan}"
+        );
+        assert!(
+            plan.contains("ORDER BY") || plan.contains("USING INDEX"),
+            "expected ORDER BY or USING INDEX in query plan, got:\n{plan}"
+        );
     }
 }
