@@ -449,7 +449,30 @@ fn extract_url_host(url: &str) -> Option<&str> {
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.split(':').next()?;
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket.split_once(']')?;
+        if ipv6.is_empty() {
+            return None;
+        }
+        if !tail.is_empty() {
+            let port = tail.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        ipv6
+    } else {
+        match hostport.split_once(':') {
+            Some((h, port)) => {
+                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                h
+            }
+            None => hostport,
+        }
+    };
     if host.is_empty() {
         None
     } else {
