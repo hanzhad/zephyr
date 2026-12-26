@@ -688,6 +688,10 @@ version = "0.1.0"
 [[package]]
 name = "kernel-transport-inproc"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "kernel-ports",
+]
 
 [[package]]
 name = "kernel-transport-ws"
