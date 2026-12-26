@@ -1,44 +1,22 @@
-export interface Rect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
+import type {
+  AssetVariant,
+  ColorRgba,
+  DrawOp,
+  RectU32,
+  TextureKey,
+  UiFrame,
+  UvRect,
+} from "../../contracts-ts/src/index.ts";
 
-export interface Color {
-  r: number;
-  g: number;
-  b: number;
-  a: number;
-}
-
-export interface UvRect {
-  u0: number;
-  v0: number;
-  u1: number;
-  v1: number;
-}
-
-export type TextureKey =
-  | { Asset: { id: string; variant: string } }
-  | { VideoFrame: { id: string } }
-  | Record<string, unknown>;
-
-export type DrawOp =
-  | { Rect: { dst: Rect; color: Color; radius: number } }
-  | { LinearGradient: { dst: Rect; start: Color; end: Color; angle_deg: number } }
-  | { ShadowQuad: { dst: Rect; color: Color; spread: number; radius: number } }
-  | { TexturedQuad: { key: TextureKey; src_uv: UvRect; dst: Rect; tint: Color } }
-  | { PushClip: { rect: Rect } }
-  | "PopClip";
-
-export interface UiFrame {
-  frame_id: number;
-  surface_epoch: number;
-  viewport: Rect;
-  dirty_rects: Rect[];
-  ops: DrawOp[];
-}
+export type {
+  AssetVariant,
+  ColorRgba,
+  DrawOp,
+  RectU32,
+  TextureKey,
+  UiFrame,
+  UvRect,
+} from "../../contracts-ts/src/index.ts";
 
 export type PrimitiveType =
   | "rect"
@@ -56,18 +34,18 @@ export interface BaseProps {
 }
 
 export interface RectProps extends BaseProps {
-  color: Color;
+  color: ColorRgba;
   radius: number;
 }
 
 export interface LinearGradientProps extends BaseProps {
-  start: Color;
-  end: Color;
+  start: ColorRgba;
+  end: ColorRgba;
   angle_deg: number;
 }
 
 export interface ShadowProps extends BaseProps {
-  color: Color;
+  color: ColorRgba;
   spread: number;
   radius: number;
 }
@@ -75,7 +53,7 @@ export interface ShadowProps extends BaseProps {
 export interface TexturedQuadProps extends BaseProps {
   key: TextureKey;
   src_uv: UvRect;
-  tint: Color;
+  tint: ColorRgba;
 }
 
 export type ClipProps = BaseProps;
@@ -111,6 +89,8 @@ interface HostNode {
   children: HostNode[];
 }
 
+const MAX_U32 = 0xffffffff;
+
 const VALID_PRIMITIVES: ReadonlySet<string> = new Set<PrimitiveType>([
   "rect",
   "linear-gradient",
@@ -119,14 +99,35 @@ const VALID_PRIMITIVES: ReadonlySet<string> = new Set<PrimitiveType>([
   "clip",
 ]);
 
+const VALID_ASSET_VARIANTS: ReadonlySet<string> = new Set<AssetVariant>([
+  "Thumb",
+  "Poster",
+  "Backdrop",
+  "Logo",
+]);
+
 // Build forbidden style matchers dynamically so this module contains zero literal bans.
 const FORBIDDEN_BACKDROP_RE = new RegExp("back" + "drop[-_]?filter", "i");
 const FORBIDDEN_FILTER_BLUR_RE = new RegExp("filter\\s*:\\s*[^;]*bl" + "ur\\s*\\(", "i");
 const FORBIDDEN_CALL_RE = new RegExp("bl" + "ur\\s*\\(", "i");
 
-function assertFiniteNonNeg(value: unknown, label: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-    throw new Error(`${label} must be a finite non-negative number`);
+function assertU32(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_U32) {
+    throw new Error(`${label} must be an integer in 0..${MAX_U32}`);
+  }
+  return value;
+}
+
+function assertU8(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 255) {
+    throw new Error(`${label} must be an integer in 0..255`);
+  }
+  return value;
+}
+
+function assertNonNegInt(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error(`${label} must be a non-negative integer`);
   }
   return value;
 }
@@ -138,34 +139,30 @@ function assertFiniteNumber(value: unknown, label: string): number {
   return value;
 }
 
-function readRect(props: Record<string, unknown>, label: string): Rect {
+function readRect(props: Record<string, unknown>, label: string): RectU32 {
   return {
-    x: assertFiniteNonNeg(props.x, `${label}.x`),
-    y: assertFiniteNonNeg(props.y, `${label}.y`),
-    width: assertFiniteNonNeg(props.width, `${label}.width`),
-    height: assertFiniteNonNeg(props.height, `${label}.height`),
+    x: assertU32(props.x, `${label}.x`),
+    y: assertU32(props.y, `${label}.y`),
+    width: assertU32(props.width, `${label}.width`),
+    height: assertU32(props.height, `${label}.height`),
   };
 }
 
-function readColor(value: unknown, label: string): Color {
-  if (!value || typeof value !== "object") {
+function readColor(value: unknown, label: string): ColorRgba {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(`${label} must be an object`);
   }
   const c = value as Record<string, unknown>;
-  const r = assertFiniteNumber(c.r, `${label}.r`);
-  const g = assertFiniteNumber(c.g, `${label}.g`);
-  const b = assertFiniteNumber(c.b, `${label}.b`);
-  const a = assertFiniteNumber(c.a, `${label}.a`);
-  for (const [ch, v] of [["r", r], ["g", g], ["b", b], ["a", a]] as const) {
-    if (v < 0 || v > 255) {
-      throw new Error(`${label}.${ch} must be in 0..255`);
-    }
-  }
-  return { r, g, b, a };
+  return {
+    r: assertU8(c.r, `${label}.r`),
+    g: assertU8(c.g, `${label}.g`),
+    b: assertU8(c.b, `${label}.b`),
+    a: assertU8(c.a, `${label}.a`),
+  };
 }
 
 function readUvRect(value: unknown, label: string): UvRect {
-  if (!value || typeof value !== "object") {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(`${label} must be an object`);
   }
   const uv = value as Record<string, unknown>;
@@ -175,6 +172,40 @@ function readUvRect(value: unknown, label: string): UvRect {
     u1: assertFiniteNumber(uv.u1, `${label}.u1`),
     v1: assertFiniteNumber(uv.v1, `${label}.v1`),
   };
+}
+
+function readTextureKey(value: unknown, label: string): TextureKey {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} must be a TextureKey object`);
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length !== 1) {
+    throw new Error(`${label} must be a single externally-tagged TextureKey variant`);
+  }
+  const tag = keys[0];
+  if (tag === "Asset") {
+    const asset = record.Asset;
+    if (!asset || typeof asset !== "object" || Array.isArray(asset)) {
+      throw new Error(`${label}.Asset must be an object`);
+    }
+    const a = asset as Record<string, unknown>;
+    const assetKeys = Object.keys(a);
+    if (assetKeys.length !== 2 || !("id" in a) || !("variant" in a)) {
+      throw new Error(`${label}.Asset must have exactly "id" and "variant" fields`);
+    }
+    if (typeof a.id !== "string" || a.id.length === 0) {
+      throw new Error(`${label}.Asset.id must be a non-empty string`);
+    }
+    if (typeof a.variant !== "string" || !VALID_ASSET_VARIANTS.has(a.variant)) {
+      throw new Error(`${label}.Asset.variant must be one of Thumb, Poster, Backdrop, Logo`);
+    }
+    return { Asset: { id: a.id, variant: a.variant as AssetVariant } };
+  }
+  if (tag === "GlyphAtlas") {
+    return { GlyphAtlas: assertU32(record.GlyphAtlas, `${label}.GlyphAtlas`) };
+  }
+  throw new Error(`${label} has unknown TextureKey variant "${tag}"`);
 }
 
 function validateStyle(style: unknown, path: string): void {
@@ -226,9 +257,7 @@ function validateElement(element: HostElement, path: string): void {
     assertFiniteNumber(element.props.spread, `${label}.spread`);
     assertFiniteNumber(element.props.radius, `${label}.radius`);
   } else if (element.type === "textured-quad") {
-    if (!element.props.key || typeof element.props.key !== "object") {
-      throw new Error(`${label}.key must be an object`);
-    }
+    readTextureKey(element.props.key, `${label}.key`);
     readUvRect(element.props.src_uv, `${label}.src_uv`);
     readColor(element.props.tint, `${label}.tint`);
   }
@@ -310,7 +339,7 @@ function emitNode(node: HostNode, ops: DrawOp[]): void {
   } else if (node.type === "textured-quad") {
     ops.push({
       TexturedQuad: {
-        key: node.props.key as TextureKey,
+        key: readTextureKey(node.props.key, "textured-quad.key"),
         src_uv: readUvRect(node.props.src_uv, "textured-quad.src_uv"),
         dst,
         tint: readColor(node.props.tint, "textured-quad.tint"),
@@ -327,18 +356,18 @@ export function createHostRoot(config: HostRootConfig): HostRoot {
   if (!config || typeof config !== "object") {
     throw new Error("createHostRoot config must be an object");
   }
-  const viewport: Rect = {
+  const viewport: RectU32 = {
     x: 0,
     y: 0,
-    width: assertFiniteNonNeg(config.width, "config.width"),
-    height: assertFiniteNonNeg(config.height, "config.height"),
+    width: assertU32(config.width, "config.width"),
+    height: assertU32(config.height, "config.height"),
   };
-  const surfaceEpoch = assertFiniteNonNeg(config.surface_epoch, "config.surface_epoch");
+  const surfaceEpoch = assertNonNegInt(config.surface_epoch, "config.surface_epoch");
 
   let frameId = 0;
   let currentRoot: HostNode | null = null;
 
-  function makeFrame(ops: DrawOp[], dirtyRects: Rect[]): UiFrame {
+  function makeFrame(ops: DrawOp[], dirtyRects: RectU32[]): UiFrame {
     frameId += 1;
     return {
       frame_id: frameId,
