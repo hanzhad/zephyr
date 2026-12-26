@@ -1,5 +1,6 @@
 //! Regression tests for `kernel` (`KernelBuilder` EventBus wiring).
 
+use display::CompositorMode;
 use audio::{AudioOutput, AudioRouter};
 use bytes::Bytes;
 use catalog::MemCatalog;
@@ -41,12 +42,7 @@ impl DisplayOutput for FakeDisplayOutput {
         self.viewport
     }
 
-    fn present_frame(
-        &self,
-        _epoch: u64,
-        _dirty_rects: &[RectU32],
-        _interop: Option<&VideoInteropToken>,
-    ) -> Result<(), SurfaceError> {
+    fn present_frame(&self, _epoch: u64, _mode: CompositorMode, _dirty_rects: &[RectU32], _interop: Option<&VideoInteropToken>) -> Result<(), SurfaceError> {
         Ok(())
     }
 

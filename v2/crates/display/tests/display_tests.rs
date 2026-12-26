@@ -1,3 +1,4 @@
+use display::CompositorMode;
 use std::sync::{Arc, Mutex};
 
 use contracts::common::RectU32;
@@ -43,6 +44,7 @@ impl DisplayOutput for MockDisplayOutput {
     fn present_frame(
         &self,
         epoch: u64,
+        _mode: CompositorMode,
         dirty_rects: &[RectU32],
         interop: Option<&VideoInteropToken>,
     ) -> Result<(), SurfaceError> {
@@ -91,7 +93,7 @@ fn display_output_presents_frame_and_reports_viewport() {
         width: 320,
         height: 180,
     }];
-    assert_eq!(output.present_frame(1, &dirty, None), Ok(()));
+    assert_eq!(output.present_frame(1, CompositorMode::UiOnly, &dirty, None), Ok(()));
 
     let frames = mock.presented_frames();
     assert_eq!(frames.len(), 1);
@@ -114,13 +116,12 @@ fn display_output_propagates_context_reset_on_stale_epoch() {
     assert_eq!(reset_vp.surface_epoch, 2);
     assert_eq!(output.viewport().surface_epoch, 2);
 
-    let err = output
-        .present_frame(1, &dirty, None)
+    let err = output.present_frame(1, CompositorMode::UiOnly, &dirty, None)
         .expect_err("stale epoch must fail with ContextReset");
     assert_eq!(err, SurfaceError::ContextReset { new_epoch: 2 });
     assert!(mock_is_empty(&output));
 
-    assert_eq!(output.present_frame(2, &dirty, None), Ok(()));
+    assert_eq!(output.present_frame(2, CompositorMode::UiOnly, &dirty, None), Ok(()));
     assert_eq!(output.presented_frames().len(), 1);
 }
 
@@ -139,18 +140,17 @@ fn display_output_propagates_context_reset_on_stale_interop_token() {
     }];
 
     let stale_token = VideoInteropToken::new(0xDEAD_BEEF, 1);
-    assert_eq!(output.present_frame(1, &dirty, Some(&stale_token)), Ok(()));
+    assert_eq!(output.present_frame(1, CompositorMode::UiOnly, &dirty, Some(&stale_token)), Ok(()));
 
     let reset_vp = output.handle_context_reset(3);
     assert_eq!(reset_vp.surface_epoch, 3);
 
-    let err = output
-        .present_frame(3, &dirty, Some(&stale_token))
+    let err = output.present_frame(3, CompositorMode::UiOnly, &dirty, Some(&stale_token))
         .expect_err("stale interop token must fail with ContextReset");
     assert_eq!(err, SurfaceError::ContextReset { new_epoch: 3 });
 
     let fresh_token = VideoInteropToken::new(0xCAFE_BABE, 3);
-    assert_eq!(output.present_frame(3, &dirty, Some(&fresh_token)), Ok(()));
+    assert_eq!(output.present_frame(3, CompositorMode::UiOnly, &dirty, Some(&fresh_token)), Ok(()));
 
     let frames = output.presented_frames();
     assert_eq!(frames.len(), 2);

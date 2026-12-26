@@ -32,6 +32,7 @@
 //! }
 //! ```
 
+use display::CompositorMode;
 use std::sync::{Arc, Mutex};
 
 use contracts::common::RectU32;
@@ -104,7 +105,7 @@ fn present_frame_swaps_buffers_and_accepts_empty_clear_and_dirty_rects() {
     let epoch = output.viewport().surface_epoch;
 
     // Clear / full-frame present with empty dirty rect slice.
-    assert_eq!(output.present_frame(epoch, &[], None), Ok(()));
+    assert_eq!(output.present_frame(epoch, CompositorMode::UiOnly, &[], None), Ok(()));
     assert_eq!(backend.swap_count(), 1);
 
     // Partial damage present with multiple dirty rects including one overlapping edge.
@@ -122,12 +123,12 @@ fn present_frame_swaps_buffers_and_accepts_empty_clear_and_dirty_rects() {
             height: 200,
         },
     ];
-    assert_eq!(output.present_frame(epoch, &dirty, None), Ok(()));
+    assert_eq!(output.present_frame(epoch, CompositorMode::UiOnly, &dirty, None), Ok(()));
     assert_eq!(backend.swap_count(), 2);
 
     // Present with a valid video interop token for the current epoch.
     let token = VideoInteropToken::new(0x1234_5678, epoch);
-    assert_eq!(output.present_frame(epoch, &dirty, Some(&token)), Ok(()));
+    assert_eq!(output.present_frame(epoch, CompositorMode::UiOnly, &dirty, Some(&token)), Ok(()));
     assert_eq!(backend.swap_count(), 3);
 }
 
@@ -163,12 +164,12 @@ fn present_frame_rejects_stale_epoch_after_hotplug_with_context_reset() {
         height: 1080,
     }];
 
-    assert_eq!(output.present_frame(1, &dirty, None), Ok(()));
+    assert_eq!(output.present_frame(1, CompositorMode::UiOnly, &dirty, None), Ok(()));
     assert_eq!(backend.swap_count(), 1);
 
     let updated = backend.trigger_hotplug(1280, 720);
     let err = output
-        .present_frame(1, &dirty, None)
+        .present_frame(1, CompositorMode::UiOnly, &dirty, None)
         .expect_err("stale epoch after hotplug must return ContextReset");
     assert_eq!(
         err,
@@ -183,7 +184,7 @@ fn present_frame_rejects_stale_epoch_after_hotplug_with_context_reset() {
     );
 
     assert_eq!(
-        output.present_frame(updated.surface_epoch, &dirty, None),
+        output.present_frame(updated.surface_epoch, CompositorMode::UiOnly, &dirty, None),
         Ok(())
     );
     assert_eq!(backend.swap_count(), 2);
@@ -201,12 +202,12 @@ fn present_frame_rejects_stale_interop_token_without_swapping() {
     }];
 
     let stale_token = VideoInteropToken::new(0xDEAD_BEEF, 1);
-    assert_eq!(output.present_frame(1, &dirty, Some(&stale_token)), Ok(()));
+    assert_eq!(output.present_frame(1, CompositorMode::UiOnly, &dirty, Some(&stale_token)), Ok(()));
     assert_eq!(backend.swap_count(), 1);
 
     let updated = backend.trigger_hotplug(1920, 1080);
     let err = output
-        .present_frame(updated.surface_epoch, &dirty, Some(&stale_token))
+        .present_frame(updated.surface_epoch, CompositorMode::UiOnly, &dirty, Some(&stale_token))
         .expect_err("stale interop token must fail with ContextReset");
     assert_eq!(
         err,
@@ -222,7 +223,7 @@ fn present_frame_rejects_stale_interop_token_without_swapping() {
 
     let fresh_token = VideoInteropToken::new(0xCAFE_BABE, updated.surface_epoch);
     assert_eq!(
-        output.present_frame(updated.surface_epoch, &dirty, Some(&fresh_token)),
+        output.present_frame(updated.surface_epoch, CompositorMode::UiOnly, &dirty, Some(&fresh_token)),
         Ok(())
     );
     assert_eq!(backend.swap_count(), 2);
@@ -246,12 +247,12 @@ fn handle_context_reset_advances_epoch_and_rejects_previous_epoch() {
     assert_eq!(output.viewport(), reset_vp);
 
     assert_eq!(
-        output.present_frame(1, &dirty, None),
+        output.present_frame(1, CompositorMode::UiOnly, &dirty, None),
         Err(SurfaceError::ContextReset { new_epoch: 2 })
     );
     assert_eq!(backend.swap_count(), 0);
 
-    assert_eq!(output.present_frame(2, &dirty, None), Ok(()));
+    assert_eq!(output.present_frame(2, CompositorMode::UiOnly, &dirty, None), Ok(()));
     assert_eq!(backend.swap_count(), 1);
 }
 
@@ -267,7 +268,7 @@ fn present_frame_propagates_backend_errors() {
     let device_lost_backend = Arc::new(FailingDrmBackend::new(1280, 720, SurfaceError::DeviceLost));
     let output = HdmiDisplayOutput::new(device_lost_backend);
     assert_eq!(
-        output.present_frame(1, &dirty, None),
+        output.present_frame(1, CompositorMode::UiOnly, &dirty, None),
         Err(SurfaceError::DeviceLost)
     );
 
@@ -276,11 +277,11 @@ fn present_frame_propagates_backend_errors() {
     };
     let upload_backend = Arc::new(FailingDrmBackend::new(1280, 720, upload_err.clone()));
     let output = HdmiDisplayOutput::new(upload_backend);
-    assert_eq!(output.present_frame(1, &dirty, None), Err(upload_err));
+    assert_eq!(output.present_frame(1, CompositorMode::UiOnly, &dirty, None), Err(upload_err));
 
     let reset_err = SurfaceError::ContextReset { new_epoch: 9 };
     let reset_backend = Arc::new(FailingDrmBackend::new(1280, 720, reset_err.clone()));
     let output = HdmiDisplayOutput::new(reset_backend);
-    assert_eq!(output.present_frame(1, &dirty, None), Err(reset_err));
+    assert_eq!(output.present_frame(1, CompositorMode::UiOnly, &dirty, None), Err(reset_err));
 }
 

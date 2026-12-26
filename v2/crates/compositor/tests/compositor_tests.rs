@@ -52,12 +52,7 @@ impl DisplayOutput for FakeDisplayOutput {
         self.state.lock().expect("fake state lock").viewport
     }
 
-    fn present_frame(
-        &self,
-        epoch: u64,
-        dirty_rects: &[RectU32],
-        interop: Option<&VideoInteropToken>,
-    ) -> Result<(), SurfaceError> {
+    fn present_frame(&self, epoch: u64, _mode: CompositorMode, dirty_rects: &[RectU32], interop: Option<&VideoInteropToken>) -> Result<(), SurfaceError> {
         let mut state = self.state.lock().expect("fake state lock");
         if let Some(err) = state.next_error.take() {
             return Err(err);

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use contracts::common::RectU32;
 use contracts::display::{SurfaceError, ViewportSpec};
-use display::{check_surface_epoch, rect_clamp_to_viewport, DisplayOutput, VideoInteropToken};
+use display::{check_surface_epoch, rect_clamp_to_viewport, CompositorMode, DisplayOutput, VideoInteropToken};
 use hal_drm_egl::DrmDisplayBackend;
 
 /// [`DisplayOutput`] implementation backed by an injected [`DrmDisplayBackend`].
@@ -30,6 +30,7 @@ impl DisplayOutput for HdmiDisplayOutput {
     fn present_frame(
         &self,
         epoch: u64,
+        _mode: CompositorMode,
         dirty_rects: &[RectU32],
         interop: Option<&VideoInteropToken>,
     ) -> Result<(), SurfaceError> {

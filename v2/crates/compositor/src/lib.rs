@@ -1,20 +1,9 @@
 //! Layer composition state machine over a [`DisplayOutput`] backend.
 
 use contracts::common::RectU32;
+pub use contracts::display::CompositorMode;
 use contracts::display::{SurfaceError, ViewportSpec};
 use display::{DisplayOutput, VideoInteropToken};
-
-/// Active layer composition mode.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CompositorMode {
-    /// UI layer only; no video interop token is presented.
-    #[default]
-    UiOnly,
-    /// Video layer only.
-    VideoOnly,
-    /// Video layer with UI/OSD overlay.
-    VideoWithOsd,
-}
 
 /// Manages composition mode, video interop token lifecycle, and surface epochs.
 pub struct Compositor<D: DisplayOutput> {
@@ -77,7 +66,7 @@ impl<D: DisplayOutput> Compositor<D> {
             CompositorMode::VideoOnly | CompositorMode::VideoWithOsd => self.video_token.as_ref(),
         };
         self.output
-            .present_frame(self.surface_epoch, dirty_rects, interop)
+            .present_frame(self.surface_epoch, self.mode, dirty_rects, interop)
     }
 
     /// Handles a display context reset by updating the surface epoch and clearing

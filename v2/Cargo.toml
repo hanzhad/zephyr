@@ -77,3 +77,6 @@ async-trait = "0.1"
 ts-rs = "10"
 tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2"
