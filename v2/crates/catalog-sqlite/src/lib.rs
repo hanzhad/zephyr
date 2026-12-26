@@ -1,60 +1,81 @@
-//! SQLite-backed persistent catalog and EPG store with Unicode search index.
+//! SQLite-backed persistent catalog and EPG store with FTS5 Unicode search.
 //!
-//! Built exclusively over [`sqlite_core::SqliteDb`] (Law 3) and [`search::MemSearchIndex`].
+//! Built exclusively over [`sqlite_core::SqliteDb`] (Law 3) and [`search::normalize_query`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use catalog::CatalogReadPort;
+use catalog::{CatalogReadPort, CatalogSearchPort};
 use contracts::data::{BatchCommitReceipt, CatalogIngestPort, DataError, FreshnessMeta};
 use contracts::provider::{EpgEntry, MediaItem, ProviderId};
-use search::{MemSearchIndex, SearchHit};
-use sqlite_core::{Migration, SqliteDb, SqliteError};
+use search::{normalize_query, SearchHit};
+use sqlite_core::{Migration, SqlValue, SqliteDb, SqliteError};
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "catalog_sqlite_v1",
-    sql: "
-        CREATE TABLE IF NOT EXISTS catalog_meta (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            revision INTEGER NOT NULL
-        );
-        INSERT OR IGNORE INTO catalog_meta (id, revision) VALUES (1, 0);
-        CREATE TABLE IF NOT EXISTS catalog_items (
-            provider TEXT NOT NULL, scope TEXT NOT NULL, item_id TEXT NOT NULL,
-            title TEXT NOT NULL, payload_json TEXT NOT NULL, revision INTEGER NOT NULL,
-            tombstoned INTEGER NOT NULL DEFAULT 0, fetched_at_epoch_sec INTEGER NOT NULL,
-            ttl_sec INTEGER NOT NULL, etag TEXT,
-            PRIMARY KEY (provider, scope, item_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_catalog_items_active
-            ON catalog_items (provider, scope, tombstoned);
-        CREATE TABLE IF NOT EXISTS epg_entries (
-            provider TEXT NOT NULL, day_utc TEXT NOT NULL, channel_id TEXT NOT NULL,
-            start_epoch_sec INTEGER NOT NULL, end_epoch_sec INTEGER NOT NULL,
-            payload_json TEXT NOT NULL, revision INTEGER NOT NULL,
-            tombstoned INTEGER NOT NULL DEFAULT 0, fetched_at_epoch_sec INTEGER NOT NULL,
-            ttl_sec INTEGER NOT NULL, etag TEXT,
-            PRIMARY KEY (provider, day_utc, channel_id, start_epoch_sec, end_epoch_sec)
-        );
-        CREATE INDEX IF NOT EXISTS idx_epg_entries_active
-            ON epg_entries (provider, day_utc, channel_id, tombstoned);
-    ",
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "catalog_sqlite_v1",
+        sql: "
+            CREATE TABLE IF NOT EXISTS catalog_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                revision INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO catalog_meta (id, revision) VALUES (1, 0);
+            CREATE TABLE IF NOT EXISTS catalog_items (
+                provider TEXT NOT NULL, scope TEXT NOT NULL, item_id TEXT NOT NULL,
+                title TEXT NOT NULL, payload_json TEXT NOT NULL, revision INTEGER NOT NULL,
+                tombstoned INTEGER NOT NULL DEFAULT 0, fetched_at_epoch_sec INTEGER NOT NULL,
+                ttl_sec INTEGER NOT NULL, etag TEXT,
+                PRIMARY KEY (provider, scope, item_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_catalog_items_active
+                ON catalog_items (provider, scope, tombstoned);
+            CREATE TABLE IF NOT EXISTS epg_entries (
+                provider TEXT NOT NULL, day_utc TEXT NOT NULL, channel_id TEXT NOT NULL,
+                start_epoch_sec INTEGER NOT NULL, end_epoch_sec INTEGER NOT NULL,
+                payload_json TEXT NOT NULL, revision INTEGER NOT NULL,
+                tombstoned INTEGER NOT NULL DEFAULT 0, fetched_at_epoch_sec INTEGER NOT NULL,
+                ttl_sec INTEGER NOT NULL, etag TEXT,
+                PRIMARY KEY (provider, day_utc, channel_id, start_epoch_sec, end_epoch_sec)
+            );
+            CREATE INDEX IF NOT EXISTS idx_epg_entries_active
+                ON epg_entries (provider, day_utc, channel_id, tombstoned);
+        ",
+    },
+    Migration {
+        version: 2,
+        name: "catalog_sqlite_fts5_v2",
+        sql: "
+            CREATE INDEX IF NOT EXISTS idx_catalog_items_item_id
+                ON catalog_items (item_id, tombstoned);
+            CREATE VIRTUAL TABLE IF NOT EXISTS catalog_items_fts USING fts5(
+                title,
+                provider UNINDEXED,
+                scope UNINDEXED,
+                item_id UNINDEXED,
+                tokenize='unicode61 remove_diacritics 0',
+                prefix='2 3'
+            );
+            INSERT INTO catalog_items_fts (rowid, title, provider, scope, item_id)
+            SELECT rowid, title, provider, scope, item_id
+            FROM catalog_items
+            WHERE tombstoned = 0;
+        ",
+    },
+];
 
 type ScopeKey = (String, String);
 type EpgKey = (String, u64, u64);
 
 struct StoreState {
     revision: u64,
-    search_index: MemSearchIndex,
     active_items: HashMap<ScopeKey, BTreeSet<String>>,
     active_epg: HashMap<ScopeKey, BTreeSet<EpgKey>>,
 }
 
-/// Persistent SQLite implementation of [`CatalogIngestPort`] and [`CatalogReadPort`]
-/// with an in-memory normalized Unicode/Cyrillic/Ukrainian search index.
+/// Persistent SQLite implementation of [`CatalogIngestPort`], [`CatalogReadPort`],
+/// and [`CatalogSearchPort`] backed by FTS5 (`unicode61 remove_diacritics 0`, `prefix='2 3'`).
 pub struct SqliteCatalogStore {
     db: SqliteDb,
     state: Mutex<StoreState>,
@@ -67,28 +88,14 @@ impl SqliteCatalogStore {
     }
 
     /// Opens (or creates) a file-backed SQLite catalog store, applies migrations,
-    /// and hydrates revision counters and search state from existing active rows.
+    /// and hydrates revision and active-key counters without `group_concat`.
     pub fn open(path: &Path) -> Result<Self, DataError> {
         Self::init(SqliteDb::open(path).map_err(map_sqlite_err)?)
     }
 
-    /// Searches active catalog items by normalized Unicode/Cyrillic/Ukrainian title match.
+    /// Searches active catalog items by Unicode/Cyrillic/Ukrainian FTS5 match.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, DataError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let state = self.lock_state()?;
-        Ok(state
-            .search_index
-            .search(query, limit)
-            .into_iter()
-            .map(|mut hit| {
-                if let Some((_, _, item_id)) = decode_composite_key(&hit.id) {
-                    hit.id = item_id.to_owned();
-                }
-                hit
-            })
-            .collect())
+        <Self as CatalogSearchPort>::search(self, query, limit)
     }
 
     fn init(db: SqliteDb) -> Result<Self, DataError> {
@@ -99,53 +106,61 @@ impl SqliteCatalogStore {
         let revision = u64::try_from(rev_raw)
             .map_err(|_| storage_err(format!("invalid persisted catalog revision: {rev_raw}")))?;
 
-        let mut search_index = MemSearchIndex::new();
         let mut active_items: HashMap<ScopeKey, BTreeSet<String>> = HashMap::new();
-        for row in query_hex_rows(
-            &db,
-            "SELECT COALESCE(group_concat(row_h, ','), '') FROM ( \
-                SELECT hex(provider) || ':' || hex(scope) || ':' || hex(payload_json) AS row_h \
-                FROM catalog_items WHERE tombstoned = 0 ORDER BY provider, scope, item_id);",
-        )? {
-            let mut p = row.split(':');
-            let (Some(ph), Some(sh), Some(jh)) = (p.next(), p.next(), p.next()) else {
-                return Err(storage_err("corrupt catalog_items hydration row"));
-            };
-            let (provider, scope, json) =
-                (decode_hex_utf8(ph)?, decode_hex_utf8(sh)?, decode_hex_utf8(jh)?);
-            let item: MediaItem = serde_json::from_str(&json)
-                .map_err(|e| storage_err(format!("failed to decode MediaItem: {e}")))?;
-            search_index.index(&composite_key(&provider, &scope, &item.id), &item.title);
-            active_items.entry((provider, scope)).or_default().insert(item.id);
-        }
+        db.query_each(
+            "SELECT provider, scope, item_id FROM catalog_items \
+             WHERE tombstoned = 0 ORDER BY provider, scope, item_id;",
+            &[],
+            |row| {
+                if let (
+                    Some(SqlValue::Text(provider)),
+                    Some(SqlValue::Text(scope)),
+                    Some(SqlValue::Text(item_id)),
+                ) = (row.first(), row.get(1), row.get(2))
+                {
+                    active_items
+                        .entry((provider.clone(), scope.clone()))
+                        .or_default()
+                        .insert(item_id.clone());
+                }
+                Ok(())
+            },
+        )
+        .map_err(map_sqlite_err)?;
 
         let mut active_epg: HashMap<ScopeKey, BTreeSet<EpgKey>> = HashMap::new();
-        for row in query_hex_rows(
-            &db,
-            "SELECT COALESCE(group_concat(row_h, ','), '') FROM ( \
-                SELECT hex(provider) || ':' || hex(day_utc) || ':' || hex(channel_id) \
-                    || ':' || CAST(start_epoch_sec AS TEXT) || ':' || CAST(end_epoch_sec AS TEXT) AS row_h \
-                FROM epg_entries WHERE tombstoned = 0 \
-                ORDER BY provider, day_utc, channel_id, start_epoch_sec, end_epoch_sec);",
-        )? {
-            let mut p = row.split(':');
-            let (Some(ph), Some(dh), Some(ch), Some(ss), Some(es)) =
-                (p.next(), p.next(), p.next(), p.next(), p.next())
-            else {
-                return Err(storage_err("corrupt epg_entries hydration row"));
-            };
-            let (provider, day_utc, channel_id) =
-                (decode_hex_utf8(ph)?, decode_hex_utf8(dh)?, decode_hex_utf8(ch)?);
-            let start = ss.parse::<u64>().map_err(|e| storage_err(format!("invalid start: {e}")))?;
-            let end = es.parse::<u64>().map_err(|e| storage_err(format!("invalid end: {e}")))?;
-            active_epg.entry((provider, day_utc)).or_default().insert((channel_id, start, end));
-        }
+        db.query_each(
+            "SELECT provider, day_utc, channel_id, start_epoch_sec, end_epoch_sec \
+             FROM epg_entries WHERE tombstoned = 0 \
+             ORDER BY provider, day_utc, channel_id, start_epoch_sec, end_epoch_sec;",
+            &[],
+            |row| {
+                if let (
+                    Some(SqlValue::Text(provider)),
+                    Some(SqlValue::Text(day_utc)),
+                    Some(SqlValue::Text(channel_id)),
+                    Some(SqlValue::Integer(start)),
+                    Some(SqlValue::Integer(end)),
+                ) = (row.first(), row.get(1), row.get(2), row.get(3), row.get(4))
+                {
+                    if let (Ok(start_u64), Ok(end_u64)) =
+                        (u64::try_from(*start), u64::try_from(*end))
+                    {
+                        active_epg
+                            .entry((provider.clone(), day_utc.clone()))
+                            .or_default()
+                            .insert((channel_id.clone(), start_u64, end_u64));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(map_sqlite_err)?;
 
         Ok(Self {
             db,
             state: Mutex::new(StoreState {
                 revision,
-                search_index,
                 active_items,
                 active_epg,
             }),
@@ -153,7 +168,9 @@ impl SqliteCatalogStore {
     }
 
     fn lock_state(&self) -> Result<MutexGuard<'_, StoreState>, DataError> {
-        self.state.lock().map_err(|_| storage_err("catalog-sqlite state lock poisoned"))
+        self.state
+            .lock()
+            .map_err(|_| storage_err("catalog-sqlite state lock poisoned"))
     }
 }
 
@@ -167,6 +184,15 @@ impl CatalogIngestPort for SqliteCatalogStore {
     ) -> Result<BatchCommitReceipt, DataError> {
         let dedup: BTreeMap<String, MediaItem> =
             batch.into_iter().map(|i| (i.id.clone(), i)).collect();
+        let encoded_items: Vec<(&MediaItem, String)> = dedup
+            .values()
+            .map(|item| {
+                let json = serde_json::to_string(item)
+                    .map_err(|e| storage_err(format!("failed to encode MediaItem: {e}")))?;
+                Ok((item, json))
+            })
+            .collect::<Result<Vec<_>, DataError>>()?;
+
         let mut state = self.lock_state()?;
         let revision = next_revision(state.revision)?;
         let (rev_i64, fetched_i64, ttl_i64) = (
@@ -174,46 +200,75 @@ impl CatalogIngestPort for SqliteCatalogStore {
             to_sql_i64(freshness.fetched_at_epoch_sec, "fetched_at_epoch_sec")?,
             to_sql_i64(freshness.ttl_sec, "ttl_sec")?,
         );
-        let (provider_sql, scope_sql, etag_sql) =
-            (text_sql(&provider.0), text_sql(scope), opt_text_sql(freshness.etag.as_deref()));
+        let provider_val = SqlValue::Text(provider.0.clone());
+        let scope_val = SqlValue::Text(scope.to_owned());
+        let etag_val = opt_text_value(freshness.etag.as_deref());
 
-        let mut sql = format!(
-            "UPDATE catalog_meta SET revision = {rev_i64} WHERE id = 1;\n\
-             UPDATE catalog_items SET tombstoned = 1, revision = {rev_i64} \
-             WHERE provider = {provider_sql} AND scope = {scope_sql} AND tombstoned = 0;\n"
-        );
-        for item in dedup.values() {
-            let json = serde_json::to_string(item)
-                .map_err(|e| storage_err(format!("failed to encode MediaItem: {e}")))?;
-            sql.push_str(&format!(
-                "INSERT INTO catalog_items (provider, scope, item_id, title, payload_json, revision, tombstoned, fetched_at_epoch_sec, ttl_sec, etag) \
-                 VALUES ({provider_sql}, {scope_sql}, {}, {}, {}, {rev_i64}, 0, {fetched_i64}, {ttl_i64}, {etag_sql}) \
-                 ON CONFLICT(provider, scope, item_id) DO UPDATE SET \
-                 title = excluded.title, payload_json = excluded.payload_json, revision = excluded.revision, \
-                 tombstoned = 0, fetched_at_epoch_sec = excluded.fetched_at_epoch_sec, ttl_sec = excluded.ttl_sec, etag = excluded.etag;\n",
-                text_sql(&item.id), text_sql(&item.title), text_sql(&json),
-            ));
-        }
-        self.db.with_transaction(|tx| tx.execute_batch(&sql)).map_err(map_sqlite_err)?;
+        self.db
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE catalog_meta SET revision = ?1 WHERE id = 1;",
+                    &[SqlValue::Integer(rev_i64)],
+                )?;
+                tx.execute(
+                    "DELETE FROM catalog_items_fts WHERE rowid IN ( \
+                        SELECT rowid FROM catalog_items WHERE provider = ?1 AND scope = ?2);",
+                    &[provider_val.clone(), scope_val.clone()],
+                )?;
+                tx.execute(
+                    "UPDATE catalog_items SET tombstoned = 1, revision = ?1 \
+                     WHERE provider = ?2 AND scope = ?3 AND tombstoned = 0;",
+                    &[
+                        SqlValue::Integer(rev_i64),
+                        provider_val.clone(),
+                        scope_val.clone(),
+                    ],
+                )?;
+                for (item, json) in &encoded_items {
+                    tx.execute(
+                        "INSERT INTO catalog_items (provider, scope, item_id, title, payload_json, revision, tombstoned, fetched_at_epoch_sec, ttl_sec, etag) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9) \
+                         ON CONFLICT(provider, scope, item_id) DO UPDATE SET \
+                         title = excluded.title, payload_json = excluded.payload_json, revision = excluded.revision, \
+                         tombstoned = 0, fetched_at_epoch_sec = excluded.fetched_at_epoch_sec, ttl_sec = excluded.ttl_sec, etag = excluded.etag;",
+                        &[
+                            provider_val.clone(),
+                            scope_val.clone(),
+                            SqlValue::Text(item.id.clone()),
+                            SqlValue::Text(item.title.clone()),
+                            SqlValue::Text(json.clone()),
+                            SqlValue::Integer(rev_i64),
+                            SqlValue::Integer(fetched_i64),
+                            SqlValue::Integer(ttl_i64),
+                            etag_val.clone(),
+                        ],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO catalog_items_fts (rowid, title, provider, scope, item_id) \
+                     SELECT rowid, title, provider, scope, item_id \
+                     FROM catalog_items WHERE provider = ?1 AND scope = ?2 AND tombstoned = 0;",
+                    &[provider_val.clone(), scope_val.clone()],
+                )?;
+                Ok(())
+            })
+            .map_err(map_sqlite_err)?;
 
         let scope_key = (provider.0.clone(), scope.to_owned());
         let new_ids: BTreeSet<String> = dedup.keys().cloned().collect();
-        let removed_ids: Vec<String> = state
+        let tombstoned_count = state
             .active_items
             .get(&scope_key)
-            .map(|old| old.iter().filter(|id| !new_ids.contains(*id)).cloned().collect())
-            .unwrap_or_default();
-        let tombstoned_count = removed_ids.len();
-        for old_id in removed_ids {
-            state.search_index.remove(&composite_key(&provider.0, scope, &old_id));
-        }
-        for item in dedup.values() {
-            state.search_index.index(&composite_key(&provider.0, scope, &item.id), &item.title);
-        }
+            .map(|old| old.iter().filter(|id| !new_ids.contains(*id)).count())
+            .unwrap_or(0);
         let applied_count = new_ids.len();
         state.active_items.insert(scope_key, new_ids);
         state.revision = revision;
-        Ok(BatchCommitReceipt { applied_count, tombstoned_count, revision })
+        Ok(BatchCommitReceipt {
+            applied_count,
+            tombstoned_count,
+            revision,
+        })
     }
 
     fn commit_epg_batch(
@@ -227,6 +282,17 @@ impl CatalogIngestPort for SqliteCatalogStore {
             .into_iter()
             .map(|e| ((e.channel_id.clone(), e.start_epoch_sec, e.end_epoch_sec), e))
             .collect();
+        let encoded_entries: Vec<(&EpgEntry, i64, i64, String)> = dedup
+            .values()
+            .map(|entry| {
+                let start_i64 = to_sql_i64(entry.start_epoch_sec, "start_epoch_sec")?;
+                let end_i64 = to_sql_i64(entry.end_epoch_sec, "end_epoch_sec")?;
+                let json = serde_json::to_string(entry)
+                    .map_err(|e| storage_err(format!("failed to encode EpgEntry: {e}")))?;
+                Ok((entry, start_i64, end_i64, json))
+            })
+            .collect::<Result<Vec<_>, DataError>>()?;
+
         let mut state = self.lock_state()?;
         let revision = next_revision(state.revision)?;
         let (rev_i64, fetched_i64, ttl_i64) = (
@@ -234,29 +300,49 @@ impl CatalogIngestPort for SqliteCatalogStore {
             to_sql_i64(freshness.fetched_at_epoch_sec, "fetched_at_epoch_sec")?,
             to_sql_i64(freshness.ttl_sec, "ttl_sec")?,
         );
-        let (provider_sql, day_sql, etag_sql) =
-            (text_sql(&provider.0), text_sql(day_utc), opt_text_sql(freshness.etag.as_deref()));
+        let provider_val = SqlValue::Text(provider.0.clone());
+        let day_val = SqlValue::Text(day_utc.to_owned());
+        let etag_val = opt_text_value(freshness.etag.as_deref());
 
-        let mut sql = format!(
-            "UPDATE catalog_meta SET revision = {rev_i64} WHERE id = 1;\n\
-             UPDATE epg_entries SET tombstoned = 1, revision = {rev_i64} \
-             WHERE provider = {provider_sql} AND day_utc = {day_sql} AND tombstoned = 0;\n"
-        );
-        for entry in dedup.values() {
-            let start_i64 = to_sql_i64(entry.start_epoch_sec, "start_epoch_sec")?;
-            let end_i64 = to_sql_i64(entry.end_epoch_sec, "end_epoch_sec")?;
-            let json = serde_json::to_string(entry)
-                .map_err(|e| storage_err(format!("failed to encode EpgEntry: {e}")))?;
-            sql.push_str(&format!(
-                "INSERT INTO epg_entries (provider, day_utc, channel_id, start_epoch_sec, end_epoch_sec, payload_json, revision, tombstoned, fetched_at_epoch_sec, ttl_sec, etag) \
-                 VALUES ({provider_sql}, {day_sql}, {}, {start_i64}, {end_i64}, {}, {rev_i64}, 0, {fetched_i64}, {ttl_i64}, {etag_sql}) \
-                 ON CONFLICT(provider, day_utc, channel_id, start_epoch_sec, end_epoch_sec) DO UPDATE SET \
-                 payload_json = excluded.payload_json, revision = excluded.revision, tombstoned = 0, \
-                 fetched_at_epoch_sec = excluded.fetched_at_epoch_sec, ttl_sec = excluded.ttl_sec, etag = excluded.etag;\n",
-                text_sql(&entry.channel_id), text_sql(&json),
-            ));
-        }
-        self.db.with_transaction(|tx| tx.execute_batch(&sql)).map_err(map_sqlite_err)?;
+        self.db
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE catalog_meta SET revision = ?1 WHERE id = 1;",
+                    &[SqlValue::Integer(rev_i64)],
+                )?;
+                tx.execute(
+                    "UPDATE epg_entries SET tombstoned = 1, revision = ?1 \
+                     WHERE provider = ?2 AND day_utc = ?3 AND tombstoned = 0;",
+                    &[
+                        SqlValue::Integer(rev_i64),
+                        provider_val.clone(),
+                        day_val.clone(),
+                    ],
+                )?;
+                for (entry, start_i64, end_i64, json) in &encoded_entries {
+                    tx.execute(
+                        "INSERT INTO epg_entries (provider, day_utc, channel_id, start_epoch_sec, end_epoch_sec, payload_json, revision, tombstoned, fetched_at_epoch_sec, ttl_sec, etag) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10) \
+                         ON CONFLICT(provider, day_utc, channel_id, start_epoch_sec, end_epoch_sec) DO UPDATE SET \
+                         payload_json = excluded.payload_json, revision = excluded.revision, tombstoned = 0, \
+                         fetched_at_epoch_sec = excluded.fetched_at_epoch_sec, ttl_sec = excluded.ttl_sec, etag = excluded.etag;",
+                        &[
+                            provider_val.clone(),
+                            day_val.clone(),
+                            SqlValue::Text(entry.channel_id.clone()),
+                            SqlValue::Integer(*start_i64),
+                            SqlValue::Integer(*end_i64),
+                            SqlValue::Text(json.clone()),
+                            SqlValue::Integer(rev_i64),
+                            SqlValue::Integer(fetched_i64),
+                            SqlValue::Integer(ttl_i64),
+                            etag_val.clone(),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(map_sqlite_err)?;
 
         let scope_key = (provider.0.clone(), day_utc.to_owned());
         let new_keys: BTreeSet<EpgKey> = dedup.keys().cloned().collect();
@@ -268,22 +354,28 @@ impl CatalogIngestPort for SqliteCatalogStore {
         let applied_count = new_keys.len();
         state.active_epg.insert(scope_key, new_keys);
         state.revision = revision;
-        Ok(BatchCommitReceipt { applied_count, tombstoned_count, revision })
+        Ok(BatchCommitReceipt {
+            applied_count,
+            tombstoned_count,
+            revision,
+        })
     }
 }
 
 impl CatalogReadPort for SqliteCatalogStore {
     fn list_items(&self, provider: &ProviderId, scope: &str) -> Result<Vec<MediaItem>, DataError> {
-        let sql = format!(
-            "SELECT COALESCE(group_concat(h, ','), '') FROM ( \
-                SELECT hex(payload_json) AS h FROM catalog_items \
-                WHERE provider = {} AND scope = {} AND tombstoned = 0 ORDER BY item_id);",
-            text_sql(&provider.0), text_sql(scope),
-        );
-        query_hex_rows(&self.db, &sql)?
-            .into_iter()
-            .map(|h| serde_json::from_str(&decode_hex_utf8(&h)?).map_err(|e| storage_err(format!("decode MediaItem: {e}"))))
-            .collect()
+        let rows = self
+            .db
+            .query_rows(
+                "SELECT payload_json FROM catalog_items \
+                 WHERE provider = ?1 AND scope = ?2 AND tombstoned = 0 ORDER BY item_id;",
+                &[
+                    SqlValue::Text(provider.0.clone()),
+                    SqlValue::Text(scope.to_owned()),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        decode_json_rows(rows, "MediaItem", |s| serde_json::from_str(s))
     }
 
     fn get_item(
@@ -292,18 +384,31 @@ impl CatalogReadPort for SqliteCatalogStore {
         scope: &str,
         item_id: &str,
     ) -> Result<Option<MediaItem>, DataError> {
-        let sql = format!(
-            "SELECT COALESCE((SELECT hex(payload_json) FROM catalog_items \
-                WHERE provider = {} AND scope = {} AND item_id = {} AND tombstoned = 0 LIMIT 1), '');",
-            text_sql(&provider.0), text_sql(scope), text_sql(item_id),
-        );
-        let hex = self.db.query_string(&sql).map_err(map_sqlite_err)?;
-        if hex.is_empty() {
-            return Ok(None);
-        }
-        serde_json::from_str(&decode_hex_utf8(&hex)?)
-            .map(Some)
-            .map_err(|e| storage_err(format!("decode MediaItem: {e}")))
+        let rows = self
+            .db
+            .query_rows(
+                "SELECT payload_json FROM catalog_items \
+                 WHERE provider = ?1 AND scope = ?2 AND item_id = ?3 AND tombstoned = 0 LIMIT 1;",
+                &[
+                    SqlValue::Text(provider.0.clone()),
+                    SqlValue::Text(scope.to_owned()),
+                    SqlValue::Text(item_id.to_owned()),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(decode_json_rows(rows, "MediaItem", |s| serde_json::from_str(s))?.into_iter().next())
+    }
+
+    fn find_item_by_id(&self, item_id: &str) -> Result<Option<MediaItem>, DataError> {
+        let rows = self
+            .db
+            .query_rows(
+                "SELECT payload_json FROM catalog_items \
+                 WHERE item_id = ?1 AND tombstoned = 0 ORDER BY provider, scope LIMIT 1;",
+                &[SqlValue::Text(item_id.to_owned())],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(decode_json_rows(rows, "MediaItem", |s| serde_json::from_str(s))?.into_iter().next())
     }
 
     fn list_epg(
@@ -312,99 +417,109 @@ impl CatalogReadPort for SqliteCatalogStore {
         channel_id: &str,
         day_utc: &str,
     ) -> Result<Vec<EpgEntry>, DataError> {
-        let sql = format!(
-            "SELECT COALESCE(group_concat(h, ','), '') FROM ( \
-                SELECT hex(payload_json) AS h FROM epg_entries \
-                WHERE provider = {} AND day_utc = {} AND channel_id = {} AND tombstoned = 0 \
-                ORDER BY start_epoch_sec, end_epoch_sec);",
-            text_sql(&provider.0), text_sql(day_utc), text_sql(channel_id),
-        );
-        query_hex_rows(&self.db, &sql)?
-            .into_iter()
-            .map(|h| serde_json::from_str(&decode_hex_utf8(&h)?).map_err(|e| storage_err(format!("decode EpgEntry: {e}"))))
-            .collect()
+        let rows = self
+            .db
+            .query_rows(
+                "SELECT payload_json FROM epg_entries \
+                 WHERE provider = ?1 AND day_utc = ?2 AND channel_id = ?3 AND tombstoned = 0 \
+                 ORDER BY start_epoch_sec, end_epoch_sec;",
+                &[
+                    SqlValue::Text(provider.0.clone()),
+                    SqlValue::Text(day_utc.to_owned()),
+                    SqlValue::Text(channel_id.to_owned()),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        decode_json_rows(rows, "EpgEntry", |s| serde_json::from_str(s))
     }
 }
 
-fn composite_key(provider: &str, scope: &str, item_id: &str) -> String {
-    format!(
-        "{}:{}:{}:{provider}{scope}{item_id}",
-        provider.len(),
-        scope.len(),
-        item_id.len(),
-    )
+impl CatalogSearchPort for SqliteCatalogStore {
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, DataError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let match_expr = build_fts5_match_query(query);
+        if match_expr.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = self
+            .db
+            .query_rows(
+                "SELECT item_id, title, bm25(catalog_items_fts) \
+                 FROM catalog_items_fts \
+                 WHERE catalog_items_fts MATCH ?1 \
+                 ORDER BY bm25(catalog_items_fts), item_id \
+                 LIMIT ?2;",
+                &[SqlValue::Text(match_expr), SqlValue::Integer(limit_i64)],
+            )
+            .map_err(map_sqlite_err)?;
+
+        let mut hits = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (Some(SqlValue::Text(id)), Some(SqlValue::Text(title)), rank_val) =
+                (row.first(), row.get(1), row.get(2))
+            else {
+                return Err(storage_err("corrupt FTS5 search result row"));
+            };
+            let score = match rank_val {
+                Some(SqlValue::Real(v)) => (-v * 100.0).round().clamp(1.0, u32::MAX as f64) as u32,
+                _ => 1,
+            };
+            hits.push(SearchHit {
+                id: id.clone(),
+                title: title.clone(),
+                score,
+            });
+        }
+        Ok(hits)
+    }
 }
 
-fn decode_composite_key(key: &str) -> Option<(&str, &str, &str)> {
-    let (p_len, rest) = key.split_once(':')?;
-    let (s_len, rest) = rest.split_once(':')?;
-    let (i_len, payload) = rest.split_once(':')?;
-    let p_len: usize = p_len.parse().ok()?;
-    let s_len: usize = s_len.parse().ok()?;
-    let i_len: usize = i_len.parse().ok()?;
-    let ps_len = p_len.checked_add(s_len)?;
-    let total_len = ps_len.checked_add(i_len)?;
-    if payload.len() != total_len {
-        return None;
+fn build_fts5_match_query(query: &str) -> String {
+    let normalized = normalize_query(query);
+    if normalized.is_empty() {
+        return String::new();
     }
-    let provider = payload.get(..p_len)?;
-    let scope = payload.get(p_len..ps_len)?;
-    let item_id = payload.get(ps_len..total_len)?;
-    Some((provider, scope, item_id))
+    normalized
+        .split(' ')
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{tok}\"*"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn decode_json_rows<T>(
+    rows: Vec<Vec<SqlValue>>,
+    label: &str,
+    decode: impl Fn(&str) -> serde_json::Result<T>,
+) -> Result<Vec<T>, DataError> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(SqlValue::Text(json)) = row.first() else {
+            return Err(storage_err(format!("corrupt {label} payload row")));
+        };
+        let value = decode(json).map_err(|e| storage_err(format!("decode {label}: {e}")))?;
+        out.push(value);
+    }
+    Ok(out)
 }
 
 fn next_revision(current: u64) -> Result<u64, DataError> {
-    current.checked_add(1).ok_or_else(|| storage_err("catalog revision overflow"))
+    current
+        .checked_add(1)
+        .ok_or_else(|| storage_err("catalog revision overflow"))
 }
 
 fn to_sql_i64(value: u64, field: &str) -> Result<i64, DataError> {
     i64::try_from(value).map_err(|_| storage_err(format!("{field} overflows SQLite INTEGER")))
 }
 
-fn text_sql(value: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(value.len() * 2 + 16);
-    out.push_str("CAST(X'");
-    for &b in value.as_bytes() {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out.push_str("' AS TEXT)");
-    out
-}
-
-fn opt_text_sql(value: Option<&str>) -> String {
-    value.map(text_sql).unwrap_or_else(|| "NULL".to_owned())
-}
-
-fn query_hex_rows(db: &SqliteDb, sql: &str) -> Result<Vec<String>, DataError> {
-    let raw = db.query_string(sql).map_err(map_sqlite_err)?;
-    if raw.is_empty() {
-        Ok(Vec::new())
-    } else {
-        Ok(raw.split(',').map(str::to_owned).collect())
-    }
-}
-
-fn decode_hex_utf8(hex: &str) -> Result<String, DataError> {
-    let raw = hex.as_bytes();
-    if raw.len() % 2 != 0 {
-        return Err(storage_err("odd-length hex payload from SQLite"));
-    }
-    let mut bytes = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
-        bytes.push((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?);
-    }
-    String::from_utf8(bytes).map_err(|e| storage_err(format!("invalid UTF-8 from SQLite: {e}")))
-}
-
-fn hex_nibble(b: u8) -> Result<u8, DataError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(storage_err("invalid hex digit from SQLite")),
-    }
+fn opt_text_value(value: Option<&str>) -> SqlValue {
+    value
+        .map(|s| SqlValue::Text(s.to_owned()))
+        .unwrap_or(SqlValue::Null)
 }
 
 fn map_sqlite_err(err: SqliteError) -> DataError {
@@ -412,7 +527,9 @@ fn map_sqlite_err(err: SqliteError) -> DataError {
 }
 
 fn storage_err(message: impl Into<String>) -> DataError {
-    DataError::Storage { message: message.into() }
+    DataError::Storage {
+        message: message.into(),
+    }
 }
 
 #[cfg(test)]
@@ -434,11 +551,15 @@ mod tests {
     }
 
     fn make_freshness() -> FreshnessMeta {
-        FreshnessMeta { fetched_at_epoch_sec: 1_700_000_000, ttl_sec: 300, etag: None }
+        FreshnessMeta {
+            fetched_at_epoch_sec: 1_700_000_000,
+            ttl_sec: 300,
+            etag: None,
+        }
     }
 
     #[test]
-    fn composite_key_handles_unit_separator_without_truncation_or_collision() {
+    fn unit_separator_ids_and_scopes_round_trip_and_tombstone_independently() {
         let store = SqliteCatalogStore::open_in_memory().expect("open_in_memory");
         let item_with_sep = "a\x1fb";
         let p1 = ProviderId("a".to_owned());
@@ -464,26 +585,26 @@ mod tests {
             )
             .expect("commit tuple 2");
 
-        let hits = store.search("Unique Delimited Marker", 10).expect("search marker");
+        let hits = store
+            .search("Unique Delimited Marker", 10)
+            .expect("search marker");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, item_with_sep);
 
-        let both_before = store.search("Collision", 10).expect("search both before tombstone");
+        let both_before = store
+            .search("Collision", 10)
+            .expect("search both before tombstone");
         assert_eq!(both_before.len(), 2);
 
         store
             .commit_catalog_batch(&p1, "b\x1fc", Vec::new(), make_freshness())
             .expect("tombstone tuple 1");
 
-        let remaining = store.search("Collision", 10).expect("search after tombstone");
+        let remaining = store
+            .search("Collision", 10)
+            .expect("search after tombstone");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, "d");
         assert_eq!(remaining[0].title, "Collision Beta");
-
-        let k1 = composite_key("a", "b\x1fc", "d");
-        let k2 = composite_key("a\x1fb", "c", "d");
-        assert_ne!(k1, k2);
-        assert_eq!(decode_composite_key(&k1), Some(("a", "b\x1fc", "d")));
-        assert_eq!(decode_composite_key(&k2), Some(("a\x1fb", "c", "d")));
     }
 }

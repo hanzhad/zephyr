@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use asset_pipeline::AssetPipeline;
 use blob_cache::{BlobStorePort, MemBlobCache};
 use bytes::Bytes;
-use catalog::{CatalogReadPort, MemCatalog};
+use catalog::{CatalogReadPort, CatalogSearchPort, MemCatalog};
 use contracts::common::{AssetId, AssetVariant, DeviceId};
 use contracts::data::{
     AssetLookupPort, BatchCommitReceipt, CatalogIngestPort, DataError, FreshnessMeta,
@@ -157,12 +157,22 @@ impl CatalogReadPort for FailingCatalog {
         Err(self.error.clone())
     }
 
+    fn find_item_by_id(&self, _item_id: &str) -> Result<Option<MediaItem>, DataError> {
+        Err(self.error.clone())
+    }
+
     fn list_epg(
         &self,
         _provider: &ProviderId,
         _channel_id: &str,
         _day_utc: &str,
     ) -> Result<Vec<EpgEntry>, DataError> {
+        Err(self.error.clone())
+    }
+}
+
+impl CatalogSearchPort for FailingCatalog {
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<search::SearchHit>, DataError> {
         Err(self.error.clone())
     }
 }
