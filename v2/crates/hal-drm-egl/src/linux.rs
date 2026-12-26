@@ -97,28 +97,27 @@ impl DrmDisplayBackend for LinuxDrmBackend {
 }
 
 fn probe_connectors(card_path: &Path, sysfs_drm_root: &Path) -> (bool, Vec<(u32, u32)>) {
+    let Some(card_name) = card_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+    else {
+        return (false, Vec::new());
+    };
+    let prefix = format!("{card_name}-");
+
     let entries = match fs::read_dir(sysfs_drm_root) {
         Ok(entries) => entries,
         Err(_) => return (false, Vec::new()),
     };
 
-    let prefix = card_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .map(|name| format!("{name}-"));
-
     let mut connectors: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                return false;
-            };
-            match &prefix {
-                Some(p) => name.starts_with(p),
-                None => true,
-            }
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix))
         })
         .map(|entry| entry.path())
         .collect();
@@ -156,4 +155,56 @@ fn parse_modes(contents: &str) -> Vec<(u32, u32)> {
             Some((width, height))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before unix epoch")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "hal-drm-unit-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("failed to create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn missing_card_file_name_returns_disconnected() {
+        let sysfs = TempDir::new("missing-card-name");
+        let connector = sysfs.path.join("card1-HDMI-A-1");
+        fs::create_dir_all(&connector).expect("failed to create connector dir");
+        fs::write(connector.join("status"), "connected\n").expect("failed to write status");
+        fs::write(connector.join("modes"), "1920x1080\n").expect("failed to write modes");
+
+        for invalid_card in ["", "/"] {
+            let backend = LinuxDrmBackend::new(invalid_card, &sysfs.path);
+            assert!(
+                !backend.is_connected(),
+                "expected disconnected for card_path={invalid_card:?}"
+            );
+            assert!(
+                backend.modes().is_empty(),
+                "expected empty modes for card_path={invalid_card:?}"
+            );
+        }
+    }
 }
