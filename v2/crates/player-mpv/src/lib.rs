@@ -9,6 +9,96 @@ pub mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxMpvDriver;
 
+/// Strips URL query strings and redacts common secret parameters and auth headers
+/// from an `mpv` log line while preserving benign text.
+pub fn redact_mpv_log_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+
+        if !prev_is_ident {
+            if let Some(scheme_len) = match_url_scheme(&bytes[i..]) {
+                let mut end = i + scheme_len;
+                let mut query_start = None;
+                while end < len && !is_url_terminator(bytes[end]) {
+                    if bytes[end] == b'?' && query_start.is_none() {
+                        query_start = Some(end);
+                    }
+                    end += 1;
+                }
+                let keep_end = query_start.unwrap_or(end);
+                out.push_str(&line[i..keep_end]);
+                i = end;
+                continue;
+            }
+
+            if let Some(header_len) = match_prefix_ci(&bytes[i..], &["authorization:", "cookie:"]) {
+                out.push_str(&line[i..i + header_len]);
+                let mut j = i + header_len;
+                if j < len && bytes[j] == b' ' {
+                    out.push(' ');
+                    j += 1;
+                }
+                out.push_str("[REDACTED]");
+                while j < len && bytes[j] != b'\r' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+
+            if let Some(param_len) =
+                match_prefix_ci(&bytes[i..], &["token=", "sig=", "key=", "auth="])
+            {
+                out.push_str(&line[i..i + param_len]);
+                out.push_str("[REDACTED]");
+                let mut j = i + param_len;
+                while j < len && !is_value_terminator(bytes[j]) {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+
+        let ch = line[i..].chars().next().expect("valid UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_url_terminator(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b')' | b']' | b'>')
+}
+
+fn is_value_terminator(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'&' | b';' | b'"' | b'\'' | b')' | b']' | b'>')
+}
+
+fn match_url_scheme(slice: &[u8]) -> Option<usize> {
+    match_prefix_ci(slice, &["https://", "http://"])
+}
+
+fn match_prefix_ci(slice: &[u8], prefixes: &[&str]) -> Option<usize> {
+    for prefix in prefixes {
+        let p = prefix.as_bytes();
+        if slice.len() >= p.len() && slice[..p.len()].eq_ignore_ascii_case(p) {
+            return Some(p.len());
+        }
+    }
+    None
+}
+
 /// Default playback volume (0..=100).
 pub const DEFAULT_VOLUME: u8 = 100;
 
@@ -404,5 +494,21 @@ mod tests {
         assert_eq!(err, MpvError::Driver("release failed".to_string()));
         assert_eq!(player.video_handle(), None);
         assert_eq!(player.state(), PlaybackState::Idle);
+    }
+
+    #[test]
+    fn redact_strips_commas_inside_url_query_and_kv_values() {
+        let url_line = "Opening https://cdn.example.com/live/stream.m3u8?sig=abc,def";
+        let url_redacted = redact_mpv_log_line(url_line);
+        assert_eq!(
+            url_redacted,
+            "Opening https://cdn.example.com/live/stream.m3u8"
+        );
+        assert!(!url_redacted.contains("def"));
+
+        let kv_line = "debug: token=abc,def";
+        let kv_redacted = redact_mpv_log_line(kv_line);
+        assert_eq!(kv_redacted, "debug: token=[REDACTED]");
+        assert!(!kv_redacted.contains("def"));
     }
 }
