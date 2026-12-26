@@ -160,9 +160,12 @@ fn extract_normalized_host(url: &str) -> Result<String, HttpError> {
         });
     }
 
-    if authority.contains('@') {
+    if authority
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '%' | '@'))
+    {
         return Err(HttpError::SsrfBlocked {
-            reason: "URL userinfo is not allowed".into(),
+            reason: "malformed host authority".into(),
         });
     }
 
@@ -173,6 +176,11 @@ fn extract_normalized_host(url: &str) -> Result<String, HttpError> {
             });
         };
         validate_optional_port(trailing)?;
+        if ipv6.is_empty() || !ipv6.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
+            return Err(HttpError::SsrfBlocked {
+                reason: "malformed IPv6 host".into(),
+            });
+        }
         ipv6
     } else if let Some((host, port)) = authority.split_once(':') {
         if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
@@ -180,24 +188,35 @@ fn extract_normalized_host(url: &str) -> Result<String, HttpError> {
                 reason: "malformed port".into(),
             });
         }
+        validate_hostname(host)?;
         host
     } else {
+        validate_hostname(authority)?;
         authority
     };
 
-    let host = raw_host.trim().to_ascii_lowercase();
-    if host.is_empty() {
-        return Err(HttpError::SsrfBlocked {
-            reason: "empty host".into(),
-        });
-    }
-    if host.starts_with('.') || host.contains(char::is_whitespace) {
+    let host = raw_host.to_ascii_lowercase();
+    if host.is_empty() || host.starts_with('.') {
         return Err(HttpError::SsrfBlocked {
             reason: "malformed host".into(),
         });
     }
 
     Ok(host)
+}
+
+fn validate_hostname(host: &str) -> Result<(), HttpError> {
+    if host.is_empty()
+        || host.starts_with('.')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    {
+        return Err(HttpError::SsrfBlocked {
+            reason: "malformed host".into(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_optional_port(trailing: &str) -> Result<(), HttpError> {
@@ -240,5 +259,77 @@ impl<T: HttpTransport> HttpTransport for HostScopedHttp<T> {
     fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         self.policy.check_url(&request.url)?;
         self.inner.send(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingTransport {
+        calls: AtomicUsize,
+    }
+
+    impl CountingTransport {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl HttpTransport for CountingTransport {
+        fn send(&self, _request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse::new(200, Vec::new()))
+        }
+    }
+
+    #[test]
+    fn blocks_host_confusion_ssrf_urls_before_transport() {
+        let policy = HostPolicy::from_allowed_hosts(["*.example.com"]);
+        let client = HostScopedHttp::new(CountingTransport::new(), policy);
+
+        let malicious_urls = [
+            "https://evil.com\\.api.example.com/",
+            "https://evil.com%2f.api.example.com/",
+            "https://evil.com\x00.api.example.com/",
+            "https:// api.example.com/",
+            "https://api.example.com\t/",
+        ];
+
+        for url in malicious_urls {
+            let err = client
+                .send(HttpRequest::new(HttpMethod::Get, url))
+                .expect_err("expected SsrfBlocked");
+            assert!(
+                matches!(err, HttpError::SsrfBlocked { .. }),
+                "expected SsrfBlocked for {url:?}, got {err:?}"
+            );
+        }
+
+        assert_eq!(client.inner().calls(), 0);
+    }
+
+    #[test]
+    fn allows_valid_ipv6_and_hostname_literals() {
+        let policy = HostPolicy::from_allowed_hosts(["::1", "api.example.com"]);
+        let client = HostScopedHttp::new(CountingTransport::new(), policy);
+
+        assert!(client
+            .send(HttpRequest::new(HttpMethod::Get, "https://[::1]:8443/health"))
+            .is_ok());
+        assert!(client
+            .send(HttpRequest::new(
+                HttpMethod::Get,
+                "https://API.example.com:443/v1"
+            ))
+            .is_ok());
+        assert_eq!(client.inner().calls(), 2);
     }
 }
