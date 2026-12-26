@@ -49,6 +49,7 @@ const MIGRATIONS: &[Migration] = &[
         sql: "
             CREATE INDEX IF NOT EXISTS idx_catalog_items_item_id
                 ON catalog_items (item_id, tombstoned);
+            ALTER TABLE catalog_items ADD COLUMN title_norm TEXT NOT NULL DEFAULT '';
             CREATE VIRTUAL TABLE IF NOT EXISTS catalog_items_fts USING fts5(
                 title,
                 provider UNINDEXED,
@@ -105,6 +106,29 @@ impl SqliteCatalogStore {
             .map_err(map_sqlite_err)?;
         let revision = u64::try_from(rev_raw)
             .map_err(|_| storage_err(format!("invalid persisted catalog revision: {rev_raw}")))?;
+
+        let missing_norm = db
+            .query_rows(
+                "SELECT rowid, title FROM catalog_items WHERE tombstoned = 0 AND title_norm = '' AND title != '';",
+                &[],
+            )
+            .map_err(map_sqlite_err)?;
+        if !missing_norm.is_empty() {
+            db.with_transaction(|tx| {
+                for row in &missing_norm {
+                    if let (Some(SqlValue::Integer(rowid)), Some(SqlValue::Text(title))) =
+                        (row.first(), row.get(1))
+                    {
+                        tx.execute(
+                            "UPDATE catalog_items SET title_norm = ?1 WHERE rowid = ?2;",
+                            &[SqlValue::Text(normalize_query(title)), SqlValue::Integer(*rowid)],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(map_sqlite_err)?;
+        }
 
         let mut active_items: HashMap<ScopeKey, BTreeSet<String>> = HashMap::new();
         db.query_each(
@@ -226,16 +250,17 @@ impl CatalogIngestPort for SqliteCatalogStore {
                 )?;
                 for (item, json) in &encoded_items {
                     tx.execute(
-                        "INSERT INTO catalog_items (provider, scope, item_id, title, payload_json, revision, tombstoned, fetched_at_epoch_sec, ttl_sec, etag) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9) \
+                        "INSERT INTO catalog_items (provider, scope, item_id, title, title_norm, payload_json, revision, tombstoned, fetched_at_epoch_sec, ttl_sec, etag) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10) \
                          ON CONFLICT(provider, scope, item_id) DO UPDATE SET \
-                         title = excluded.title, payload_json = excluded.payload_json, revision = excluded.revision, \
+                         title = excluded.title, title_norm = excluded.title_norm, payload_json = excluded.payload_json, revision = excluded.revision, \
                          tombstoned = 0, fetched_at_epoch_sec = excluded.fetched_at_epoch_sec, ttl_sec = excluded.ttl_sec, etag = excluded.etag;",
                         &[
                             provider_val.clone(),
                             scope_val.clone(),
                             SqlValue::Text(item.id.clone()),
                             SqlValue::Text(item.title.clone()),
+                            SqlValue::Text(normalize_query(&item.title)),
                             SqlValue::Text(json.clone()),
                             SqlValue::Integer(rev_i64),
                             SqlValue::Integer(fetched_i64),
@@ -448,31 +473,102 @@ impl CatalogSearchPort for SqliteCatalogStore {
         if norm_query.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = self
-            .db
-            .query_rows("SELECT item_id, title FROM catalog_items_fts;", &[])
-            .map_err(map_sqlite_err)?;
+        let candidate_limit = limit.saturating_mul(4).max(64);
+        let candidate_limit_i64 = i64::try_from(candidate_limit).unwrap_or(i64::MAX);
+        let match_expr = build_fts5_match_query(&norm_query);
 
-        let mut hits = Vec::new();
-        for row in rows {
-            let (Some(SqlValue::Text(id)), Some(SqlValue::Text(title))) =
-                (row.first(), row.get(1))
-            else {
-                return Err(storage_err("corrupt FTS5 search result row"));
-            };
-            let norm_title = normalize_query(title);
-            if let Some(score) = score_match(&norm_title, &norm_query) {
-                hits.push(SearchHit {
-                    id: id.clone(),
-                    title: title.clone(),
-                    score,
-                });
-            }
+        let mut hits_by_key: HashMap<(String, String, String), SearchHit> = HashMap::new();
+        let fts_rows = self
+            .db
+            .query_rows(
+                "SELECT provider, scope, item_id, title \
+                 FROM catalog_items_fts \
+                 WHERE catalog_items_fts MATCH ?1 \
+                 ORDER BY bm25(catalog_items_fts), item_id \
+                 LIMIT ?2;",
+                &[
+                    SqlValue::Text(match_expr),
+                    SqlValue::Integer(candidate_limit_i64),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        collect_scored_hits(&mut hits_by_key, fts_rows, &norm_query, "FTS5 search")?;
+
+        if hits_by_key.len() < limit {
+            let fallback_rows = self
+                .db
+                .query_rows(
+                    "SELECT provider, scope, item_id, title \
+                     FROM catalog_items \
+                     WHERE tombstoned = 0 AND instr(title_norm, ?1) > 0 \
+                     ORDER BY item_id \
+                     LIMIT ?2;",
+                    &[
+                        SqlValue::Text(norm_query.clone()),
+                        SqlValue::Integer(candidate_limit_i64),
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+            collect_scored_hits(
+                &mut hits_by_key,
+                fallback_rows,
+                &norm_query,
+                "fallback search",
+            )?;
         }
+
+        let mut hits: Vec<SearchHit> = hits_by_key.into_values().collect();
         hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         hits.truncate(limit);
         Ok(hits)
     }
+}
+
+fn collect_scored_hits(
+    hits_by_key: &mut HashMap<(String, String, String), SearchHit>,
+    rows: Vec<Vec<SqlValue>>,
+    norm_query: &str,
+    label: &str,
+) -> Result<(), DataError> {
+    for row in rows {
+        let (
+            Some(SqlValue::Text(provider)),
+            Some(SqlValue::Text(scope)),
+            Some(SqlValue::Text(id)),
+            Some(SqlValue::Text(title)),
+        ) = (row.first(), row.get(1), row.get(2), row.get(3))
+        else {
+            return Err(storage_err(format!("corrupt {label} result row")));
+        };
+        let norm_title = normalize_query(title);
+        if let Some(score) = score_match(&norm_title, norm_query) {
+            let key = (provider.clone(), scope.clone(), id.clone());
+            let replace = hits_by_key
+                .get(&key)
+                .map(|existing| score > existing.score)
+                .unwrap_or(true);
+            if replace {
+                hits_by_key.insert(
+                    key,
+                    SearchHit {
+                        id: id.clone(),
+                        title: title.clone(),
+                        score,
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_fts5_match_query(norm_query: &str) -> String {
+    norm_query
+        .split(' ')
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{tok}\"*"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn score_match(norm_title: &str, norm_query: &str) -> Option<u32> {
