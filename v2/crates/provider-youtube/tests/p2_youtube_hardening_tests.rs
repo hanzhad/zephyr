@@ -271,6 +271,11 @@ fn resolve_stream_fails_fast_with_drm_unsupported_on_widevine_drm_families() {
             1,
             "Widevine fail-fast for {label} must not retry"
         );
+        let err_msg = format!("{err:?}");
+        assert!(
+            !err_msg.is_empty() && !err_msg.contains("googlevideo.com"),
+            "Widevine fail-fast error for {label} must be non-empty and not leak stream URL"
+        );
     }
 }
 
