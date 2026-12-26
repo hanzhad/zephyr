@@ -265,6 +265,12 @@ fn player_screen_has_zero_corner_clock_glyph_or_pixels() {
 
     let corner_x = DEFAULT_WIDTH * 3 / 4;
     let corner_y_limit = DEFAULT_HEIGHT / 8;
+    let corner_rect = RectU32 {
+        x: corner_x,
+        y: 0,
+        width: DEFAULT_WIDTH - corner_x,
+        height: corner_y_limit,
+    };
     for (idx, op) in frame.ops.iter().enumerate() {
         if let DrawOp::TexturedQuad {
             key: TextureKey::GlyphAtlas(_),
@@ -272,10 +278,9 @@ fn player_screen_has_zero_corner_clock_glyph_or_pixels() {
             ..
         } = op
         {
-            let in_top_right = dst.x >= corner_x && dst.y < corner_y_limit;
             assert!(
-                !in_top_right,
-                "Player op[{idx}] emits glyph quad {dst:?} inside top-right corner clock region"
+                !rects_overlap(*dst, corner_rect),
+                "Player op[{idx}] emits glyph quad {dst:?} overlapping top-right corner clock region {corner_rect:?}"
             );
         }
     }
@@ -284,13 +289,6 @@ fn player_screen_has_zero_corner_clock_glyph_or_pixels() {
     sim.clear(TRANSPARENT);
     sim.render_frame(&frame)
         .expect("Player frame must render at 1280x720");
-
-    let corner_rect = RectU32 {
-        x: corner_x,
-        y: 0,
-        width: DEFAULT_WIDTH - corner_x,
-        height: corner_y_limit,
-    };
     assert_eq!(
         count_non_zero_pixels_in_rect(&sim, corner_rect),
         0,
