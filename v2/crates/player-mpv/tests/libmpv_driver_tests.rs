@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use player_mpv::libmpv::{
     LibMpvDriver, MpvApi, MpvEvent, MpvEventLogMessage, MpvHandle, LIBMPV_SONAME,
@@ -291,21 +290,25 @@ fn load_stream_fails_fast_on_widevine_without_calling_libmpv_load() {
         DrmScheme::Widevine,
     );
 
-    let start = Instant::now();
     let err = player
         .load_stream(&spec, 7)
         .expect_err("Widevine stream must fail fast with DrmUnsupported");
-    let elapsed = start.elapsed();
 
     assert_eq!(err, MpvError::DrmUnsupported(DrmScheme::Widevine));
-    assert!(
-        elapsed < Duration::from_millis(1),
-        "Widevine fail-fast must complete in < 1 ms, took {elapsed:?}"
-    );
     assert_eq!(player.state(), PlaybackState::Idle);
     assert_eq!(player.generation(), 0);
 
     let s = state().lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        s.commands.is_empty(),
+        "Widevine fail-fast must not dispatch any libmpv commands; got {:?}",
+        s.commands
+    );
+    assert!(
+        s.properties.is_empty(),
+        "Widevine fail-fast must not mutate any libmpv properties; got {:?}",
+        s.properties
+    );
     assert!(
         s.commands.iter().all(|cmd| cmd.first().map(String::as_str) != Some("loadfile")),
         "Widevine fail-fast must never call libmpv loadfile; got {:?}",
