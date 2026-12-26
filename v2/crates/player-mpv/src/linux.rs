@@ -133,31 +133,79 @@ fn escape_json_string(input: &str) -> String {
 }
 
 fn extract_json_error(line: &str) -> Option<String> {
-    let needle = "\"error\"";
-    let mut rest = line;
-    while let Some(pos) = rest.find(needle) {
-        let after_key = rest[pos + needle.len()..].trim_start();
-        if let Some(after_colon) = after_key.strip_prefix(':') {
-            let value = after_colon.trim_start();
-            if value.starts_with('"') {
-                return parse_json_string(value);
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+
+    let mut depth: usize = 0;
+    let mut expecting_key = false;
+    let mut chars = trimmed.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '{' => {
+                depth += 1;
+                if depth == 1 {
+                    expecting_key = true;
+                }
             }
+            '}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            '[' => depth += 1,
+            ']' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 1 => {
+                expecting_key = true;
+            }
+            '"' => {
+                let (key, consumed) = parse_json_string_at(&trimmed[idx..])?;
+                let advance_to = idx + consumed;
+                while let Some(&(next_idx, _)) = chars.peek() {
+                    if next_idx < advance_to {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if depth == 1 && expecting_key {
+                    expecting_key = false;
+                    let after_key = trimmed[advance_to..].trim_start();
+                    if let Some(after_colon) = after_key.strip_prefix(':') {
+                        let value = after_colon.trim_start();
+                        if key == "error" && value.starts_with('"') {
+                            return parse_json_string_at(value).map(|(s, _)| s);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        rest = &rest[pos + needle.len()..];
     }
     None
 }
 
-fn parse_json_string(input: &str) -> Option<String> {
-    let mut chars = input.chars();
-    if chars.next()? != '"' {
+fn parse_json_string_at(input: &str) -> Option<(String, usize)> {
+    let mut chars = input.char_indices();
+    if chars.next()?.1 != '"' {
         return None;
     }
     let mut out = String::new();
-    while let Some(ch) = chars.next() {
+    while let Some((idx, ch)) = chars.next() {
         match ch {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
+            '"' => return Some((out, idx + ch.len_utf8())),
+            '\\' => match chars.next()?.1 {
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
                 '/' => out.push('/'),
@@ -169,7 +217,7 @@ fn parse_json_string(input: &str) -> Option<String> {
                 'u' => {
                     let mut hex = String::with_capacity(4);
                     for _ in 0..4 {
-                        hex.push(chars.next()?);
+                        hex.push(chars.next()?.1);
                     }
                     let code = u32::from_str_radix(&hex, 16).ok()?;
                     out.push(char::from_u32(code)?);
@@ -205,5 +253,19 @@ mod tests {
             Some("bad \"arg\"".to_string())
         );
         assert_eq!(extract_json_error("{\"event\":\"start-file\"}"), None);
+    }
+
+    #[test]
+    fn extract_json_error_ignores_nested_error_keys() {
+        assert_eq!(
+            extract_json_error(r#"{"data":{"error":"not used"},"error":"success"}"#),
+            Some("success".to_string())
+        );
+        assert_eq!(
+            extract_json_error(
+                r#"{"event":"property-change","name":"metadata","data":{"error":"unavailable"}}"#
+            ),
+            None
+        );
     }
 }
