@@ -3,3 +3,8 @@ name = "http-reqwest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+http-port = { path = "../http-port" }
+reqwest.workspace = true
+tokio.workspace = true
