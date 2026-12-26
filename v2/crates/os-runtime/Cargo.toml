@@ -1,5 +1,15 @@
-[package]
+﻿[package]
 name = "os-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+audio = { path = "../audio" }
+compositor = { path = "../compositor" }
+contracts = { path = "../contracts" }
+display = { path = "../display" }
+hal-cec = { path = "../hal-cec" }
+hal-input = { path = "../hal-input" }
+hal-wifi = { path = "../hal-wifi" }
+player-mpv = { path = "../player-mpv" }
