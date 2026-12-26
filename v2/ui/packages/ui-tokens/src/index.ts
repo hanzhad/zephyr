@@ -5,10 +5,10 @@
  */
 
 export const COLORS = {
-  background: "#0B0E14",
-  surface: "#141923",
+  background: "#0B0F17",
+  surface: "#151C28",
   surfaceRaised: "#1C2331",
-  surfaceOverlay: "rgba(11, 14, 20, 0.88)",
+  surfaceOverlay: "rgba(11, 15, 23, 0.88)",
   border: "#2A3346",
   borderSubtle: "#1F2636",
   textPrimary: "#F2F5FA",
@@ -17,7 +17,7 @@ export const COLORS = {
   accent: "#3B82F6",
   accentStrong: "#2563EB",
   accentSoft: "rgba(59, 130, 246, 0.20)",
-  focusRing: "#60A5FA",
+  focusRing: "#38BDF8",
   success: "#22C55E",
   warning: "#F59E0B",
   danger: "#EF4444",
@@ -99,7 +99,7 @@ export const ELEVATION = {
     spread: 8,
     offsetY: 4,
     shadowColor: "rgba(59, 130, 246, 0.35)",
-    borderColor: "#60A5FA",
+    borderColor: "#38BDF8",
   },
   overlay: {
     zIndex: 10,

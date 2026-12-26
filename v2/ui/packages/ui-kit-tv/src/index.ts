@@ -146,6 +146,56 @@ export interface FocusRingSpec {
   readonly elevation: ElevationSpec;
 }
 
+export interface PosterInput {
+  readonly id: string;
+  readonly title: string;
+  readonly imageUrl: string;
+  readonly focused?: boolean;
+}
+
+export interface PosterStyle {
+  readonly backgroundColor: string;
+  readonly borderColor: string;
+  readonly titleColor: string;
+  readonly fontFamily: string;
+  readonly titleFontSize: number;
+  readonly borderRadius: number;
+  readonly elevation: ElevationSpec;
+}
+
+export interface PosterSpec {
+  readonly kind: "poster";
+  readonly id: string;
+  readonly title: string;
+  readonly imageUrl: string;
+  readonly focused: boolean;
+  readonly style: PosterStyle;
+}
+
+export type TextVariant = keyof typeof TYPOGRAPHY.sizes;
+
+export interface TextInput {
+  readonly id: string;
+  readonly text: string;
+  readonly variant?: TextVariant;
+  readonly color?: string;
+}
+
+export interface TextStyle {
+  readonly fontFamily: string;
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly color: string;
+}
+
+export interface TextSpec {
+  readonly kind: "text";
+  readonly id: string;
+  readonly text: string;
+  readonly variant: TextVariant;
+  readonly style: TextStyle;
+}
+
 function resolveButtonPalette(variant: ButtonVariant): {
   backgroundColor: string;
   color: string;
@@ -296,6 +346,44 @@ export function createFocusRingSpec(input: FocusRingInput = {}): FocusRingSpec {
     radius: input.radius ?? RADII.md,
     width: input.width ?? 2,
     elevation: ELEVATION.focused,
+  };
+}
+
+export function createPosterSpec(input: PosterInput): PosterSpec {
+  const focused = input.focused ?? false;
+
+  return {
+    kind: "poster",
+    id: input.id,
+    title: input.title,
+    imageUrl: input.imageUrl,
+    focused,
+    style: {
+      backgroundColor: focused ? COLORS.surfaceRaised : COLORS.surface,
+      borderColor: focused ? COLORS.focusRing : COLORS.borderSubtle,
+      titleColor: COLORS.textPrimary,
+      fontFamily: TYPOGRAPHY.fontFamily,
+      titleFontSize: TYPOGRAPHY.sizes.body,
+      borderRadius: RADII.md,
+      elevation: focused ? ELEVATION.focused : ELEVATION.card,
+    },
+  };
+}
+
+export function createTextSpec(input: TextInput): TextSpec {
+  const variant: TextVariant = input.variant ?? "body";
+
+  return {
+    kind: "text",
+    id: input.id,
+    text: input.text,
+    variant,
+    style: {
+      fontFamily: TYPOGRAPHY.fontFamily,
+      fontSize: TYPOGRAPHY.sizes[variant],
+      lineHeight: TYPOGRAPHY.lineHeights[variant],
+      color: input.color ?? COLORS.textPrimary,
+    },
   };
 }
 
