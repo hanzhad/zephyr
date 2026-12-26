@@ -707,6 +707,9 @@ dependencies = [
 [[package]]
 name = "provider-auth"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+]
 
 [[package]]
 name = "provider-mock"
