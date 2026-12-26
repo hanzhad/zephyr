@@ -1,6 +1,10 @@
 //! JSON frame encoding, decoding, protocol version checks, and size guards
 //! for the Zephyr V2 WebSocket kernel transport (`KernelProtocol v1`).
 
+mod server;
+
+pub use server::WsServer;
+
 use contracts::kernel::{ClientCommand, CoreEvent, KernelProtocol, KERNEL_PROTOCOL_VERSION};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
