@@ -6,6 +6,10 @@ use std::sync::Mutex;
 
 use contracts::common::KeyCode;
 
+mod linux;
+
+pub use linux::{parse_cec_frame, LinuxCecInput};
+
 /// Maps an HDMI-CEC User Control Code byte to a canonical [`KeyCode`].
 ///
 /// Standard HDMI-CEC User Control Codes:
