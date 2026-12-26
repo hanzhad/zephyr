@@ -67,6 +67,7 @@ export interface UiSimulatorOptions {
   readonly items?: readonly MediaItem[];
   readonly sections?: readonly SettingsSectionSpec[];
   readonly transport?: KernelTransport;
+  readonly onError?: (error: unknown) => void;
 }
 
 export interface SimulatorFrameResult {
@@ -85,6 +86,7 @@ export interface UiSimulator {
   ): SimulatorFrameResult;
   dispatchKey(key: FocusKey): SimulatorFrameResult;
   getFocusState(): FocusState;
+  getLastError(): unknown;
   dispose(): void;
 }
 
@@ -157,6 +159,7 @@ export function createUiSimulator(options: UiSimulatorOptions): UiSimulator {
   let hasMounted = false;
   let currentScreen: SimulatorScreenName = "Home";
   let currentParams: MountScreenParams = {};
+  let lastError: unknown = null;
 
   let focus: FocusState = createFocusState({
     routeStack: [{ screen: currentScreen }],
@@ -293,7 +296,12 @@ export function createUiSimulator(options: UiSimulatorOptions): UiSimulator {
       const result = handleKey(focus, key);
       focus = result.state;
       if (result.command !== null) {
-        void client.send(result.command);
+        void client.send(result.command).catch((error: unknown) => {
+          lastError = error;
+          if (!disposed && options.onError !== undefined) {
+            options.onError(error);
+          }
+        });
       }
       const screen = buildScreen(currentScreen, currentParams);
       const frame = renderFrame(screen, false);
@@ -302,6 +310,10 @@ export function createUiSimulator(options: UiSimulatorOptions): UiSimulator {
 
     getFocusState(): FocusState {
       return focus;
+    },
+
+    getLastError(): unknown {
+      return lastError;
     },
 
     dispose(): void {
