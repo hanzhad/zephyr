@@ -231,6 +231,7 @@ impl<D: MpvDriver> MpvPlayer<D> {
         if self.video_handle.is_some() {
             self.driver.release_video_handle()?;
             self.video_handle = None;
+            self.state = PlaybackState::Idle;
         }
 
         self.driver.load_file(url)?;
@@ -317,9 +318,85 @@ impl<D: MpvDriver> MpvPlayer<D> {
     /// Stops playback and cleanly releases any attached video handle.
     pub fn stop(&mut self) -> Result<(), MpvError> {
         self.driver.stop()?;
-        self.driver.release_video_handle()?;
         self.video_handle = None;
         self.state = PlaybackState::Idle;
-        Ok(())
+        self.driver.release_video_handle()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct FailingDriver {
+        fail_load: bool,
+        fail_release: bool,
+    }
+
+    impl MpvDriver for FailingDriver {
+        fn load_file(&mut self, _url: &str) -> Result<(), MpvError> {
+            if self.fail_load {
+                return Err(MpvError::Driver("load failed".to_string()));
+            }
+            Ok(())
+        }
+
+        fn set_paused(&mut self, _paused: bool) -> Result<(), MpvError> {
+            Ok(())
+        }
+
+        fn seek_ms(&mut self, _position_ms: u64) -> Result<(), MpvError> {
+            Ok(())
+        }
+
+        fn set_volume(&mut self, _volume: u8) -> Result<(), MpvError> {
+            Ok(())
+        }
+
+        fn set_muted(&mut self, _muted: bool) -> Result<(), MpvError> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), MpvError> {
+            Ok(())
+        }
+
+        fn release_video_handle(&mut self) -> Result<(), MpvError> {
+            if self.fail_release {
+                return Err(MpvError::Driver("release failed".to_string()));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn load_resets_state_to_idle_when_load_file_fails_after_release() {
+        let mut player = MpvPlayer::new(FailingDriver::default());
+        let gen1 = player.load("https://example.com/a.mp4").unwrap();
+        assert!(player.on_stream_ready(gen1, 42).unwrap());
+        assert_eq!(player.state(), PlaybackState::Playing { generation: gen1 });
+        assert_eq!(player.video_handle(), Some(42));
+
+        player.driver_mut().fail_load = true;
+        let err = player.load("https://example.com/b.mp4").unwrap_err();
+        assert_eq!(err, MpvError::Driver("load failed".to_string()));
+        assert_eq!(player.video_handle(), None);
+        assert_eq!(player.state(), PlaybackState::Idle);
+    }
+
+    #[test]
+    fn stop_resets_state_and_handle_when_release_fails_after_stop() {
+        let mut player = MpvPlayer::new(FailingDriver::default());
+        let gen1 = player.load("https://example.com/a.mp4").unwrap();
+        assert!(player.on_stream_ready(gen1, 77).unwrap());
+        assert_eq!(player.state(), PlaybackState::Playing { generation: gen1 });
+        assert_eq!(player.video_handle(), Some(77));
+
+        player.driver_mut().fail_release = true;
+        let err = player.stop().unwrap_err();
+        assert_eq!(err, MpvError::Driver("release failed".to_string()));
+        assert_eq!(player.video_handle(), None);
+        assert_eq!(player.state(), PlaybackState::Idle);
     }
 }
