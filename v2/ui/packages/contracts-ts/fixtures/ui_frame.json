@@ -1,0 +1,15 @@
+{
+  "frame_id": 42,
+  "surface_epoch": 3,
+  "viewport": { "x": 0, "y": 0, "width": 1920, "height": 1080 },
+  "dirty_rects": [{ "x": 16, "y": 16, "width": 400, "height": 240 }],
+  "ops": [
+    { "Rect": { "dst": { "x": 0, "y": 0, "width": 1920, "height": 1080 }, "color": { "r": 12, "g": 14, "b": 18, "a": 255 }, "radius": 0.0 } },
+    { "LinearGradient": { "dst": { "x": 0, "y": 0, "width": 1920, "height": 320 }, "start": { "r": 24, "g": 32, "b": 48, "a": 255 }, "end": { "r": 12, "g": 14, "b": 18, "a": 0 }, "angle_deg": 180.0 } },
+    { "ShadowQuad": { "dst": { "x": 40, "y": 40, "width": 300, "height": 420 }, "color": { "r": 0, "g": 0, "b": 0, "a": 128 }, "spread": 4.0, "radius": 12.0 } },
+    { "PushClip": { "rect": { "x": 40, "y": 40, "width": 300, "height": 420 } } },
+    { "TexturedQuad": { "key": { "Asset": { "id": "poster-001", "variant": "Poster" } }, "src_uv": { "u0": 0.0, "v0": 0.0, "u1": 1.0, "v1": 1.0 }, "dst": { "x": 40, "y": 40, "width": 300, "height": 420 }, "tint": { "r": 255, "g": 255, "b": 255, "a": 255 } } },
+    { "TexturedQuad": { "key": { "GlyphAtlas": 1 }, "src_uv": { "u0": 0.1, "v0": 0.2, "u1": 0.3, "v1": 0.4 }, "dst": { "x": 64, "y": 470, "width": 120, "height": 28 }, "tint": { "r": 240, "g": 240, "b": 245, "a": 255 } } },
+    "PopClip"
+  ]
+}

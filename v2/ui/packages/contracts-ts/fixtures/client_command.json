@@ -1,0 +1,12 @@
+[
+  { "Play": { "media_id": "ch-101", "gen": 7 } },
+  { "Stop": { "expected_gen": 7 } },
+  { "Pause": { "expected_gen": 7 } },
+  { "Resume": { "expected_gen": 7 } },
+  { "Seek": { "expected_gen": 7, "position_sec": 120 } },
+  { "AudioControl": { "SetVolume": { "level_pct": 65 } } },
+  { "AudioControl": { "SetMute": { "muted": false } } },
+  { "AudioControl": { "SelectDevice": { "device_id": "hdmi-0" } } },
+  { "Resync": { "since_rev": 19 } },
+  { "HardwareKey": "Select" }
+]

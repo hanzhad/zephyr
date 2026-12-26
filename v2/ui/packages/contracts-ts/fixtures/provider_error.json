@@ -1,0 +1,9 @@
+[
+  { "DrmUnsupported": { "scheme": "Widevine" } },
+  { "AuthRequired": { "provider": "demo-iptv" } },
+  { "VaultLocked": { "provider": "demo-iptv" } },
+  { "RateLimited": { "retry_after_sec": 30 } },
+  { "RateLimited": { "retry_after_sec": null } },
+  { "Network": { "message": "connection timed out" } },
+  { "NotFound": { "resource": "channel/ch-999" } }
+]
