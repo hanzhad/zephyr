@@ -253,6 +253,11 @@ where
         &self.catalog
     }
 
+    /// Returns a reference to the shared [`EventBus`].
+    pub fn eventbus(&self) -> &EventBus {
+        &self.eventbus
+    }
+
     /// Enqueues a command on the appropriate lane of the internal [`CommandBus`].
     pub fn submit(&mut self, cmd: RouterCommand) -> Result<Lane, PortError> {
         self.bus.enqueue(cmd)
