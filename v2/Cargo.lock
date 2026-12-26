@@ -227,6 +227,18 @@ dependencies = [
 [[package]]
 name = "data-bundle"
 version = "0.1.0"
+dependencies = [
+ "asset-pipeline",
+ "blob-cache",
+ "bytes",
+ "catalog",
+ "contracts",
+ "ct-kernel-data",
+ "imgdec",
+ "search",
+ "userstate",
+ "vault",
+]
 
 [[package]]
 name = "display"
