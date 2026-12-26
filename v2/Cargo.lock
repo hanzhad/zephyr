@@ -687,6 +687,12 @@ version = "0.1.0"
 [[package]]
 name = "kernel-transport-ws"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "libc"
