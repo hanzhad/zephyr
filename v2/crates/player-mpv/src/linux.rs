@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -56,8 +57,24 @@ impl LinuxMpvDriver {
         audio_device: &str,
         startup_timeout: Duration,
     ) -> Result<Self, MpvError> {
+        let socket_path = socket_path.as_ref();
+        if socket_path.exists() {
+            if UnixStream::connect(socket_path).is_ok() {
+                return Err(MpvError::Driver(format!(
+                    "mpv IPC socket {} is already in use",
+                    socket_path.display()
+                )));
+            }
+            fs::remove_file(socket_path).map_err(|err| {
+                MpvError::Driver(format!(
+                    "failed to remove stale mpv IPC socket {}: {err}",
+                    socket_path.display()
+                ))
+            })?;
+        }
+
         let mut ipc_arg = OsString::from("--input-ipc-server=");
-        ipc_arg.push(socket_path.as_ref().as_os_str());
+        ipc_arg.push(socket_path.as_os_str());
         let audio_arg = format!("--audio-device=alsa/{audio_device}");
 
         let mut child = Command::new(program.as_ref())
@@ -83,7 +100,7 @@ impl LinuxMpvDriver {
                 Ok(Some(status)) => {
                     return Err(MpvError::Driver(format!(
                         "mpv exited before IPC socket {} was ready: {status}",
-                        socket_path.as_ref().display()
+                        socket_path.display()
                     )));
                 }
                 Ok(None) => {}
@@ -95,7 +112,7 @@ impl LinuxMpvDriver {
                 }
             }
 
-            if let Ok(mut driver) = Self::connect_ipc(socket_path.as_ref()) {
+            if let Ok(mut driver) = Self::connect_ipc(socket_path) {
                 driver.child = Some(child);
                 return Ok(driver);
             }
@@ -105,7 +122,7 @@ impl LinuxMpvDriver {
                 terminate_and_reap(&mut child);
                 return Err(MpvError::Driver(format!(
                     "timed out after {startup_timeout:?} waiting for mpv IPC socket {}",
-                    socket_path.as_ref().display()
+                    socket_path.display()
                 )));
             }
             thread::sleep(SPAWN_POLL_INTERVAL.min(deadline - now));
@@ -351,5 +368,38 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn spawn_rejects_preexisting_active_ipc_listener() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mpv-active-sock-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let sock_path = dir.join("mpv.sock");
+        let _listener = UnixListener::bind(&sock_path).expect("bind preexisting listener");
+
+        let err = LinuxMpvDriver::spawn(
+            "/nonexistent/mpv",
+            &sock_path,
+            "CARD=HDMI,DEV=0",
+            Duration::from_millis(200),
+        )
+        .expect_err("spawn must fail when IPC socket already has an active listener");
+
+        assert!(
+            matches!(err, MpvError::Driver(ref msg) if msg.contains("already in use")),
+            "expected 'already in use' driver error, got: {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

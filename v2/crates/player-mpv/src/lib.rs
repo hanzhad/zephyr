@@ -78,16 +78,11 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 fn is_url_terminator(b: u8) -> bool {
-    b.is_ascii_whitespace()
-        || matches!(b, b'"' | b'\'' | b')' | b']' | b'>' | b',')
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b')' | b']' | b'>')
 }
 
 fn is_value_terminator(b: u8) -> bool {
-    b.is_ascii_whitespace()
-        || matches!(
-            b,
-            b'&' | b';' | b',' | b'"' | b'\'' | b')' | b']' | b'>'
-        )
+    b.is_ascii_whitespace() || matches!(b, b'&' | b';' | b'"' | b'\'' | b')' | b']' | b'>')
 }
 
 fn match_url_scheme(slice: &[u8]) -> Option<usize> {
@@ -499,5 +494,21 @@ mod tests {
         assert_eq!(err, MpvError::Driver("release failed".to_string()));
         assert_eq!(player.video_handle(), None);
         assert_eq!(player.state(), PlaybackState::Idle);
+    }
+
+    #[test]
+    fn redact_strips_commas_inside_url_query_and_kv_values() {
+        let url_line = "Opening https://cdn.example.com/live/stream.m3u8?sig=abc,def";
+        let url_redacted = redact_mpv_log_line(url_line);
+        assert_eq!(
+            url_redacted,
+            "Opening https://cdn.example.com/live/stream.m3u8"
+        );
+        assert!(!url_redacted.contains("def"));
+
+        let kv_line = "debug: token=abc,def";
+        let kv_redacted = redact_mpv_log_line(kv_line);
+        assert_eq!(kv_redacted, "debug: token=[REDACTED]");
+        assert!(!kv_redacted.contains("def"));
     }
 }
