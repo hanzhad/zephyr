@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 contracts = { path = "../contracts" }
+fontdue.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
