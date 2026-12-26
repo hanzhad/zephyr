@@ -57,11 +57,10 @@ const PURE_CORE_CRATES: &[&str] = &[
     "kernel-ports",
     "kernel-playback",
     "kernel-device",
+    "kernel-catalog",
     "kernel-health",
+    "kernel-eventbus",
     "kernel-router",
-    "kernel-events",
-    "kernel-prefs",
-    "kernel-metrics",
     "ui-scene-ir",
 ];
 
@@ -137,6 +136,7 @@ fn check_rust_crates(crates_dir: &Path, violations: &mut Vec<Violation>) {
         }
 
         let is_pure_core = PURE_CORE_CRATES.contains(&pkg_name.as_str());
+        let is_tv_blur_banned = TV_BLUR_BANNED_PACKAGES.contains(&pkg_name.as_str());
         for file_path in collect_files(&dir.join("src")) {
             if file_path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
@@ -168,6 +168,10 @@ fn check_rust_crates(crates_dir: &Path, violations: &mut Vec<Violation>) {
                         ));
                     }
                 }
+            }
+
+            if is_tv_blur_banned {
+                check_tv_blur_content(&pkg_name, &rel_file, &content, violations);
             }
 
             if pkg_name != "app" && contains_oncelock_arc_dyn(&content) {
@@ -242,16 +246,7 @@ fn check_ui_packages(packages_dir: &Path, violations: &mut Vec<Violation>) {
                     continue;
                 };
                 let rel_file = relative_display(v2_root, &file_path);
-                for pat in TV_BLUR_PATTERNS {
-                    if content.contains(pat) {
-                        violations.push(Violation::new(
-                            ViolationKind::TvBlurBan,
-                            &pkg_name,
-                            &rel_file,
-                            format!("[gpu/blur] forbidden pattern '{pat}' in TV package"),
-                        ));
-                    }
-                }
+                check_tv_blur_content(&pkg_name, &rel_file, &content, violations);
             }
         }
     }
@@ -282,29 +277,130 @@ fn parse_cargo_package_name(content: &str) -> Option<String> {
     None
 }
 
+fn check_tv_blur_content(unit: &str, rel_file: &str, content: &str, violations: &mut Vec<Violation>) {
+    for pat in TV_BLUR_PATTERNS {
+        if content.contains(pat) {
+            violations.push(Violation::new(
+                ViolationKind::TvBlurBan,
+                unit,
+                rel_file,
+                format!("[gpu/blur] forbidden pattern '{pat}' in TV package"),
+            ));
+        }
+    }
+}
+
+enum DepSection {
+    None,
+    Table,
+    SubTable { fallback: String, pkg: Option<String> },
+}
+
 fn parse_cargo_dependencies(content: &str) -> Vec<String> {
     let mut deps = Vec::new();
-    let mut in_deps = false;
+    let mut section = DepSection::None;
     for raw in content.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            in_deps = matches!(line, "[dependencies]" | "[dev-dependencies]" | "[build-dependencies]")
-                || (line.starts_with("[target.") && line.ends_with(".dependencies]"));
+            flush_dep_section(&mut section, &mut deps);
+            section = parse_dep_header(&line[1..line.len() - 1]);
             continue;
         }
-        if in_deps {
-            if let Some((key, _)) = line.split_once('=') {
-                let dep = key.trim().split('.').next().unwrap_or("").trim().trim_matches('"').trim_matches('\'');
-                if !dep.is_empty() {
-                    deps.push(dep.to_string());
+        let Some((key, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        match &mut section {
+            DepSection::None => {}
+            DepSection::Table => {
+                let key_trim = key.trim();
+                if let Some(real_pkg) = parse_inline_package_alias(rhs) {
+                    deps.push(real_pkg);
+                } else if key_trim.ends_with(".package") {
+                    let pkg = unquote(rhs);
+                    if !pkg.is_empty() {
+                        deps.push(pkg.to_string());
+                    }
+                } else {
+                    let dep = unquote(key_trim.split('.').next().unwrap_or(""));
+                    if !dep.is_empty() {
+                        deps.push(dep.to_string());
+                    }
+                }
+            }
+            DepSection::SubTable { pkg, .. } => {
+                if unquote(key) == "package" {
+                    let real_pkg = unquote(rhs);
+                    if !real_pkg.is_empty() {
+                        *pkg = Some(real_pkg.to_string());
+                    }
                 }
             }
         }
     }
+    flush_dep_section(&mut section, &mut deps);
     deps
+}
+
+fn flush_dep_section(section: &mut DepSection, deps: &mut Vec<String>) {
+    if let DepSection::SubTable { fallback, pkg } = std::mem::replace(section, DepSection::None) {
+        deps.push(pkg.unwrap_or(fallback));
+    }
+}
+
+fn parse_dep_header(header: &str) -> DepSection {
+    let rest = if let Some(after_target) = header.strip_prefix("target.") {
+        let after_spec = if let Some(q) = after_target.chars().next().filter(|&c| c == '\'' || c == '"') {
+            after_target[1..].find(q).map(|i| &after_target[i + 2..])
+        } else {
+            after_target.find('.').map(|i| &after_target[i..])
+        };
+        let Some(tail) = after_spec.and_then(|s| s.strip_prefix('.')) else {
+            return DepSection::None;
+        };
+        tail
+    } else {
+        header
+    };
+    for prefix in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if rest == prefix {
+            return DepSection::Table;
+        }
+        if let Some(sub) = rest.strip_prefix(prefix).and_then(|s| s.strip_prefix('.')) {
+            let name = unquote(sub.split('.').next().unwrap_or(""));
+            if !name.is_empty() {
+                return DepSection::SubTable { fallback: name.to_string(), pkg: None };
+            }
+        }
+    }
+    DepSection::None
+}
+
+fn parse_inline_package_alias(rhs: &str) -> Option<String> {
+    let inner = rhs.trim().strip_prefix('{')?.strip_suffix('}')?;
+    for part in inner.split(',') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if unquote(k) == "package" {
+            let pkg = unquote(v);
+            if !pkg.is_empty() {
+                return Some(pkg.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn unquote(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
 }
 
 fn parse_json_name(json: &str) -> Option<String> {
@@ -364,4 +460,87 @@ fn file_name_str(path: &Path) -> String {
 
 fn relative_display(base: &Path, path: &Path) -> String {
     path.strip_prefix(base).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn make_temp_v2(label: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ct_dag_guard_unit_{label}_{}_{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("crates")).unwrap();
+        dir
+    }
+
+    fn write_crate(v2: &Path, name: &str, cargo_toml: &str, lib_rs: &str) {
+        let src = v2.join("crates").join(name).join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(v2.join("crates").join(name).join("Cargo.toml"), cargo_toml).unwrap();
+        fs::write(src.join("lib.rs"), lib_rs).unwrap();
+    }
+
+    #[test]
+    fn parses_target_subtable_and_renamed_dependencies() {
+        let v2 = make_temp_v2("deps");
+        write_crate(&v2, "target-dev", "[package]\nname = \"target-dev\"\n[target.'cfg(unix)'.dev-dependencies]\nalsa = \"0.9\"\n", "");
+        write_crate(&v2, "target-build", "[package]\nname = \"target-build\"\n[target.'cfg(unix)'.build-dependencies]\nalsa = \"0.9\"\n", "");
+        write_crate(&v2, "subtable-dep", "[package]\nname = \"subtable-dep\"\n[dependencies.alsa]\nversion = \"0.9\"\n", "");
+        write_crate(&v2, "inline-alias", "[package]\nname = \"inline-alias\"\n[dependencies]\naudio_backend = { package = \"alsa\", version = \"0.9\", features = [\"a\", \"b\"] }\n", "");
+        write_crate(&v2, "subtable-alias", "[package]\nname = \"subtable-alias\"\n[target.'cfg(unix)'.dependencies.audio_backend]\npackage = \"alsa\"\nversion = \"0.9\"\n", "");
+
+        let violations = check_workspace(&v2);
+        let _ = fs::remove_dir_all(&v2);
+        for unit in ["target-dev", "target-build", "subtable-dep", "inline-alias", "subtable-alias"] {
+            assert!(
+                violations.iter().any(|v| v.kind == ViolationKind::SingleWrapper && v.unit == unit),
+                "expected SingleWrapper for {unit}, got {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_pure_core_io_on_catalog_and_eventbus() {
+        let v2 = make_temp_v2("pure_core");
+        for name in ["kernel-catalog", "kernel-eventbus"] {
+            write_crate(
+                &v2,
+                name,
+                &format!("[package]\nname = \"{name}\"\n"),
+                "pub fn bad() { let _ = std::fs::read_to_string(\"x\"); }",
+            );
+        }
+        let violations = check_workspace(&v2);
+        let _ = fs::remove_dir_all(&v2);
+        for unit in ["kernel-catalog", "kernel-eventbus"] {
+            assert!(
+                violations.iter().any(|v| v.kind == ViolationKind::PureCoreIo && v.unit == unit),
+                "expected PureCoreIo for {unit}, got {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_tv_blur_ban_on_rust_ui_crates() {
+        let v2 = make_temp_v2("rust_blur");
+        for name in ["ui-scene-ir", "ui-screen-tv"] {
+            write_crate(
+                &v2,
+                name,
+                &format!("[package]\nname = \"{name}\"\n"),
+                "pub const CSS: &str = \"backdrop-filter: blur(8px);\";",
+            );
+        }
+        let violations = check_workspace(&v2);
+        let _ = fs::remove_dir_all(&v2);
+        for unit in ["ui-scene-ir", "ui-screen-tv"] {
+            assert!(
+                violations.iter().any(|v| v.kind == ViolationKind::TvBlurBan && v.unit == unit),
+                "expected TvBlurBan for {unit}, got {violations:?}"
+            );
+        }
+    }
 }
