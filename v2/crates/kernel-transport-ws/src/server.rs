@@ -227,14 +227,21 @@ fn read_exact_or_shutdown(
 }
 
 fn run_ws_echo_loop(stream: &mut TcpStream, shutdown: &AtomicBool) -> io::Result<()> {
+    let mut fragmented_text: Option<Vec<u8>> = None;
     while !shutdown.load(Ordering::Acquire) {
         let mut hdr = [0u8; 2];
         if !read_exact_or_shutdown(stream, &mut hdr, shutdown)? {
             break;
         }
+        let fin = (hdr[0] & 0x80) != 0;
         let opcode = hdr[0] & 0x0f;
         let masked = (hdr[1] & 0x80) != 0;
         let len_code = hdr[1] & 0x7f;
+
+        if !fin && opcode >= 0x8 {
+            let _ = write_unmasked_frame(stream, 0x8, &[]);
+            break;
+        }
 
         let payload_len = match len_code {
             126 => {
@@ -282,8 +289,31 @@ fn run_ws_echo_loop(stream: &mut TcpStream, shutdown: &AtomicBool) -> io::Result
         }
 
         match opcode {
+            0x0 => {
+                let Some(ref mut acc) = fragmented_text else {
+                    let _ = write_unmasked_frame(stream, 0x8, &[]);
+                    break;
+                };
+                if acc.len().saturating_add(payload.len()) > MAX_FRAME_BYTES {
+                    let _ = write_unmasked_frame(stream, 0x8, &[]);
+                    break;
+                }
+                acc.extend_from_slice(&payload);
+                if fin {
+                    let full = fragmented_text.take().unwrap_or_default();
+                    write_unmasked_frame(stream, 0x1, &full)?;
+                }
+            }
             0x1 => {
-                write_unmasked_frame(stream, 0x1, &payload)?;
+                if fragmented_text.is_some() {
+                    let _ = write_unmasked_frame(stream, 0x8, &[]);
+                    break;
+                }
+                if fin {
+                    write_unmasked_frame(stream, 0x1, &payload)?;
+                } else {
+                    fragmented_text = Some(payload);
+                }
             }
             0x8 => {
                 let _ = write_unmasked_frame(stream, 0x8, &[]);
@@ -410,4 +440,87 @@ fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connect_and_upgrade(addr: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = "GET /ws HTTP/1.1\r\n\
+                   Host: 127.0.0.1\r\n\
+                   Upgrade: websocket\r\n\
+                   Connection: Upgrade\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                   Sec-WebSocket-Version: 13\r\n\
+                   \r\n";
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let mut b = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut b).unwrap();
+            assert!(n > 0);
+            buf.push(b[0]);
+        }
+        assert!(String::from_utf8(buf)
+            .unwrap()
+            .starts_with("HTTP/1.1 101 Switching Protocols"));
+        stream
+    }
+
+    fn encode_masked(fin: bool, opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+        let first = if fin { 0x80 | opcode } else { opcode };
+        let mut out = vec![first, 0x80 | (payload.len() as u8)];
+        out.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i % 4]);
+        }
+        out
+    }
+
+    #[test]
+    fn fragmented_text_frame_is_reassembled_and_echoed() {
+        let server = WsServer::bind("127.0.0.1:0").unwrap();
+        let mut stream = connect_and_upgrade(server.local_addr().unwrap());
+
+        stream
+            .write_all(&encode_masked(false, 0x1, b"hello ", [1, 2, 3, 4]))
+            .unwrap();
+        stream
+            .write_all(&encode_masked(true, 0x0, b"world", [5, 6, 7, 8]))
+            .unwrap();
+        stream.flush().unwrap();
+
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], 0x81);
+        assert_eq!(hdr[1] & 0x80, 0);
+        let len = (hdr[1] & 0x7f) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"hello world");
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn unexpected_continuation_frame_closes_connection() {
+        let server = WsServer::bind("127.0.0.1:0").unwrap();
+        let mut stream = connect_and_upgrade(server.local_addr().unwrap());
+
+        stream
+            .write_all(&encode_masked(true, 0x0, b"orphan", [9, 8, 7, 6]))
+            .unwrap();
+        stream.flush().unwrap();
+
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr, [0x88, 0x00]);
+
+        server.shutdown();
+    }
 }
