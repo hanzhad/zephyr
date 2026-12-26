@@ -43,7 +43,10 @@ use vault::MemVault;
 
 mod live;
 
-pub use live::{run_smoke, start_live_server, AppError, SmokeReport};
+pub use live::{
+    run_audio_smoke_candidates, run_smoke, start_live_server, AppError, SmokeReport,
+    ALSA_HDMI_CANDIDATES,
+};
 
 /// Hardware smoke-test targets selectable via `--smoke <target>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
