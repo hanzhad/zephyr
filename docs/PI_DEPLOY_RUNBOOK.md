@@ -61,15 +61,15 @@ file target/aarch64-unknown-linux-gnu/release/app
    ssh media@192.168.1.14 "systemctl is-active kodi media-stick 2>/dev/null || true"
    ```
 
-2. **Upload the new release binary to a versioned staging path** (preserving the previous binary for instant rollback):
+2. **Ensure the user-owned staging directory exists and upload the new release binary** (preserving the previous binary for instant rollback):
    ```bash
+   ssh media@192.168.1.14 "mkdir -p /home/media/zephyr"
    scp target/aarch64-unknown-linux-gnu/release/app media@192.168.1.14:/home/media/zephyr/app.new
    ```
 
 3. **Swap the staged binary atomically** inside the user-owned directory:
    ```bash
    ssh media@192.168.1.14 "
-     mkdir -p /home/media/zephyr &&
      [ -f /home/media/zephyr/app ] && cp -f /home/media/zephyr/app /home/media/zephyr/app.prev || true &&
      mv -f /home/media/zephyr/app.new /home/media/zephyr/app &&
      chmod +x /home/media/zephyr/app
@@ -81,9 +81,9 @@ file target/aarch64-unknown-linux-gnu/release/app
    ssh media@192.168.1.14 "sudo systemctl stop media-stick"
    ```
 
-5. **Start Zephyr** (manual/transient run under the headless `zephyr` user; do NOT run `systemctl enable tvos-core.service`):
+5. **Start or restart Zephyr** (manual/transient run under the headless `zephyr` user so redeploys load the new binary; do NOT run `systemctl enable tvos-core.service`):
    ```bash
-   ssh media@192.168.1.14 "sudo systemctl start tvos-core.service"
+   ssh media@192.168.1.14 "sudo systemctl restart tvos-core.service"
    ```
 
 6. **Verify service health and Phone Remote reachability:**

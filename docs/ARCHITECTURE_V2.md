@@ -289,7 +289,7 @@ pub trait DisplaySurfacePort: Send + Sync {
 ### 3.7 DRM License Round-Trip & `PlaybackGen` Fencing
 - `OsCommandPort` exposes `supported_drm_schemes(&self) -> Vec<DrmScheme>` and `MediaControlCmd::ProvideDrmLicense(DrmLicenseResponse)`.
 - `kernel-playback` handles `Playing { g } + DrmChallenge(g, req)` by spawning `fetch_drm_license(g, req, ct)` and issuing `ProvideDrmLicense(g, resp)`, fenced by `PlaybackGen` and cancelled on `STOP`, `BACK`, or new `PLAY`.
-- `AudioControl` (`SetVolume`, `SetMute`, `SelectDevice`) is ungenerated so volume and mute work in both `Idle` and `Playing`.
+- `AudioControl` commands (`SetVolume`, `SetMute`, `SelectDevice`) are exempt from `PlaybackGen` gating (not generation-fenced) and remain active in both `Idle` and `Playing`.
 
 ### 3.8 `VaultLocked` Without Token Wipe
 - `vault-encfs` (Wave 1) auto-unlocks on boot using the `0600` keyfile.
