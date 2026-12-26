@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
-use catalog::CatalogReadPort;
+use catalog::{CatalogReadPort, CatalogSearchPort};
 use contracts::common::{AssetId, AssetVariant, DeviceId};
 use contracts::data::{
     AssetLookupPort, BatchCommitReceipt, CatalogIngestPort, DataError, FreshnessMeta,
@@ -31,6 +31,7 @@ fn encode_search_key(provider: &str, scope: &str, item_id: &str) -> String {
     )
 }
 
+#[cfg(test)]
 fn decode_search_key(key: &str) -> Option<&str> {
     let (p_len_str, rest) = key.split_once(':')?;
     let (s_len_str, rest) = rest.split_once(':')?;
@@ -88,8 +89,8 @@ where
         }
     }
 
-    /// Searches indexed catalog titles matching `query`, returning up to `limit` hits.
-    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+    #[cfg(test)]
+    fn search_local_index(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         let mut hits = self.lock_search().index.search(query, limit);
         for hit in &mut hits {
             if let Some(item_id) = decode_search_key(&hit.id) {
@@ -118,6 +119,16 @@ where
         self.search
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl<C, U, V, A> DataBundle<C, U, V, A>
+where
+    C: CatalogSearchPort,
+{
+    /// Searches catalog titles matching `query`, returning up to `limit` hits.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, DataError> {
+        self.catalog.search(query, limit)
     }
 }
 
@@ -209,6 +220,10 @@ where
         item_id: &str,
     ) -> Result<Option<MediaItem>, DataError> {
         self.catalog.get_item(provider, scope, item_id)
+    }
+
+    fn find_item_by_id(&self, item_id: &str) -> Result<Option<MediaItem>, DataError> {
+        self.catalog.find_item_by_id(item_id)
     }
 
     fn list_epg(
@@ -349,6 +364,10 @@ mod tests {
             Ok(None)
         }
 
+        fn find_item_by_id(&self, _item_id: &str) -> Result<Option<MediaItem>, DataError> {
+            Ok(None)
+        }
+
         fn list_epg(
             &self,
             _provider: &ProviderId,
@@ -477,12 +496,12 @@ mod tests {
             )
             .expect("commit scope B");
 
-        let alpha_before = bundle.search("alpha news", 10);
+        let alpha_before = bundle.search_local_index("alpha news", 10);
         assert_eq!(alpha_before.len(), 1);
         assert_eq!(alpha_before[0].id, "1");
         assert_eq!(alpha_before[0].title, "Alpha News");
 
-        let beta_before = bundle.search("beta sports", 10);
+        let beta_before = bundle.search_local_index("beta sports", 10);
         assert_eq!(beta_before.len(), 1);
         assert_eq!(beta_before[0].id, "1");
         assert_eq!(beta_before[0].title, "Beta Sports");
@@ -492,13 +511,13 @@ mod tests {
             .commit_catalog_batch(&provider_b, "default", Vec::new(), freshness())
             .expect("tombstone scope B");
 
-        let alpha_after = bundle.search("alpha news", 10);
+        let alpha_after = bundle.search_local_index("alpha news", 10);
         assert_eq!(alpha_after.len(), 1);
         assert_eq!(alpha_after[0].id, "1");
         assert_eq!(alpha_after[0].title, "Alpha News");
 
         assert!(
-            bundle.search("beta sports", 10).is_empty(),
+            bundle.search_local_index("beta sports", 10).is_empty(),
             "tombstoned scope B title must not remain searchable"
         );
     }
@@ -542,12 +561,12 @@ mod tests {
             )
             .expect("commit duplicate rev 5");
 
-        let hits = bundle.search("newer title", 10);
+        let hits = bundle.search_local_index("newer title", 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "m1");
         assert_eq!(hits[0].title, "Newer Title");
-        assert!(bundle.search("older title", 10).is_empty());
-        assert!(bundle.search("equal rev title", 10).is_empty());
+        assert!(bundle.search_local_index("older title", 10).is_empty());
+        assert!(bundle.search_local_index("equal rev title", 10).is_empty());
 
         // Newer revision advances the index normally.
         bundle
@@ -559,9 +578,9 @@ mod tests {
             )
             .expect("commit rev 6");
 
-        let newest = bundle.search("newest title", 10);
+        let newest = bundle.search_local_index("newest title", 10);
         assert_eq!(newest.len(), 1);
         assert_eq!(newest[0].id, "m1");
-        assert!(bundle.search("newer title", 10).is_empty());
+        assert!(bundle.search_local_index("newer title", 10).is_empty());
     }
 }

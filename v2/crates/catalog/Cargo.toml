@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 contracts = { path = "../contracts" }
+search = { path = "../search" }
 
 [dev-dependencies]
 ct-kernel-data = { path = "../ct-kernel-data" }

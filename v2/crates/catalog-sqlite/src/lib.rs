@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use catalog::CatalogReadPort;
+use catalog::{CatalogReadPort, CatalogSearchPort};
 use contracts::data::{BatchCommitReceipt, CatalogIngestPort, DataError, FreshnessMeta};
 use contracts::provider::{EpgEntry, MediaItem, ProviderId};
 use search::{MemSearchIndex, SearchHit};
@@ -306,6 +306,21 @@ impl CatalogReadPort for SqliteCatalogStore {
             .map_err(|e| storage_err(format!("decode MediaItem: {e}")))
     }
 
+    fn find_item_by_id(&self, item_id: &str) -> Result<Option<MediaItem>, DataError> {
+        let sql = format!(
+            "SELECT COALESCE((SELECT hex(payload_json) FROM catalog_items \
+                WHERE item_id = {} AND tombstoned = 0 ORDER BY provider, scope LIMIT 1), '');",
+            text_sql(item_id),
+        );
+        let hex = self.db.query_string(&sql).map_err(map_sqlite_err)?;
+        if hex.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(&decode_hex_utf8(&hex)?)
+            .map(Some)
+            .map_err(|e| storage_err(format!("decode MediaItem: {e}")))
+    }
+
     fn list_epg(
         &self,
         provider: &ProviderId,
@@ -323,6 +338,12 @@ impl CatalogReadPort for SqliteCatalogStore {
             .into_iter()
             .map(|h| serde_json::from_str(&decode_hex_utf8(&h)?).map_err(|e| storage_err(format!("decode EpgEntry: {e}"))))
             .collect()
+    }
+}
+
+impl CatalogSearchPort for SqliteCatalogStore {
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, DataError> {
+        SqliteCatalogStore::search(self, query, limit)
     }
 }
 

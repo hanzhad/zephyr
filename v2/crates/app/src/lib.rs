@@ -268,7 +268,7 @@ impl CatalogBackend for SimCatalogBackend {
     fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>, DataError> {
         Ok(self
             .data
-            .search(query, limit)
+            .search(query, limit)?
             .into_iter()
             .map(|hit| SearchResult {
                 id: hit.id,

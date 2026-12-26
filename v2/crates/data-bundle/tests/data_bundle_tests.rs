@@ -157,6 +157,10 @@ impl CatalogReadPort for FailingCatalog {
         Err(self.error.clone())
     }
 
+    fn find_item_by_id(&self, _item_id: &str) -> Result<Option<MediaItem>, DataError> {
+        Err(self.error.clone())
+    }
+
     fn list_epg(
         &self,
         _provider: &ProviderId,
@@ -287,11 +291,11 @@ fn catalog_ingest_populates_search_index_with_unicode_matching() {
         .commit_catalog_batch(&provider, "default", batch, default_freshness())
         .expect("commit_catalog_batch must succeed");
 
-    let ua_hits = bundle.search("київські новини", 5);
+    let ua_hits = bundle.search("київські новини", 5).expect("unicode search must succeed");
     assert_eq!(ua_hits.len(), 1);
     assert_eq!(ua_hits[0].id, "ua-news");
 
-    let prefix_hits = bundle.search("star", 5);
+    let prefix_hits = bundle.search("star", 5).expect("prefix search must succeed");
     assert_eq!(prefix_hits.len(), 1);
     assert_eq!(prefix_hits[0].id, "sci-fi");
 
@@ -308,10 +312,15 @@ fn catalog_ingest_populates_search_index_with_unicode_matching() {
     assert_eq!(receipt.tombstoned_count, 1);
 
     assert!(
-        bundle.search("київські", 5).is_empty(),
+        bundle
+            .search("київські", 5)
+            .expect("search after tombstone must succeed")
+            .is_empty(),
         "tombstoned item must not remain searchable"
     );
-    let updated_hits = bundle.search("remastered", 5);
+    let updated_hits = bundle
+        .search("remastered", 5)
+        .expect("updated search must succeed");
     assert_eq!(updated_hits.len(), 1);
     assert_eq!(updated_hits[0].id, "sci-fi");
 }
