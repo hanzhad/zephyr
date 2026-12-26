@@ -314,6 +314,9 @@ dependencies = [
 [[package]]
 name = "hal-alsa"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+]
 
 [[package]]
 name = "hal-bluetooth"
