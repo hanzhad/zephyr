@@ -3,3 +3,17 @@ name = "data-bundle"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+catalog = { path = "../catalog" }
+contracts = { path = "../contracts" }
+search = { path = "../search" }
+
+[dev-dependencies]
+asset-pipeline = { path = "../asset-pipeline" }
+blob-cache = { path = "../blob-cache" }
+ct-kernel-data = { path = "../ct-kernel-data" }
+imgdec = { path = "../imgdec" }
+userstate = { path = "../userstate" }
+vault = { path = "../vault" }
