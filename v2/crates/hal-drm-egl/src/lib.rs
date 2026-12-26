@@ -1,4 +1,5 @@
-//! Typed DRM/GBM/EGL display backend port and deterministic fake backend.
+//! Typed DRM/GBM/EGL display backend port, deterministic fake backend, and
+//! pure-`std` Linux DRM/sysfs backend.
 //!
 //! Law 3: `hal-drm-egl` is the sole crate permitted to wrap DRM, GBM, EGL,
 //! or raw GL bindings.
@@ -6,6 +7,10 @@
 use std::sync::{Mutex, MutexGuard};
 
 use contracts::display::{SurfaceError, ViewportSpec};
+
+mod linux;
+
+pub use linux::LinuxDrmBackend;
 
 /// Object-safe boundary for DRM/GBM/EGL display presentation and hotplug events.
 pub trait DrmDisplayBackend: Send + Sync {
@@ -88,6 +93,6 @@ impl DrmDisplayBackend for FakeDrmBackend {
     }
 }
 
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
