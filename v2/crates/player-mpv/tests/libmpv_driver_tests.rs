@@ -30,6 +30,9 @@ struct ActiveEvent {
     event: MpvEvent,
 }
 
+// SAFETY: ActiveEvent is only accessed while holding FAKE_STATE mutex in tests.
+unsafe impl Send for ActiveEvent {}
+
 static FAKE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static FAKE_STATE: OnceLock<Mutex<FakeMpvState>> = OnceLock::new();
 
