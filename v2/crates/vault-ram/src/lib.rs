@@ -1,0 +1,1 @@
+//! vault-ram crate stub.

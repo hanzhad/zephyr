@@ -1,0 +1,1 @@
+//! provider-testkit crate stub.

@@ -1,0 +1,1 @@
+//! vault-encfs crate stub.

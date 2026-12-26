@@ -1,0 +1,1 @@
+//! provider-auth crate stub.

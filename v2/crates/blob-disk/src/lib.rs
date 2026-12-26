@@ -1,0 +1,1 @@
+//! blob-disk crate stub.

@@ -1,0 +1,1 @@
+//! sqlite-core crate stub.

@@ -1,0 +1,1 @@
+//! audio-hdmi crate stub.

@@ -1,0 +1,1 @@
+//! hal-bluetooth crate stub.

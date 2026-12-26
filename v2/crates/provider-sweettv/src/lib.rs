@@ -1,0 +1,1 @@
+//! provider-sweettv crate stub.

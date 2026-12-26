@@ -1,0 +1,7 @@
+{
+  "name": "ui-workspace",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ]
+}

@@ -1,0 +1,1 @@
+//! imgdec crate stub.

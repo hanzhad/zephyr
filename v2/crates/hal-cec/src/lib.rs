@@ -1,0 +1,1 @@
+//! hal-cec crate stub.

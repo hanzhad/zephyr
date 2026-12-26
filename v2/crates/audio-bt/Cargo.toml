@@ -1,0 +1,5 @@
+[package]
+name = "audio-bt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
