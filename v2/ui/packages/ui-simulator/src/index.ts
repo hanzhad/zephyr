@@ -5,6 +5,9 @@ import type {
   DrawOp,
   MediaItem,
   RectU32,
+  TextureFormat,
+  TextureKey,
+  UvRect,
 } from "../../contracts-ts/src/index.ts";
 import {
   createFocusState,
@@ -508,24 +511,125 @@ function fillLinearGradient(
   }
 }
 
-export function renderFrameToRgba(frame: UiFrame): Uint8Array {
+export interface SimulatorTexture {
+  readonly width: number;
+  readonly height: number;
+  readonly format: TextureFormat;
+  readonly pixels: Uint8Array;
+}
+
+export type SimulatorTextureCache = ReadonlyMap<string | number, SimulatorTexture>;
+
+function mulU8(a: number, b: number): number {
+  return Math.floor((a * b + 127) / 255);
+}
+
+function resolveTexture(
+  textures: SimulatorTextureCache | undefined,
+  key: TextureKey,
+): SimulatorTexture | undefined {
+  if (!textures) {
+    return undefined;
+  }
+  if ("GlyphAtlas" in key) {
+    const id = key.GlyphAtlas;
+    return (
+      textures.get(id) ??
+      textures.get(`GlyphAtlas:${id}`) ??
+      textures.get(String(id))
+    );
+  }
+  if ("Asset" in key) {
+    const { id, variant } = key.Asset;
+    return (
+      textures.get(`Asset:${id}:${variant}`) ??
+      textures.get(`${id}:${variant}`) ??
+      textures.get(id)
+    );
+  }
+  return undefined;
+}
+
+function fillTexturedQuad(
+  pixels: Uint8Array,
+  width: number,
+  key: TextureKey,
+  srcUv: UvRect,
+  dst: RectU32,
+  clip: RectU32,
+  tint: ColorRgba,
+  textures?: SimulatorTextureCache,
+): void {
+  const bounded = clampRect(dst, clip);
+  if (bounded.width === 0 || bounded.height === 0) {
+    return;
+  }
+  const tex = resolveTexture(textures, key);
+  if (!tex || tex.width <= 0 || tex.height <= 0) {
+    fillRect(pixels, width, dst, clip, tint, 0);
+    return;
+  }
+  const texW = tex.width;
+  const texH = tex.height;
+  const requiredBytes = tex.format === "Alpha8" ? texW * texH : texW * texH * 4;
+  if (!tex.pixels || tex.pixels.byteLength < requiredBytes) {
+    fillRect(pixels, width, dst, clip, tint, 0);
+    return;
+  }
+
+  const dstW = Math.max(1, dst.width);
+  const dstH = Math.max(1, dst.height);
+  const yEnd = bounded.y + bounded.height;
+  const xEnd = bounded.x + bounded.width;
+
+  for (let y = bounded.y; y < yEnd; y++) {
+    const ny = (y - dst.y) / dstH;
+    const v = Math.min(1, Math.max(0, srcUv.v0 + (srcUv.v1 - srcUv.v0) * ny));
+    const ty = Math.min(texH - 1, Math.floor(v * texH));
+    for (let x = bounded.x; x < xEnd; x++) {
+      const nx = (x - dst.x) / dstW;
+      const u = Math.min(1, Math.max(0, srcUv.u0 + (srcUv.u1 - srcUv.u0) * nx));
+      const tx = Math.min(texW - 1, Math.floor(u * texW));
+      const idx = ty * texW + tx;
+      if (tex.format === "Alpha8") {
+        const a = mulU8(tint.a, tex.pixels[idx]);
+        blendPixel(pixels, width, x, y, tint.r, tint.g, tint.b, a);
+      } else {
+        const off = idx * 4;
+        const r = mulU8(tex.pixels[off], tint.r);
+        const g = mulU8(tex.pixels[off + 1], tint.g);
+        const b = mulU8(tex.pixels[off + 2], tint.b);
+        const a = mulU8(tex.pixels[off + 3], tint.a);
+        blendPixel(pixels, width, x, y, r, g, b, a);
+      }
+    }
+  }
+}
+
+export function renderFrameToRgba(
+  frame: UiFrame,
+  width?: number,
+  height?: number,
+  textures?: SimulatorTextureCache,
+): Uint8Array {
   if (!frame || typeof frame !== "object" || !frame.viewport) {
     throw new Error("renderFrameToRgba requires a valid UiFrame with viewport");
   }
-  const { width, height } = frame.viewport;
+  const resolvedWidth = width ?? frame.viewport.width;
+  const resolvedHeight = height ?? frame.viewport.height;
   if (
-    !Number.isInteger(width) ||
-    !Number.isInteger(height) ||
-    width <= 0 ||
-    height <= 0
+    !Number.isInteger(resolvedWidth) ||
+    !Number.isInteger(resolvedHeight) ||
+    resolvedWidth <= 0 ||
+    resolvedHeight <= 0
   ) {
     throw new Error(
-      `renderFrameToRgba viewport must be positive integers, got ${width}x${height}`,
+      `renderFrameToRgba viewport must be positive integers, got ${resolvedWidth}x${resolvedHeight}`,
     );
   }
 
-  const pixels = new Uint8Array(width * height * 4);
-  const clipStack: RectU32[] = [{ x: 0, y: 0, width, height }];
+  const pixels = new Uint8Array(resolvedWidth * resolvedHeight * 4);
+  const clipStack: RectU32[] = [{ x: 0, y: 0, width: resolvedWidth, height: resolvedHeight }];
 
   for (const op of frame.ops as readonly DrawOp[]) {
     const activeClip = clipStack[clipStack.length - 1];
@@ -538,11 +642,11 @@ export function renderFrameToRgba(frame: UiFrame): Uint8Array {
     if ("PushClip" in op) {
       clipStack.push(clampRect(op.PushClip.rect, activeClip));
     } else if ("Rect" in op) {
-      fillRect(pixels, width, op.Rect.dst, activeClip, op.Rect.color, op.Rect.radius);
+      fillRect(pixels, resolvedWidth, op.Rect.dst, activeClip, op.Rect.color, op.Rect.radius);
     } else if ("LinearGradient" in op) {
       fillLinearGradient(
         pixels,
-        width,
+        resolvedWidth,
         op.LinearGradient.dst,
         activeClip,
         op.LinearGradient.start,
@@ -552,7 +656,7 @@ export function renderFrameToRgba(frame: UiFrame): Uint8Array {
     } else if ("ShadowQuad" in op) {
       fillShadowQuad(
         pixels,
-        width,
+        resolvedWidth,
         op.ShadowQuad.dst,
         activeClip,
         op.ShadowQuad.color,
@@ -560,7 +664,16 @@ export function renderFrameToRgba(frame: UiFrame): Uint8Array {
         op.ShadowQuad.radius,
       );
     } else if ("TexturedQuad" in op) {
-      fillRect(pixels, width, op.TexturedQuad.dst, activeClip, op.TexturedQuad.tint, 0);
+      fillTexturedQuad(
+        pixels,
+        resolvedWidth,
+        op.TexturedQuad.key,
+        op.TexturedQuad.src_uv,
+        op.TexturedQuad.dst,
+        activeClip,
+        op.TexturedQuad.tint,
+        textures,
+      );
     }
   }
 
