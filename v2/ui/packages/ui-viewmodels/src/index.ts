@@ -51,13 +51,20 @@ export function selectPlayerViewModel(
   snapshot: PlaybackSnapshot,
   mediaItem?: MediaItem | null,
 ): PlayerViewModel {
+  const matchedItem =
+    mediaItem != null &&
+    snapshot.media_id !== null &&
+    mediaItem.id === snapshot.media_id
+      ? mediaItem
+      : null;
+
   return {
     phase: snapshot.phase,
     gen: snapshot.gen,
     media_id: snapshot.media_id,
-    title: mediaItem ? mediaItem.title : null,
+    title: matchedItem ? matchedItem.title : null,
     position_sec: snapshot.position_sec,
-    duration_sec: mediaItem ? mediaItem.duration_sec : null,
+    duration_sec: matchedItem ? matchedItem.duration_sec : null,
   };
 }
 
@@ -109,7 +116,12 @@ export function selectCatalogViewModel(
     }
     filtered.push(item);
     if (!Object.prototype.hasOwnProperty.call(groups, groupKey)) {
-      groups[groupKey] = [];
+      Object.defineProperty(groups, groupKey, {
+        value: [],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     groups[groupKey].push(item);
   }
