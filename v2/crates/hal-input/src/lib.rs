@@ -5,6 +5,10 @@ use std::sync::Mutex;
 
 use contracts::common::KeyCode;
 
+mod linux;
+
+pub use linux::{parse_evdev_event, LinuxEvdevInput};
+
 // Standard Linux `evdev` keycodes from `<linux/input-event-codes.h>`.
 const KEY_ENTER: u16 = 28;
 const KEY_HOME: u16 = 102;
