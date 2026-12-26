@@ -1457,6 +1457,12 @@ dependencies = [
 [[package]]
 name = "userstate-sqlite"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "ct-kernel-data",
+ "serde_json",
+ "sqlite-core",
+]
 
 [[package]]
 name = "utf8_iter"
