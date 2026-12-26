@@ -190,3 +190,75 @@ impl AudioRouter {
         }
     }
 }
+
+/// Silent fallback [`AudioOutput`] that always reports available and accepts
+/// open, volume, and mute operations without touching hardware.
+#[derive(Debug, Clone)]
+pub struct NullAudioOutput {
+    device_id: DeviceId,
+    volume: u8,
+    muted: bool,
+    open: bool,
+}
+
+impl Default for NullAudioOutput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NullAudioOutput {
+    /// Creates a new null audio output targeting `"null"`.
+    pub fn new() -> Self {
+        Self {
+            device_id: DeviceId("null".to_owned()),
+            volume: 100,
+            muted: false,
+            open: false,
+        }
+    }
+
+    /// Returns whether `open()` has been called on this output.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Returns the last volume written to this output (`0..=100`).
+    pub fn volume(&self) -> u8 {
+        self.volume
+    }
+
+    /// Returns the last mute state written to this output.
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+}
+
+impl AudioOutput for NullAudioOutput {
+    fn route(&self) -> AudioRoute {
+        AudioRoute {
+            kind: AudioOutputKind::Null,
+            device_id: self.device_id.clone(),
+            label: "Null".to_owned(),
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn open(&mut self) -> Result<(), AudioError> {
+        self.open = true;
+        Ok(())
+    }
+
+    fn set_volume(&mut self, volume: u8) -> Result<(), AudioError> {
+        self.volume = volume.min(100);
+        Ok(())
+    }
+
+    fn set_muted(&mut self, muted: bool) -> Result<(), AudioError> {
+        self.muted = muted;
+        Ok(())
+    }
+}

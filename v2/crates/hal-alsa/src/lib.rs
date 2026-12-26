@@ -1,8 +1,13 @@
 //! Typed ALSA mixer and PCM ports with an in-memory fake backend for testing.
 
+mod libasound;
 mod linux;
 
-pub use linux::{generate_sine_440hz_pcm, AlsaPcmSink, LinuxAlsaBackend};
+pub use libasound::LibAsoundShim;
+pub use linux::{
+    generate_sine_440hz_pcm, AlsaMixerSink, AlsaPcmSink, LinuxAlsaBackend, ALSA_HDMI_CANDIDATES,
+    ALSA_JACK_DEVICE,
+};
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -42,6 +47,11 @@ pub trait AlsaPcmPort: Send + Sync {
 
     /// Closes the PCM stream for `device_id`.
     fn close(&self, device_id: &DeviceId) -> Result<(), AudioError>;
+
+    /// Reports whether `device_id` is currently available for playback.
+    fn is_available(&self, _device_id: &DeviceId) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -232,5 +242,10 @@ impl AlsaPcmPort for FakeAlsaBackend {
         let dev = get_available_mut(&mut devices, device_id)?;
         dev.open = false;
         Ok(())
+    }
+
+    fn is_available(&self, device_id: &DeviceId) -> bool {
+        let devices = self.lock_devices();
+        matches!(devices.get(device_id), Some(FakeDeviceState::Available(_)))
     }
 }

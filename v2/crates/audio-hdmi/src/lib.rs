@@ -82,7 +82,7 @@ impl<P: AlsaPcmPort> AudioOutput for HdmiAudioOutput<P> {
     }
 
     fn is_available(&self) -> bool {
-        true
+        self.pcm.is_available(&self.device_id)
     }
 
     fn open(&mut self) -> Result<(), AudioError> {
