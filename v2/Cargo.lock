@@ -213,6 +213,11 @@ dependencies = [
 [[package]]
 name = "display-hdmi"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "display",
+ "hal-drm-egl",
+]
 
 [[package]]
 name = "display-sim"

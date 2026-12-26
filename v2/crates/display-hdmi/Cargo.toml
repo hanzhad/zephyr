@@ -3,3 +3,8 @@ name = "display-hdmi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+contracts = { path = "../contracts" }
+display = { path = "../display" }
+hal-drm-egl = { path = "../hal-drm-egl" }
