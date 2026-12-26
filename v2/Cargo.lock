@@ -723,6 +723,9 @@ version = "0.1.0"
 [[package]]
 name = "provider-stream"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+]
 
 [[package]]
 name = "provider-sweettv"
