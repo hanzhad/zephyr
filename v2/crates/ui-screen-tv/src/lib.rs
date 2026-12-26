@@ -54,8 +54,11 @@ impl TvScreenHost {
 
     /// Builds the deterministic `ui-scene-ir` tree for `screen`.
     pub fn build_scene(&self, screen: TvScreen) -> SceneNode {
-        let w = self.viewport.width.max(1);
-        let h = self.viewport.height.max(1);
+        if self.viewport.width == 0 || self.viewport.height == 0 {
+            return SceneNode::Group { children: Vec::new() };
+        }
+        let w = self.viewport.width;
+        let h = self.viewport.height;
         match screen {
             TvScreen::Home => build_home_scene(w, h),
             TvScreen::Catalog => build_catalog_scene(w, h),
@@ -326,3 +329,33 @@ fn build_player_scene(w: u32, h: u32) -> SceneNode {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_dimension_viewport_emits_empty_frame() {
+        let screens = [
+            TvScreen::Home,
+            TvScreen::Catalog,
+            TvScreen::Search,
+            TvScreen::Settings,
+            TvScreen::Player,
+        ];
+        let viewports = [
+            ViewportSpec { width: 0, height: 0, surface_epoch: 0 },
+            ViewportSpec { width: 1920, height: 0, surface_epoch: 0 },
+        ];
+        for viewport in viewports {
+            let host = TvScreenHost::new(viewport);
+            for screen in screens {
+                let frame = host.build_frame(screen, 1);
+                assert!(
+                    frame.ops.is_empty(),
+                    "expected empty ops for {screen:?} at {viewport:?}, got {}",
+                    frame.ops.len()
+                );
+            }
+        }
+    }
+}
