@@ -652,6 +652,10 @@ version = "0.1.0"
 [[package]]
 name = "kernel-catalog"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "kernel-ports",
+]
 
 [[package]]
 name = "kernel-device"
