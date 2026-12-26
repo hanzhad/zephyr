@@ -120,8 +120,32 @@ fn score_match(norm_title: &str, norm_query: &str) -> Option<u32> {
 }
 
 fn has_word_prefix(haystack: &str, needle: &str) -> bool {
-    // `b' '` is never a UTF-8 continuation byte, so checking the preceding byte is safe.
-    haystack
-        .match_indices(needle)
-        .any(|(idx, _)| idx > 0 && haystack.as_bytes()[idx - 1] == b' ')
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(' ') {
+        let word_start = start + rel + 1;
+        if haystack[word_start..].starts_with(needle) {
+            return true;
+        }
+        start = word_start;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_prefix_detects_match_overlapping_earlier_substring() {
+        let mut index = MemSearchIndex::new();
+        index.index("overlap", "Bla La La");
+        index.index("plain-word", "Foo La La");
+
+        let hits = index.search("la la", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, "overlap");
+        assert_eq!(hits[0].score, SCORE_WORD_PREFIX);
+        assert_eq!(hits[1].id, "plain-word");
+        assert_eq!(hits[1].score, SCORE_WORD_PREFIX);
+    }
 }
