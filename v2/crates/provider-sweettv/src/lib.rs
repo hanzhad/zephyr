@@ -124,6 +124,11 @@ impl<T: HttpTransport> MediaProvider for SweetTvProvider<T> {
     }
 
     fn resolve_stream(&self, media_id: &str) -> Result<ResolvedStream, ProviderError> {
+        if media_id == "." || media_id == ".." {
+            return Err(ProviderError::NotFound {
+                resource: format!("stream:{media_id}"),
+            });
+        }
         let encoded_media_id = encode_uri_component(media_id);
         let url = format!("{}/v1/stream/{encoded_media_id}", self.base_url);
         let payload: StreamResponse = self.get_json(&url, &format!("stream:{media_id}"))?;
@@ -316,5 +321,14 @@ mod tests {
             recorded[0].url,
             "https://api.sweet.tv/v1/stream/..%2Fcatalog%3Fscope%3Dall"
         );
+    }
+
+    #[test]
+    fn resolve_stream_rejects_dot_segments_without_request() {
+        let (provider, transport) = make_test_provider();
+
+        assert!(provider.resolve_stream(".").is_err());
+        assert!(provider.resolve_stream("..").is_err());
+        assert_eq!(transport.request_count(), 0);
     }
 }
