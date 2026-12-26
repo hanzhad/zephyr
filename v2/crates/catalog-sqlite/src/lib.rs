@@ -434,60 +434,71 @@ impl CatalogReadPort for SqliteCatalogStore {
     }
 }
 
+const SCORE_EXACT: u32 = 1_000;
+const SCORE_PREFIX: u32 = 800;
+const SCORE_WORD_PREFIX: u32 = 600;
+const SCORE_SUBSTRING: u32 = 400;
+
 impl CatalogSearchPort for SqliteCatalogStore {
     fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, DataError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let match_expr = build_fts5_match_query(query);
-        if match_expr.is_empty() {
+        let norm_query = normalize_query(query);
+        if norm_query.is_empty() {
             return Ok(Vec::new());
         }
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = self
             .db
-            .query_rows(
-                "SELECT item_id, title, bm25(catalog_items_fts) \
-                 FROM catalog_items_fts \
-                 WHERE catalog_items_fts MATCH ?1 \
-                 ORDER BY bm25(catalog_items_fts), item_id \
-                 LIMIT ?2;",
-                &[SqlValue::Text(match_expr), SqlValue::Integer(limit_i64)],
-            )
+            .query_rows("SELECT item_id, title FROM catalog_items_fts;", &[])
             .map_err(map_sqlite_err)?;
 
-        let mut hits = Vec::with_capacity(rows.len());
+        let mut hits = Vec::new();
         for row in rows {
-            let (Some(SqlValue::Text(id)), Some(SqlValue::Text(title)), rank_val) =
-                (row.first(), row.get(1), row.get(2))
+            let (Some(SqlValue::Text(id)), Some(SqlValue::Text(title))) =
+                (row.first(), row.get(1))
             else {
                 return Err(storage_err("corrupt FTS5 search result row"));
             };
-            let score = match rank_val {
-                Some(SqlValue::Real(v)) => (-v * 100.0).round().clamp(1.0, u32::MAX as f64) as u32,
-                _ => 1,
-            };
-            hits.push(SearchHit {
-                id: id.clone(),
-                title: title.clone(),
-                score,
-            });
+            let norm_title = normalize_query(title);
+            if let Some(score) = score_match(&norm_title, &norm_query) {
+                hits.push(SearchHit {
+                    id: id.clone(),
+                    title: title.clone(),
+                    score,
+                });
+            }
         }
+        hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        hits.truncate(limit);
         Ok(hits)
     }
 }
 
-fn build_fts5_match_query(query: &str) -> String {
-    let normalized = normalize_query(query);
-    if normalized.is_empty() {
-        return String::new();
+fn score_match(norm_title: &str, norm_query: &str) -> Option<u32> {
+    if norm_title == norm_query {
+        Some(SCORE_EXACT)
+    } else if norm_title.starts_with(norm_query) {
+        Some(SCORE_PREFIX)
+    } else if has_word_prefix(norm_title, norm_query) {
+        Some(SCORE_WORD_PREFIX)
+    } else if norm_title.contains(norm_query) {
+        Some(SCORE_SUBSTRING)
+    } else {
+        None
     }
-    normalized
-        .split(' ')
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| format!("\"{tok}\"*"))
-        .collect::<Vec<_>>()
-        .join(" ")
+}
+
+fn has_word_prefix(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(' ') {
+        let word_start = start + rel + 1;
+        if haystack[word_start..].starts_with(needle) {
+            return true;
+        }
+        start = word_start;
+    }
+    false
 }
 
 fn decode_json_rows<T>(

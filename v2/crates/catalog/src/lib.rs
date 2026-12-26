@@ -227,8 +227,10 @@ impl CatalogReadPort for MemCatalog {
         let state = self.lock_state()?;
         Ok(state
             .items
-            .values()
-            .find_map(|items| items.get(item_id).cloned()))
+            .iter()
+            .filter_map(|(key, items)| items.get(item_id).map(|item| (key, item)))
+            .min_by(|(a, _), (b, _)| a.0.0.cmp(&b.0.0).then_with(|| a.1.cmp(&b.1)))
+            .map(|(_, item)| item.clone()))
     }
 
     fn list_epg(
