@@ -445,6 +445,12 @@ fn asset_key(id: &AssetId, variant: AssetVariant) -> String {
 }
 
 fn extract_url_host(url: &str) -> Option<&str> {
+    if url
+        .bytes()
+        .any(|b| b == b'\\' || b <= 0x20 || b == 0x7f)
+    {
+        return None;
+    }
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
