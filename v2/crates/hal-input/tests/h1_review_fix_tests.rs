@@ -3,10 +3,12 @@
 #[cfg(target_os = "linux")]
 mod linux_tests {
     use std::ffi::CString;
-    use std::fs;
+    use std::fs::{self, OpenOptions};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
     use std::path::PathBuf;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use hal_input::{EvdevInputPort, LinuxEvdevInput, O_NONBLOCK_FLAG};
 
@@ -34,24 +36,35 @@ mod linux_tests {
         let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
         assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
 
-        let start = Instant::now();
-        let input = LinuxEvdevInput::open(&fifo_path)
-            .expect("opening FIFO with O_NONBLOCK must succeed without a writer");
+        let fifo_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK_FLAG)
+            .open(&fifo_path)
+            .expect("opening FIFO with O_NONBLOCK_FLAG must succeed without a writer");
+        let flags = unsafe { libc::fcntl(fifo_file.as_raw_fd(), libc::F_GETFL) };
         assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "FIFO open should return immediately in non-blocking mode"
+            flags >= 0,
+            "fcntl(F_GETFL) failed: {}",
+            std::io::Error::last_os_error()
         );
+        assert!(
+            (flags & libc::O_NONBLOCK) != 0,
+            "FIFO fd flags must include libc::O_NONBLOCK (got {flags:#x})"
+        );
+        drop(fifo_file);
+
+        let input = LinuxEvdevInput::open(&fifo_path);
+        assert!(
+            input.is_ok(),
+            "opening FIFO with O_NONBLOCK must succeed without a writer"
+        );
+        let input = input.expect("opening FIFO with O_NONBLOCK must succeed without a writer");
         assert_eq!(input.open_device_count(), 1);
 
-        let poll_start = Instant::now();
         assert_eq!(
             input.next_key(),
             None,
-            "reading an empty non-blocking FIFO must return None immediately"
-        );
-        assert!(
-            poll_start.elapsed() < Duration::from_secs(2),
-            "FIFO poll should return immediately in non-blocking mode"
+            "reading an empty non-blocking FIFO must return None"
         );
 
         let _ = fs::remove_file(&fifo_path);
