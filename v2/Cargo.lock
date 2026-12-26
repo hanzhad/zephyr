@@ -48,6 +48,11 @@ version = "0.1.0"
 [[package]]
 name = "audio-jack"
 version = "0.1.0"
+dependencies = [
+ "audio",
+ "contracts",
+ "hal-alsa",
+]
 
 [[package]]
 name = "base64"

@@ -3,3 +3,8 @@ name = "audio-jack"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+audio = { path = "../audio" }
+contracts = { path = "../contracts" }
+hal-alsa = { path = "../hal-alsa" }
