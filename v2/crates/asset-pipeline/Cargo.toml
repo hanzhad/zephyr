@@ -3,3 +3,7 @@ name = "asset-pipeline"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+blob-cache = { path = "../blob-cache" }
+imgdec = { path = "../imgdec" }
