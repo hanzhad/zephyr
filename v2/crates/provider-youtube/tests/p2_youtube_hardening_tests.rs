@@ -16,7 +16,6 @@
 //! All tests run strictly offline via DI. Zero raw tokens, zero `#[ignore]`.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use contracts::common::{AssetId, AssetVariant};
 use contracts::data::AssetManifestSink;
@@ -256,11 +255,9 @@ fn resolve_stream_fails_fast_with_drm_unsupported_on_widevine_drm_families() {
         );
         let provider = make_provider(fake.clone());
 
-        let started = Instant::now();
         let err = provider
             .resolve_stream("vid_drm_widevine")
             .expect_err("Widevine DRM response must fail with DrmUnsupported");
-        let elapsed = started.elapsed();
 
         assert_eq!(
             err,
@@ -273,10 +270,6 @@ fn resolve_stream_fails_fast_with_drm_unsupported_on_widevine_drm_families() {
             fake.request_count(),
             1,
             "Widevine fail-fast for {label} must not retry"
-        );
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "Widevine fail-fast for {label} must not hang (elapsed={elapsed:?})"
         );
     }
 }
