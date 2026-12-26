@@ -15,7 +15,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use contracts::data::{DataError, ScopedSecretVault, SecretValue};
 
@@ -61,7 +60,7 @@ impl EncfsVault {
 
     fn persist(&self, map: &SecretMap) -> Result<(), DataError> {
         let plaintext = encode_map(map)?;
-        let frame = seal_aead(&self.key, &next_nonce(), &plaintext);
+        let frame = seal_aead(&self.key, &next_nonce()?, &plaintext);
         static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
@@ -187,25 +186,18 @@ fn read_string(data: &[u8], pos: &mut usize) -> Result<String, DataError> {
     Ok(s)
 }
 
-fn next_nonce() -> [u8; NONCE_LEN] {
+fn next_nonce() -> Result<[u8; NONCE_LEN], DataError> {
+    let mut f = File::open("/dev/urandom")
+        .map_err(|e| storage_err(format!("open /dev/urandom for nonce: {e}")))?;
+    next_nonce_from(&mut f)
+}
+
+fn next_nonce_from(reader: &mut impl Read) -> Result<[u8; NONCE_LEN], DataError> {
     let mut nonce = [0u8; NONCE_LEN];
-    if let Ok(mut f) = File::open("/dev/urandom") {
-        if f.read_exact(&mut nonce).is_ok() {
-            return nonce;
-        }
-    }
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let mut h = RandomState::new().build_hasher();
-    h.write_u64(seq);
-    h.write_u128(nanos);
-    h.write_u32(std::process::id());
-    nonce[..8].copy_from_slice(&h.finish().to_le_bytes());
-    nonce[8..12].copy_from_slice(&(seq as u32).to_le_bytes());
-    nonce
+    reader
+        .read_exact(&mut nonce)
+        .map_err(|e| storage_err(format!("read nonce entropy: {e}")))?;
+    Ok(nonce)
 }
 
 // --- RFC 8439 ChaCha20-Poly1305 AEAD ---
@@ -383,3 +375,25 @@ impl Poly1305 {
 
 #[inline]
 fn le_u32(b: &[u8]) -> u32 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "simulated entropy failure",
+            ))
+        }
+    }
+
+    #[test]
+    fn next_nonce_from_fails_closed_on_read_error() {
+        let err = next_nonce_from(&mut FailingReader).expect_err("must fail on reader error");
+        assert!(matches!(err, DataError::Storage { .. }), "unexpected error: {err:?}");
+    }
+}
