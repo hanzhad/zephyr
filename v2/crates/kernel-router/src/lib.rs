@@ -59,6 +59,7 @@ pub enum CatalogResponse {
 pub enum RouterCommand {
     Client(ClientCommand),
     StreamReady { gen: PlaybackGen },
+    Buffering { gen: PlaybackGen },
     StreamFailed { gen: PlaybackGen, error: String },
     Catalog(CatalogRequest),
 }
@@ -312,6 +313,13 @@ where
                 self.forward_playback_events()?;
                 Ok(None)
             }
+            RouterCommand::Buffering { gen } => {
+                self.playback
+                    .on_buffering(gen)
+                    .map_err(RouterError::Port)?;
+                self.forward_playback_events()?;
+                Ok(None)
+            }
             RouterCommand::StreamFailed { gen, error } => {
                 self.playback
                     .on_stream_failed(gen, error)
@@ -458,6 +466,12 @@ fn seed_playback(
         });
     } else if snap.phase == PlaybackPhase::Buffering {
         let _ = target.on_buffering(snap.gen);
+        if snap.position_sec > 0 {
+            let _ = target.handle_command(ClientCommand::Seek {
+                expected_gen: snap.gen,
+                position_sec: snap.position_sec,
+            });
+        }
     } else if matches!(snap.phase, PlaybackPhase::Playing | PlaybackPhase::Paused) {
         let _ = target.on_stream_ready(snap.gen);
         if snap.position_sec > 0 {
