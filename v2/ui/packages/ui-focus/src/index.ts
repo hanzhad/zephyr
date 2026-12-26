@@ -156,7 +156,7 @@ export function handleKey(state: FocusState, key: FocusKey): FocusResult {
 
     case "Right":
     case "Select": {
-      if (state.activePane === "rail") {
+      if (state.activePane === "rail" && activeSection && activeSection.items.length > 0) {
         return {
           state: {
             ...state,
