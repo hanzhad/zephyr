@@ -3,3 +3,9 @@ name = "player-mpv"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+contracts = { path = "../contracts" }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

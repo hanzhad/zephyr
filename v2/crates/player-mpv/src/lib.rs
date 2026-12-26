@@ -6,8 +6,12 @@ use std::fmt;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+pub mod libmpv;
+
 #[cfg(target_os = "linux")]
 pub use linux::LinuxMpvDriver;
+pub use contracts::provider::DrmScheme;
+pub use libmpv::{LibMpvDriver, MpvApi};
 
 /// Strips URL query strings and redacts common secret parameters and auth headers
 /// from an `mpv` log line while preserving benign text.
@@ -45,6 +49,17 @@ pub fn redact_mpv_log_line(line: &str) -> String {
                 }
                 out.push_str("[REDACTED]");
                 while j < len && bytes[j] != b'\r' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+
+            if let Some(bearer_len) = match_prefix_ci(&bytes[i..], &["bearer "]) {
+                out.push_str(&line[i..i + bearer_len]);
+                out.push_str("[REDACTED]");
+                let mut j = i + bearer_len;
+                while j < len && !is_value_terminator(bytes[j]) {
                     j += 1;
                 }
                 i = j;
@@ -134,6 +149,23 @@ pub enum DriverCommand {
     ReleaseVideoHandle,
 }
 
+/// Stream descriptor carrying URL and DRM scheme for [`MpvPlayer::load_stream`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamSpec {
+    pub url: String,
+    pub drm_scheme: DrmScheme,
+}
+
+impl StreamSpec {
+    /// Creates a new stream descriptor.
+    pub fn new(url: impl Into<String>, drm_scheme: DrmScheme) -> Self {
+        Self {
+            url: url.into(),
+            drm_scheme,
+        }
+    }
+}
+
 /// Errors returned by [`MpvPlayer`] and [`MpvDriver`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MpvError {
@@ -144,6 +176,8 @@ pub enum MpvError {
     },
     /// A caller supplied an invalid input argument.
     InvalidInput(&'static str),
+    /// The stream requires a DRM scheme unsupported on this target.
+    DrmUnsupported(DrmScheme),
     /// The underlying driver reported an error.
     Driver(String),
 }
@@ -155,6 +189,7 @@ impl fmt::Display for MpvError {
                 write!(f, "cannot execute '{action}' while player is in state {state:?}")
             }
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::DrmUnsupported(scheme) => write!(f, "unsupported DRM scheme: {scheme:?}"),
             Self::Driver(msg) => write!(f, "mpv driver error: {msg}"),
         }
     }
@@ -336,6 +371,28 @@ impl<D: MpvDriver> MpvPlayer<D> {
             generation: next_generation,
         };
         Ok(next_generation)
+    }
+
+    /// Synchronously validates DRM support and loads `spec` with explicit `generation`.
+    ///
+    /// Rejects non-`None` DRM schemes immediately with [`MpvError::DrmUnsupported`]
+    /// without invoking the underlying driver.
+    pub fn load_stream(&mut self, spec: &StreamSpec, generation: u64) -> Result<(), MpvError> {
+        if spec.drm_scheme != DrmScheme::None {
+            return Err(MpvError::DrmUnsupported(spec.drm_scheme));
+        }
+        if spec.url.trim().is_empty() {
+            return Err(MpvError::InvalidInput("stream URL must not be empty"));
+        }
+        if self.video_handle.is_some() {
+            self.driver.release_video_handle()?;
+            self.video_handle = None;
+            self.state = PlaybackState::Idle;
+        }
+        self.driver.load_file(&spec.url)?;
+        self.generation = generation;
+        self.state = PlaybackState::Loading { generation };
+        Ok(())
     }
 
     /// Handles a stream-ready callback from the driver.
