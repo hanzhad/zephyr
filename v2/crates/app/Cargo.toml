@@ -3,3 +3,32 @@ name = "app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+audio = { path = "../audio" }
+bytes.workspace = true
+catalog = { path = "../catalog" }
+compositor = { path = "../compositor" }
+contracts = { path = "../contracts" }
+data-bundle = { path = "../data-bundle" }
+display = { path = "../display" }
+display-sim = { path = "../display-sim" }
+hal-cec = { path = "../hal-cec" }
+hal-input = { path = "../hal-input" }
+hal-wifi = { path = "../hal-wifi" }
+kernel = { path = "../kernel" }
+kernel-catalog = { path = "../kernel-catalog" }
+kernel-device = { path = "../kernel-device" }
+kernel-eventbus = { path = "../kernel-eventbus" }
+kernel-playback = { path = "../kernel-playback" }
+kernel-ports = { path = "../kernel-ports" }
+kernel-router = { path = "../kernel-router" }
+kernel-transport-inproc = { path = "../kernel-transport-inproc" }
+os-runtime = { path = "../os-runtime" }
+player-mpv = { path = "../player-mpv" }
+provider-mock = { path = "../provider-mock" }
+provider-registry = { path = "../provider-registry" }
+search = { path = "../search" }
+ui-screen-tv = { path = "../ui-screen-tv" }
+userstate = { path = "../userstate" }
+vault = { path = "../vault" }

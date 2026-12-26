@@ -18,6 +18,35 @@ dependencies = [
 [[package]]
 name = "app"
 version = "0.1.0"
+dependencies = [
+ "audio",
+ "bytes",
+ "catalog",
+ "compositor",
+ "contracts",
+ "data-bundle",
+ "display",
+ "display-sim",
+ "hal-cec",
+ "hal-input",
+ "hal-wifi",
+ "kernel",
+ "kernel-catalog",
+ "kernel-device",
+ "kernel-eventbus",
+ "kernel-playback",
+ "kernel-ports",
+ "kernel-router",
+ "kernel-transport-inproc",
+ "os-runtime",
+ "player-mpv",
+ "provider-mock",
+ "provider-registry",
+ "search",
+ "ui-screen-tv",
+ "userstate",
+ "vault",
+]
 
 [[package]]
 name = "asset-pipeline"
