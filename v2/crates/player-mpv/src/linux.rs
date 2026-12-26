@@ -1,20 +1,25 @@
 //! Pure-`std` Linux JSON IPC driver for `mpv`.
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::{MpvDriver, MpvError, DEFAULT_VOLUME};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(5);
+const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 /// Linux `mpv` backend communicating over `mpv`'s newline-delimited JSON IPC Unix socket.
 #[derive(Debug)]
 pub struct LinuxMpvDriver {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
+    child: Option<Child>,
 }
 
 impl LinuxMpvDriver {
@@ -38,7 +43,73 @@ impl LinuxMpvDriver {
         Ok(Self {
             reader: BufReader::new(stream),
             writer,
+            child: None,
         })
+    }
+
+    /// Spawns an `mpv`-compatible binary configured for ALSA HDMI audio and JSON IPC,
+    /// waits for `socket_path` to accept connections up to `startup_timeout`, and
+    /// terminates + reaps the child on startup timeout or [`Drop`].
+    pub fn spawn(
+        program: impl AsRef<Path>,
+        socket_path: impl AsRef<Path>,
+        audio_device: &str,
+        startup_timeout: Duration,
+    ) -> Result<Self, MpvError> {
+        let mut ipc_arg = OsString::from("--input-ipc-server=");
+        ipc_arg.push(socket_path.as_ref().as_os_str());
+        let audio_arg = format!("--audio-device=alsa/{audio_device}");
+
+        let mut child = Command::new(program.as_ref())
+            .arg("--idle")
+            .arg("--no-terminal")
+            .arg(ipc_arg)
+            .arg("--ao=alsa")
+            .arg(audio_arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                MpvError::Driver(format!(
+                    "failed to spawn mpv binary {}: {err}",
+                    program.as_ref().display()
+                ))
+            })?;
+
+        let deadline = Instant::now() + startup_timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Err(MpvError::Driver(format!(
+                        "mpv exited before IPC socket {} was ready: {status}",
+                        socket_path.as_ref().display()
+                    )));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    terminate_and_reap(&mut child);
+                    return Err(MpvError::Driver(format!(
+                        "failed to poll mpv process status: {err}"
+                    )));
+                }
+            }
+
+            if let Ok(mut driver) = Self::connect_ipc(socket_path.as_ref()) {
+                driver.child = Some(child);
+                return Ok(driver);
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                terminate_and_reap(&mut child);
+                return Err(MpvError::Driver(format!(
+                    "timed out after {startup_timeout:?} waiting for mpv IPC socket {}",
+                    socket_path.as_ref().display()
+                )));
+            }
+            thread::sleep(SPAWN_POLL_INTERVAL.min(deadline - now));
+        }
     }
 
     fn send_command(&mut self, payload: &str) -> Result<(), MpvError> {
@@ -68,6 +139,19 @@ impl LinuxMpvDriver {
             }
         }
     }
+}
+
+impl Drop for LinuxMpvDriver {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            terminate_and_reap(&mut child);
+        }
+    }
+}
+
+fn terminate_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl MpvDriver for LinuxMpvDriver {
