@@ -3,3 +3,11 @@ name = "provider-youtube"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+contracts = { path = "../contracts" }
+http-port = { path = "../http-port" }
+serde_json.workspace = true
+
+[dev-dependencies]
+http-port = { path = "../http-port", features = ["fake"] }
