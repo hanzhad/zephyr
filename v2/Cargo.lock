@@ -691,6 +691,10 @@ version = "0.1.0"
 [[package]]
 name = "kernel-playback"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "kernel-ports",
+]
 
 [[package]]
 name = "kernel-ports"
