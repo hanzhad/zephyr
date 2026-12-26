@@ -254,8 +254,18 @@ impl<P: EventPublisher> PlaybackService<P> {
         if self.playback.gen != gen || self.playback.phase == PlaybackPhase::Idle {
             return Ok(());
         }
+        let effects = match self.playback.phase {
+            PlaybackPhase::Resolving => vec![PlaybackEffect::CancelResolve { gen }],
+            PlaybackPhase::Buffering | PlaybackPhase::Playing | PlaybackPhase::Paused => {
+                vec![PlaybackEffect::StopPlayback {
+                    gen,
+                    immediate_ui_only: true,
+                }]
+            }
+            PlaybackPhase::Idle | PlaybackPhase::Error => Vec::new(),
+        };
         let next = self.idle_snapshot();
-        self.publish_playback(next)?;
+        self.publish_playback_with_effects(next, effects)?;
         self.publisher.publish(CoreEvent::Toast {
             kind: ToastKind::Error,
             message: error,
