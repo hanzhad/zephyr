@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::sync::Mutex;
 
 /// Snapshot of a Bluetooth device discovered or managed by the adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,14 +92,38 @@ pub trait BluetoothPort: Send + Sync {
 
     /// Queries the A2DP sink status for the device with the given Bluetooth address.
     fn a2dp_sink_status(&self, address: &str) -> Result<A2dpSinkStatus, BtError>;
+
+    /// Writes interleaved PCM `i16` samples to the connected A2DP sink.
+    fn write_a2dp_frames(&self, _address: &str, _samples: &[i16]) -> Result<usize, BtError> {
+        Err(BtError::AdapterUnavailable {
+            reason: "A2DP frame writing is not implemented by this adapter".to_string(),
+        })
+    }
 }
 
 /// In-memory offline implementation of [`BluetoothPort`] for tests and callers.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FakeBluetoothAdapter {
     devices: Vec<BtDevice>,
     a2dp_overrides: HashMap<String, A2dpSinkStatus>,
     injected_error: Option<BtError>,
+    recorded_frames: Mutex<Vec<i16>>,
+}
+
+impl Clone for FakeBluetoothAdapter {
+    fn clone(&self) -> Self {
+        let frames = self
+            .recorded_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Self {
+            devices: self.devices.clone(),
+            a2dp_overrides: self.a2dp_overrides.clone(),
+            injected_error: self.injected_error.clone(),
+            recorded_frames: Mutex::new(frames),
+        }
+    }
 }
 
 impl FakeBluetoothAdapter {
@@ -108,6 +133,7 @@ impl FakeBluetoothAdapter {
             devices,
             a2dp_overrides: HashMap::new(),
             injected_error: None,
+            recorded_frames: Mutex::new(Vec::new()),
         }
     }
 
@@ -119,6 +145,14 @@ impl FakeBluetoothAdapter {
     /// Injects an error to be returned by subsequent [`BluetoothPort`] calls, or clears it with `None`.
     pub fn inject_error(&mut self, error: Option<BtError>) {
         self.injected_error = error;
+    }
+
+    /// Returns a snapshot of all PCM samples submitted via [`BluetoothPort::write_a2dp_frames`].
+    pub fn recorded_frames(&self) -> Vec<i16> {
+        self.recorded_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn check_error(&self) -> Result<(), BtError> {
@@ -184,5 +218,15 @@ impl BluetoothPort for FakeBluetoothAdapter {
         } else {
             Ok(A2dpSinkStatus::Disconnected)
         }
+    }
+
+    fn write_a2dp_frames(&self, address: &str, samples: &[i16]) -> Result<usize, BtError> {
+        self.check_error()?;
+        let _idx = self.device_index(address)?;
+        self.recorded_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(samples);
+        Ok(samples.len())
     }
 }

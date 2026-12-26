@@ -63,7 +63,9 @@ impl<P: BluetoothPort> BtAudioOutput<P> {
                 .collect()
         };
 
-        Ok(processed.len())
+        self.bt
+            .write_a2dp_frames(&self.address, &processed)
+            .map_err(|err| map_bt_error(&self.device_id, err))
     }
 
     /// Drains and closes the open Bluetooth A2DP stream.
