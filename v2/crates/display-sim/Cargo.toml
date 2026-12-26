@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 contracts = { path = "../contracts" }
 display = { path = "../display" }
+
+[dev-dependencies]
+ui-screen-tv = { path = "../ui-screen-tv" }
