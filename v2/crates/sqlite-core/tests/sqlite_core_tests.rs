@@ -60,11 +60,6 @@ fn open_in_memory_sets_busy_timeout_and_pi_pragmas() {
         .query_i64("PRAGMA busy_timeout;")
         .expect("query busy_timeout pragma");
     assert_eq!(busy_timeout, 3000, "Pi PRAGMA busy_timeout must be 3000ms");
-
-    let mmap_size = db
-        .query_i64("PRAGMA mmap_size;")
-        .expect("query mmap_size pragma");
-    assert_eq!(mmap_size, 0, "Pi PRAGMA mmap_size must be 0");
 }
 
 #[test]
@@ -85,6 +80,11 @@ fn open_file_enables_wal_mode_and_busy_timeout() {
         .query_i64("PRAGMA busy_timeout;")
         .expect("query busy_timeout pragma");
     assert_eq!(busy_timeout, 3000, "Pi PRAGMA busy_timeout must be 3000ms");
+
+    let mmap_size = db
+        .query_i64("PRAGMA mmap_size;")
+        .expect("query mmap_size pragma");
+    assert_eq!(mmap_size, 0, "Pi PRAGMA mmap_size must be 0");
 }
 
 #[test]
