@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes.workspace = true
 contracts = { path = "../contracts" }
 display = { path = "../display" }
 hal-drm-egl = { path = "../hal-drm-egl" }
