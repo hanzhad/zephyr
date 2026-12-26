@@ -1,5 +1,6 @@
 //! Pure-`std` HTTP/WebSocket server implementing RFC 6455 handshake,
-//! masked text frame echo, `GET /health`, and clean shutdown.
+//! optional HTML serving and message routing, masked text frame echo,
+//! `GET /health`, and clean shutdown.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -16,6 +17,13 @@ const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+type MessageHandler = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
+struct ServerConfig {
+    remote_html: Option<Arc<str>>,
+    on_message: Option<MessageHandler>,
+}
+
 /// Minimal pure-`std` HTTP and RFC 6455 WebSocket server.
 pub struct WsServer {
     local_addr: SocketAddr,
@@ -26,12 +34,34 @@ pub struct WsServer {
 impl WsServer {
     /// Binds a TCP listener on `addr` and starts the background accept loop.
     pub fn bind(addr: &str) -> io::Result<Self> {
+        Self::bind_internal(addr, None, None)
+    }
+
+    /// Binds a TCP listener on `addr`, serves `remote_html` on `GET /` and
+    /// `GET /index.html`, and routes WebSocket text frames through `on_message`.
+    pub fn bind_with_handler(
+        addr: &str,
+        remote_html: String,
+        on_message: Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>,
+    ) -> io::Result<Self> {
+        Self::bind_internal(addr, Some(Arc::from(remote_html)), Some(on_message))
+    }
+
+    fn bind_internal(
+        addr: &str,
+        remote_html: Option<Arc<str>>,
+        on_message: Option<MessageHandler>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_flag = Arc::clone(&shutdown);
+        let config = Arc::new(ServerConfig {
+            remote_html,
+            on_message,
+        });
 
         let accept_thread = thread::spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -39,9 +69,10 @@ impl WsServer {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
                         let worker_shutdown = Arc::clone(&shutdown_flag);
+                        let worker_config = Arc::clone(&config);
                         workers.retain(|h| !h.is_finished());
                         workers.push(thread::spawn(move || {
-                            let _ = handle_connection(stream, worker_shutdown);
+                            let _ = handle_connection(stream, worker_shutdown, worker_config);
                         }));
                     }
                     Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -87,7 +118,11 @@ impl Drop for WsServer {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, shutdown: Arc<AtomicBool>) -> io::Result<()> {
+fn handle_connection(
+    mut stream: TcpStream,
+    shutdown: Arc<AtomicBool>,
+    config: Arc<ServerConfig>,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT))?;
     stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT))?;
@@ -125,7 +160,13 @@ fn handle_connection(mut stream: TcpStream, shutdown: Arc<AtomicBool>) -> io::Re
         );
         stream.write_all(response.as_bytes())?;
         stream.flush()?;
-        return run_ws_echo_loop(&mut stream, &shutdown);
+        return run_ws_loop(&mut stream, &shutdown, config.on_message.as_deref());
+    }
+
+    if path == "/" || path == "/index.html" {
+        if let Some(ref html) = config.remote_html {
+            return write_response(&mut stream, "200 OK", "text/html; charset=utf-8", html);
+        }
     }
 
     write_simple_response(&mut stream, "404 Not Found", "")
@@ -137,6 +178,15 @@ fn write_simple_response(stream: &mut TcpStream, status: &str, body: &str) -> io
     } else {
         "application/json"
     };
+    write_response(stream, status, content_type, body)
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> io::Result<()> {
     let response = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
@@ -226,7 +276,32 @@ fn read_exact_or_shutdown(
     Ok(true)
 }
 
-fn run_ws_echo_loop(stream: &mut TcpStream, shutdown: &AtomicBool) -> io::Result<()> {
+fn handle_text_message(
+    stream: &mut TcpStream,
+    payload: &[u8],
+    on_message: Option<&(dyn Fn(&str) -> Vec<String> + Send + Sync)>,
+) -> io::Result<()> {
+    let Some(handler) = on_message else {
+        return write_unmasked_frame(stream, 0x1, payload);
+    };
+    let Ok(text) = std::str::from_utf8(payload) else {
+        let _ = write_unmasked_frame(stream, 0x8, &[]);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid UTF-8 WebSocket text frame",
+        ));
+    };
+    for reply in handler(text) {
+        write_unmasked_frame(stream, 0x1, reply.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn run_ws_loop(
+    stream: &mut TcpStream,
+    shutdown: &AtomicBool,
+    on_message: Option<&(dyn Fn(&str) -> Vec<String> + Send + Sync)>,
+) -> io::Result<()> {
     let mut fragmented_text: Option<Vec<u8>> = None;
     while !shutdown.load(Ordering::Acquire) {
         let mut hdr = [0u8; 2];
@@ -301,7 +376,7 @@ fn run_ws_echo_loop(stream: &mut TcpStream, shutdown: &AtomicBool) -> io::Result
                 acc.extend_from_slice(&payload);
                 if fin {
                     let full = fragmented_text.take().unwrap_or_default();
-                    write_unmasked_frame(stream, 0x1, &full)?;
+                    handle_text_message(stream, &full, on_message)?;
                 }
             }
             0x1 => {
@@ -310,7 +385,7 @@ fn run_ws_echo_loop(stream: &mut TcpStream, shutdown: &AtomicBool) -> io::Result
                     break;
                 }
                 if fin {
-                    write_unmasked_frame(stream, 0x1, &payload)?;
+                    handle_text_message(stream, &payload, on_message)?;
                 } else {
                     fragmented_text = Some(payload);
                 }
