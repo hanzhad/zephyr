@@ -2,7 +2,7 @@
 
 use contracts::common::PlaybackGen;
 use contracts::kernel::{ClientCommand, CoreEvent, PlaybackPhase, ToastKind};
-use kernel_playback::{PlaybackEffect, PlaybackService};
+use kernel_playback::{MAX_PENDING_EFFECTS, PlaybackEffect, PlaybackService};
 use kernel_ports::fake::RecordingEventPublisher;
 
 #[test]
@@ -123,4 +123,31 @@ fn on_stream_failed_from_buffering_and_paused_emits_immediate_stop_playback() {
             immediate_ui_only: true,
         }]
     );
+}
+
+#[test]
+fn undrained_effects_are_bounded_and_drop_oldest() {
+    let publisher = RecordingEventPublisher::new();
+    let mut svc = PlaybackService::new(publisher);
+
+    let total = MAX_PENDING_EFFECTS + 20;
+    for i in 1..=total {
+        svc.handle_command(ClientCommand::Play {
+            media_id: format!("movie-{i}"),
+            gen: PlaybackGen(i as u64),
+        })
+        .unwrap();
+    }
+
+    let drained = svc.drain_effects();
+    assert!(drained.len() <= MAX_PENDING_EFFECTS);
+    assert_eq!(drained.len(), MAX_PENDING_EFFECTS);
+    assert_eq!(
+        drained.last(),
+        Some(&PlaybackEffect::ResolveAndPlay {
+            media_id: format!("movie-{total}"),
+            gen: PlaybackGen(total as u64),
+        })
+    );
+    assert!(svc.drain_effects().is_empty());
 }

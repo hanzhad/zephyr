@@ -6,6 +6,8 @@
 //! runtime execution, and resets active playback to `Idle` on `KeyCode::Back`
 //! (`HA-01`).
 
+use std::collections::VecDeque;
+
 use contracts::common::{DeviceId, KeyCode, PlaybackGen};
 use contracts::kernel::{
     AudioControlCmd, AudioSnapshot, ClientCommand, CoreEvent, PlaybackPhase, PlaybackSnapshot,
@@ -40,13 +42,20 @@ pub enum PlaybackEffect {
     },
 }
 
+/// Maximum number of undrained [`PlaybackEffect`] descriptors retained by
+/// [`PlaybackService`] before the oldest queued effect is dropped.
+///
+/// In runtime wiring (`KA-2`), `EffectExecutor` drains this queue via
+/// `KernelRouter::drain_effects()`.
+pub const MAX_PENDING_EFFECTS: usize = 256;
+
 /// Pure orchestration service managing playback lifecycle and audio mixer state.
 pub struct PlaybackService<P: EventPublisher> {
     publisher: P,
     playback: PlaybackSnapshot,
     audio: AudioSnapshot,
     state_rev: u64,
-    effects: Vec<PlaybackEffect>,
+    effects: VecDeque<PlaybackEffect>,
 }
 
 impl<P: EventPublisher> PlaybackService<P> {
@@ -71,7 +80,7 @@ impl<P: EventPublisher> PlaybackService<P> {
                 is_fallback: false,
             },
             state_rev: 0,
-            effects: Vec::new(),
+            effects: VecDeque::new(),
         }
     }
 
@@ -91,8 +100,12 @@ impl<P: EventPublisher> PlaybackService<P> {
     }
 
     /// Drains pending [`PlaybackEffect`] descriptors produced by state transitions.
+    ///
+    /// In runtime wiring (`KA-2`), `EffectExecutor` drains this queue via
+    /// `KernelRouter::drain_effects()`. While undrained, entries are capped at
+    /// [`MAX_PENDING_EFFECTS`], dropping the oldest effect when full.
     pub fn drain_effects(&mut self) -> Vec<PlaybackEffect> {
-        std::mem::take(&mut self.effects)
+        std::mem::take(&mut self.effects).into()
     }
 
     /// Handles a single [`ClientCommand`], publishing resulting events with
@@ -316,8 +329,21 @@ impl<P: EventPublisher> PlaybackService<P> {
         })?;
         self.playback = next;
         self.state_rev = next_rev;
-        self.effects.extend(effects);
+        for effect in effects {
+            self.push_effect(effect);
+        }
         Ok(())
+    }
+
+    /// Appends a [`PlaybackEffect`] while bounding the queue to [`MAX_PENDING_EFFECTS`].
+    ///
+    /// Drops the oldest queued effect when full so memory remains strictly bounded
+    /// even before `EffectExecutor` (`KA-2`) drains it via `KernelRouter::drain_effects()`.
+    fn push_effect(&mut self, effect: PlaybackEffect) {
+        if self.effects.len() == MAX_PENDING_EFFECTS {
+            self.effects.pop_front();
+        }
+        self.effects.push_back(effect);
     }
 
     fn publish_audio(&mut self, next: AudioSnapshot) -> Result<(), PortError> {
