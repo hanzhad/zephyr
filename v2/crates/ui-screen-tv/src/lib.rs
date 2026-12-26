@@ -258,6 +258,9 @@ fn build_search_scene(w: u32, h: u32) -> SceneNode {
 }
 
 fn build_settings_scene(w: u32, h: u32) -> SceneNode {
+    if w < 2 {
+        return SceneNode::Group { children: Vec::new() };
+    }
     // Exactly two top-level non-overlapping Clip panes: left rail + right detail.
     let rail_w = (w / 3).max(1).min(w.saturating_sub(1));
     let detail_w = w.saturating_sub(rail_w).max(1);
@@ -357,5 +360,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn settings_width_under_two_emits_empty_frame() {
+        let host = TvScreenHost::new(ViewportSpec {
+            width: 1,
+            height: 10,
+            surface_epoch: 0,
+        });
+        let frame = host.build_frame(TvScreen::Settings, 1);
+        assert!(
+            frame.ops.is_empty(),
+            "expected empty ops for Settings at width=1, got {}",
+            frame.ops.len()
+        );
     }
 }
