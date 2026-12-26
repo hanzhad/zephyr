@@ -3,7 +3,7 @@
 
 mod server;
 
-pub use server::WsServer;
+pub use server::{AssetHttpPort, CatalogHttpPort, HttpResponse, WsServer, WsServerConfig};
 
 use contracts::kernel::{ClientCommand, CoreEvent, KernelProtocol, KERNEL_PROTOCOL_VERSION};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};

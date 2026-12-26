@@ -4,12 +4,14 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::MAX_FRAME_BYTES;
+use contracts::kernel::{CoreEvent, KERNEL_PROTOCOL_VERSION};
+
+use crate::{encode_event_frame, FrameError, MAX_FRAME_BYTES};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -18,23 +20,75 @@ const CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 type MessageHandler = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+type ClientWriter = Arc<Mutex<TcpStream>>;
+type ClientRegistry = Arc<Mutex<Vec<(u64, ClientWriter)>>>;
 
-struct ServerConfig {
+/// HTTP response returned by [`CatalogHttpPort`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Creates an HTTP response with the given status, content type, and raw body.
+    pub fn new(status: u16, content_type: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            content_type: content_type.into(),
+            body: body.into(),
+        }
+    }
+
+    /// Creates a `200 OK` `application/json` response.
+    pub fn ok_json(body: impl Into<Vec<u8>>) -> Self {
+        Self::new(200, "application/json", body)
+    }
+}
+
+/// Port handling `GET /api/v1/catalog/*` requests without coupling to `kernel-router`.
+pub trait CatalogHttpPort: Send + Sync {
+    /// Handles a catalog GET request with percent-decoded UTF-8 `query` (without leading `?`).
+    fn handle_catalog_get(&self, path: &str, query: &str) -> HttpResponse;
+}
+
+/// Port serving cached binary assets for `GET /api/v1/assets/{id}`.
+pub trait AssetHttpPort: Send + Sync {
+    /// Returns `(content_type, raw_bytes)` for a cached asset identifier, if present.
+    fn get_asset(&self, id: &str) -> Option<(String, Vec<u8>)>;
+}
+
+/// Configuration for [`WsServer::bind_with_config`].
+#[derive(Default)]
+pub struct WsServerConfig {
+    pub remote_html: Option<String>,
+    pub on_message: Option<MessageHandler>,
+    pub catalog: Option<Arc<dyn CatalogHttpPort>>,
+    pub assets: Option<Arc<dyn AssetHttpPort>>,
+}
+
+struct ServerState {
     remote_html: Option<Arc<str>>,
     on_message: Option<MessageHandler>,
+    catalog: Option<Arc<dyn CatalogHttpPort>>,
+    assets: Option<Arc<dyn AssetHttpPort>>,
+    clients: ClientRegistry,
+    next_client_id: AtomicU64,
 }
 
 /// Minimal pure-`std` HTTP and RFC 6455 WebSocket server.
 pub struct WsServer {
     local_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
+    clients: ClientRegistry,
     accept_thread: Option<JoinHandle<()>>,
 }
 
 impl WsServer {
     /// Binds a TCP listener on `addr` and starts the background accept loop.
     pub fn bind(addr: &str) -> io::Result<Self> {
-        Self::bind_internal(addr, None, None)
+        Self::bind_with_config(addr, WsServerConfig::default())
     }
 
     /// Binds a TCP listener on `addr`, serves `remote_html` on `GET /` and
@@ -44,23 +98,32 @@ impl WsServer {
         remote_html: String,
         on_message: Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>,
     ) -> io::Result<Self> {
-        Self::bind_internal(addr, Some(Arc::from(remote_html)), Some(on_message))
+        Self::bind_with_config(
+            addr,
+            WsServerConfig {
+                remote_html: Some(remote_html),
+                on_message: Some(on_message),
+                ..WsServerConfig::default()
+            },
+        )
     }
 
-    fn bind_internal(
-        addr: &str,
-        remote_html: Option<Arc<str>>,
-        on_message: Option<MessageHandler>,
-    ) -> io::Result<Self> {
+    /// Binds a TCP listener on `addr` using the supplied [`WsServerConfig`].
+    pub fn bind_with_config(addr: &str, config: WsServerConfig) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_flag = Arc::clone(&shutdown);
-        let config = Arc::new(ServerConfig {
-            remote_html,
-            on_message,
+        let clients: ClientRegistry = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(ServerState {
+            remote_html: config.remote_html.map(Arc::from),
+            on_message: config.on_message,
+            catalog: config.catalog,
+            assets: config.assets,
+            clients: Arc::clone(&clients),
+            next_client_id: AtomicU64::new(1),
         });
 
         let accept_thread = thread::spawn(move || {
@@ -69,10 +132,10 @@ impl WsServer {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
                         let worker_shutdown = Arc::clone(&shutdown_flag);
-                        let worker_config = Arc::clone(&config);
+                        let worker_state = Arc::clone(&state);
                         workers.retain(|h| !h.is_finished());
                         workers.push(thread::spawn(move || {
-                            let _ = handle_connection(stream, worker_shutdown, worker_config);
+                            let _ = handle_connection(stream, worker_shutdown, worker_state);
                         }));
                     }
                     Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -90,8 +153,34 @@ impl WsServer {
         Ok(Self {
             local_addr,
             shutdown,
+            clients,
             accept_thread: Some(accept_thread),
         })
+    }
+
+    /// Encodes `event` as a `KernelProtocol v1` JSON frame and pushes it to all
+    /// connected WebSocket clients. Returns the number of clients delivered to.
+    pub fn broadcast_event(&self, event: &CoreEvent) -> Result<usize, FrameError> {
+        let frame = encode_event_frame(event)?;
+        let snapshot: Vec<(u64, ClientWriter)> = {
+            let guard = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(id, w)| (*id, Arc::clone(w))).collect()
+        };
+        let mut delivered = 0usize;
+        let mut dead = Vec::new();
+        for (id, writer) in snapshot {
+            let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
+            if write_unmasked_frame(&mut stream, 0x1, frame.as_bytes()).is_ok() {
+                delivered += 1;
+            } else {
+                dead.push(id);
+            }
+        }
+        if !dead.is_empty() {
+            let mut guard = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(id, _)| !dead.contains(id));
+        }
+        Ok(delivered)
     }
 
     /// Returns the local socket address the server is bound to.
@@ -121,7 +210,7 @@ impl Drop for WsServer {
 fn handle_connection(
     mut stream: TcpStream,
     shutdown: Arc<AtomicBool>,
-    config: Arc<ServerConfig>,
+    state: Arc<ServerState>,
 ) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT))?;
@@ -135,7 +224,8 @@ fn handle_connection(
     let request_line = raw_headers.lines().next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
-    let path = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+    let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
 
     if method != "GET" {
         return write_simple_response(&mut stream, "405 Method Not Allowed", "");
@@ -160,12 +250,58 @@ fn handle_connection(
         );
         stream.write_all(response.as_bytes())?;
         stream.flush()?;
-        return run_ws_loop(&mut stream, &shutdown, config.on_message.as_deref());
+        let writer = Arc::new(Mutex::new(stream.try_clone()?));
+        let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
+        state
+            .clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((client_id, Arc::clone(&writer)));
+        let res = run_ws_loop(
+            &mut stream,
+            &writer,
+            &shutdown,
+            state.on_message.as_deref(),
+        );
+        state
+            .clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != client_id);
+        return res;
+    }
+
+    if path.starts_with("/api/v1/catalog/") {
+        if let Some(ref catalog) = state.catalog {
+            let Ok(query) = percent_decode(raw_query) else {
+                return write_simple_response(&mut stream, "400 Bad Request", "");
+            };
+            let resp = catalog.handle_catalog_get(path, &query);
+            return write_response_bytes(&mut stream, resp.status, &resp.content_type, &resp.body);
+        }
+        return write_simple_response(&mut stream, "404 Not Found", "");
+    }
+
+    if let Some(raw_id) = path.strip_prefix("/api/v1/assets/") {
+        let Some(id) = validate_asset_id(raw_id) else {
+            return write_simple_response(&mut stream, "400 Bad Request", "");
+        };
+        if let Some(ref assets) = state.assets {
+            if let Some((content_type, body)) = assets.get_asset(&id) {
+                return write_response_bytes(&mut stream, 200, &content_type, &body);
+            }
+        }
+        return write_simple_response(&mut stream, "404 Not Found", "");
     }
 
     if path == "/" || path == "/index.html" {
-        if let Some(ref html) = config.remote_html {
-            return write_response(&mut stream, "200 OK", "text/html; charset=utf-8", html);
+        if let Some(ref html) = state.remote_html {
+            return write_response_bytes(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+            );
         }
     }
 
@@ -173,31 +309,118 @@ fn handle_connection(
 }
 
 fn write_simple_response(stream: &mut TcpStream, status: &str, body: &str) -> io::Result<()> {
+    let code = status
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
     let content_type = if body.is_empty() {
         "text/plain"
     } else {
         "application/json"
     };
-    write_response(stream, status, content_type, body)
+    write_response_bytes(stream, code, content_type, body.as_bytes())
 }
 
-fn write_response(
+fn write_response_bytes(
     stream: &mut TcpStream,
-    status: &str,
+    status: u16,
     content_type: &str,
-    body: &str,
+    body: &[u8],
 ) -> io::Result<()> {
-    let response = format!(
-        "HTTP/1.1 {status}\r\n\
+    let reason = http_status_reason(status);
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\
-         \r\n\
-         {body}",
+         \r\n",
         body.len()
     );
-    stream.write_all(response.as_bytes())?;
+    stream.write_all(header.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
     stream.flush()
+}
+
+fn http_status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+fn percent_decode(input: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(());
+                }
+                let hi = hex_val(bytes[i + 1]).ok_or(())?;
+                let lo = hex_val(bytes[i + 2]).ok_or(())?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn validate_asset_id(raw_id: &str) -> Option<String> {
+    if raw_id.is_empty()
+        || raw_id.contains('/')
+        || raw_id.contains('\\')
+        || raw_id.contains('\0')
+        || raw_id.contains("..")
+    {
+        return None;
+    }
+    let lower = raw_id.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return None;
+    }
+    let decoded = percent_decode(raw_id).ok()?;
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+        || decoded.contains("..")
+    {
+        return None;
+    }
+    Some(decoded)
 }
 
 fn read_http_headers(stream: &mut TcpStream, shutdown: &AtomicBool) -> io::Result<Option<String>> {
@@ -276,29 +499,50 @@ fn read_exact_or_shutdown(
     Ok(true)
 }
 
+fn send_frame(writer: &ClientWriter, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+    write_unmasked_frame(&mut guard, opcode, payload)
+}
+
+fn is_unsupported_protocol_version(text: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    val.get("protocol")
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_u64())
+        .is_some_and(|v| v != u64::from(KERNEL_PROTOCOL_VERSION))
+}
+
 fn handle_text_message(
-    stream: &mut TcpStream,
+    writer: &ClientWriter,
     payload: &[u8],
     on_message: Option<&(dyn Fn(&str) -> Vec<String> + Send + Sync)>,
-) -> io::Result<()> {
-    let Some(handler) = on_message else {
-        return write_unmasked_frame(stream, 0x1, payload);
-    };
+) -> io::Result<bool> {
     let Ok(text) = std::str::from_utf8(payload) else {
-        let _ = write_unmasked_frame(stream, 0x8, &[]);
+        let _ = send_frame(writer, 0x8, &[]);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid UTF-8 WebSocket text frame",
         ));
     };
-    for reply in handler(text) {
-        write_unmasked_frame(stream, 0x1, reply.as_bytes())?;
+    if is_unsupported_protocol_version(text) {
+        let _ = send_frame(writer, 0x8, &[]);
+        return Ok(false);
     }
-    Ok(())
+    let Some(handler) = on_message else {
+        send_frame(writer, 0x1, payload)?;
+        return Ok(true);
+    };
+    for reply in handler(text) {
+        send_frame(writer, 0x1, reply.as_bytes())?;
+    }
+    Ok(true)
 }
 
 fn run_ws_loop(
     stream: &mut TcpStream,
+    writer: &ClientWriter,
     shutdown: &AtomicBool,
     on_message: Option<&(dyn Fn(&str) -> Vec<String> + Send + Sync)>,
 ) -> io::Result<()> {
@@ -314,7 +558,7 @@ fn run_ws_loop(
         let len_code = hdr[1] & 0x7f;
 
         if !fin && opcode >= 0x8 {
-            let _ = write_unmasked_frame(stream, 0x8, &[]);
+            let _ = send_frame(writer, 0x8, &[]);
             break;
         }
 
@@ -339,7 +583,7 @@ fn run_ws_loop(
         };
 
         if payload_len > MAX_FRAME_BYTES {
-            let _ = write_unmasked_frame(stream, 0x8, &[]);
+            let _ = send_frame(writer, 0x8, &[]);
             break;
         }
 
@@ -350,7 +594,7 @@ fn run_ws_loop(
             }
             Some(m)
         } else {
-            return write_unmasked_frame(stream, 0x8, &[]);
+            return send_frame(writer, 0x8, &[]);
         };
 
         let mut payload = vec![0u8; payload_len];
@@ -366,36 +610,40 @@ fn run_ws_loop(
         match opcode {
             0x0 => {
                 let Some(ref mut acc) = fragmented_text else {
-                    let _ = write_unmasked_frame(stream, 0x8, &[]);
+                    let _ = send_frame(writer, 0x8, &[]);
                     break;
                 };
                 if acc.len().saturating_add(payload.len()) > MAX_FRAME_BYTES {
-                    let _ = write_unmasked_frame(stream, 0x8, &[]);
+                    let _ = send_frame(writer, 0x8, &[]);
                     break;
                 }
                 acc.extend_from_slice(&payload);
                 if fin {
                     let full = fragmented_text.take().unwrap_or_default();
-                    handle_text_message(stream, &full, on_message)?;
+                    if !handle_text_message(writer, &full, on_message)? {
+                        break;
+                    }
                 }
             }
             0x1 => {
                 if fragmented_text.is_some() {
-                    let _ = write_unmasked_frame(stream, 0x8, &[]);
+                    let _ = send_frame(writer, 0x8, &[]);
                     break;
                 }
                 if fin {
-                    handle_text_message(stream, &payload, on_message)?;
+                    if !handle_text_message(writer, &payload, on_message)? {
+                        break;
+                    }
                 } else {
                     fragmented_text = Some(payload);
                 }
             }
             0x8 => {
-                let _ = write_unmasked_frame(stream, 0x8, &[]);
+                let _ = send_frame(writer, 0x8, &[]);
                 break;
             }
             0x9 => {
-                write_unmasked_frame(stream, 0xA, &payload)?;
+                send_frame(writer, 0xA, &payload)?;
             }
             _ => {}
         }
