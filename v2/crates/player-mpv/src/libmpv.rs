@@ -3,6 +3,7 @@
 //! No link-time `-lmpv` dependency is used: [`LibMpvDriver::open_default`] resolves
 //! `mpv_*` symbols at runtime via `dlopen("libmpv.so.2")` and `dlsym`.
 
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,7 @@ pub const MPV_EVENT_NONE: c_int = 0;
 /// `mpv_event_id` value for a formatted log message (`mpv_event_log_message`).
 pub const MPV_EVENT_LOG_MESSAGE: c_int = 2;
 const MPV_EVENT_SHUTDOWN: c_int = 1;
+const MPV_EVENT_START_FILE: c_int = 6;
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -119,6 +121,27 @@ pub struct MpvApi {
     pub wait_event: unsafe extern "C" fn(ctx: *mut MpvHandle, timeout: f64) -> *mut MpvEvent,
 }
 
+/// Optional `mpv_observe_property` function pointer resolved from `libmpv.so.2`.
+pub type ObservePropertyFn = unsafe extern "C" fn(
+    ctx: *mut MpvHandle,
+    reply_userdata: u64,
+    name: *const c_char,
+    format: c_int,
+) -> c_int;
+
+impl MpvApi {
+    /// Default no-op `mpv_observe_property` hook so existing `MpvApi` fakes compile untouched.
+    pub fn observe_property(
+        &self,
+        _ctx: *mut MpvHandle,
+        _reply_userdata: u64,
+        _name: *const c_char,
+        _format: c_int,
+    ) -> c_int {
+        0
+    }
+}
+
 #[cfg(unix)]
 struct DynamicLib {
     handle: *mut c_void,
@@ -180,11 +203,14 @@ unsafe fn last_dlerror() -> Option<String> {
 /// Playback driver backed by an injectable [`MpvApi`] table or runtime-loaded `libmpv.so.2`.
 pub struct LibMpvDriver {
     api: MpvApi,
+    observe_property: Option<ObservePropertyFn>,
     ctx: *mut MpvHandle,
     #[cfg(unix)]
     _lib: Option<DynamicLib>,
     redacted_logs: Vec<String>,
     active_gen: Arc<Mutex<Option<PlaybackGen>>>,
+    pending_starts: Arc<Mutex<VecDeque<PlaybackGen>>>,
+    pending_from_set_gen: Option<PlaybackGen>,
     pump_stop: Arc<AtomicBool>,
     pump_thread: Option<JoinHandle<()>>,
 }
@@ -225,13 +251,23 @@ impl LibMpvDriver {
                 wait_event: lib.load_symbol("mpv_wait_event")?,
             }
         };
-        let mut driver = Self::from_api(api)?;
+        // SAFETY: Signature matches `mpv_observe_property` in `libmpv/client.h`.
+        let observe_property = unsafe { lib.load_symbol::<ObservePropertyFn>("mpv_observe_property") }.ok();
+        let mut driver = Self::from_api_with_observe(api, observe_property)?;
         driver._lib = Some(lib);
         Ok(driver)
     }
 
     /// Constructs a driver from an injected [`MpvApi`] vtable and applies [`PI_INIT_OPTIONS`].
     pub fn from_api(api: MpvApi) -> Result<Self, MpvError> {
+        Self::from_api_with_observe(api, None)
+    }
+
+    /// Constructs a driver from an injected [`MpvApi`] vtable and an optional `mpv_observe_property` hook.
+    pub fn from_api_with_observe(
+        api: MpvApi,
+        observe_property: Option<ObservePropertyFn>,
+    ) -> Result<Self, MpvError> {
         // SAFETY: `api.create` returns an owned `mpv_handle` or null on failure.
         let ctx = unsafe { (api.create)() };
         if ctx.is_null() {
@@ -240,11 +276,14 @@ impl LibMpvDriver {
 
         let driver = Self {
             api,
+            observe_property,
             ctx,
             #[cfg(unix)]
             _lib: None,
             redacted_logs: Vec::new(),
             active_gen: Arc::new(Mutex::new(None)),
+            pending_starts: Arc::new(Mutex::new(VecDeque::new())),
+            pending_from_set_gen: None,
             pump_stop: Arc::new(AtomicBool::new(false)),
             pump_thread: None,
         };
@@ -267,6 +306,20 @@ impl LibMpvDriver {
         if init_rc < 0 {
             return Err(MpvError::Driver(format!(
                 "mpv_initialize failed with code {init_rc}"
+            )));
+        }
+
+        let time_pos = to_cstring("time-pos", "property name")?;
+        // SAFETY: `driver.ctx` is initialized and `time_pos` is NUL-terminated.
+        let obs_rc = match driver.observe_property {
+            Some(f) => unsafe { f(driver.ctx, 0, time_pos.as_ptr(), MPV_FORMAT_DOUBLE) },
+            None => driver
+                .api
+                .observe_property(driver.ctx, 0, time_pos.as_ptr(), MPV_FORMAT_DOUBLE),
+        };
+        if obs_rc < 0 {
+            return Err(MpvError::Driver(format!(
+                "mpv_observe_property(time-pos) failed with code {obs_rc}"
             )));
         }
 
@@ -319,6 +372,11 @@ impl LibMpvDriver {
     /// Sets the active playback generation used to fence events from the event pump.
     pub fn set_active_generation(&mut self, gen: PlaybackGen) {
         *self.active_gen.lock().unwrap_or_else(|e| e.into_inner()) = Some(gen);
+        self.pending_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(gen);
+        self.pending_from_set_gen = Some(gen);
     }
 
     /// Returns the currently active playback generation, if any.
@@ -335,11 +393,12 @@ impl LibMpvDriver {
         let api = self.api;
         let handle = SendMpvHandle(self.ctx);
         let active_gen = Arc::clone(&self.active_gen);
+        let pending_starts = Arc::clone(&self.pending_starts);
         let stop = Arc::clone(&self.pump_stop);
 
         let join = thread::Builder::new()
             .name("mpv-event-pump".into())
-            .spawn(move || run_event_pump(api, handle, active_gen, stop, tx))
+            .spawn(move || run_event_pump(api, handle, active_gen, pending_starts, stop, tx))
             .map_err(|e| MpvError::Driver(format!("failed to spawn mpv event pump: {e}")))?;
         self.pump_thread = Some(join);
         Ok(rx)
@@ -429,7 +488,19 @@ impl Drop for LibMpvDriver {
 
 impl MpvDriver for LibMpvDriver {
     fn load_file(&mut self, url: &str) -> Result<(), MpvError> {
-        self.send_command(&["loadfile", url, "replace"])
+        let res = self.send_command(&["loadfile", url, "replace"]);
+        if res.is_ok() {
+            let active = *self.active_gen.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(gen) = active {
+                if self.pending_from_set_gen.take() != Some(gen) {
+                    self.pending_starts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(gen);
+                }
+            }
+        }
+        res
     }
 
     fn set_paused(&mut self, paused: bool) -> Result<(), MpvError> {
@@ -468,9 +539,12 @@ fn run_event_pump(
     api: MpvApi,
     handle: SendMpvHandle,
     active_gen: Arc<Mutex<Option<PlaybackGen>>>,
+    pending_starts: Arc<Mutex<VecDeque<PlaybackGen>>>,
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<MediaEvent>,
 ) {
+    let mut current_file_gen: Option<PlaybackGen> = None;
+
     while !stop.load(Ordering::Acquire) {
         // SAFETY: `handle.0` remains live until `LibMpvDriver::drop` joins this thread.
         let ev_ptr = unsafe { (api.wait_event)(handle.0, 0.05) };
@@ -488,24 +562,48 @@ fn run_event_pump(
             break;
         }
 
-        let current_gen = *active_gen.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(gen) = current_gen else {
-            continue;
-        };
-        if event.reply_userdata == 0 {
-            if gen.0 == 0
-                || !matches!(
-                    event.event_id,
-                    MPV_EVENT_FILE_LOADED | MPV_EVENT_END_FILE | MPV_EVENT_PROPERTY_CHANGE
-                )
-            {
-                continue;
-            }
-        } else if event.reply_userdata != gen.0 {
+        if event.event_id == MPV_EVENT_START_FILE {
+            current_file_gen = if event.reply_userdata != 0 {
+                Some(PlaybackGen(event.reply_userdata))
+            } else {
+                pending_starts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front()
+            };
             continue;
         }
 
-        let Some(media_event) = translate_event(&event, gen) else {
+        let active = *active_gen.lock().unwrap_or_else(|e| e.into_inner());
+        let event_gen = if event.reply_userdata == 0 {
+            if !matches!(
+                event.event_id,
+                MPV_EVENT_FILE_LOADED | MPV_EVENT_END_FILE | MPV_EVENT_PROPERTY_CHANGE
+            ) {
+                continue;
+            }
+            let attributed = current_file_gen;
+            if event.event_id == MPV_EVENT_END_FILE {
+                current_file_gen = None;
+            }
+            let Some(gen) = attributed else {
+                continue;
+            };
+            if gen.0 == 0 || active != Some(gen) {
+                continue;
+            }
+            gen
+        } else {
+            let Some(gen) = active else {
+                continue;
+            };
+            if event.reply_userdata != gen.0 {
+                continue;
+            }
+            gen
+        };
+
+        let Some(media_event) = translate_event(&event, event_gen) else {
             continue;
         };
         if tx.send(media_event).is_err() {

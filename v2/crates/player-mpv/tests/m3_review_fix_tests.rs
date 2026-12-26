@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use player_mpv::libmpv::{
 use player_mpv::{MediaEvent, MpvDriver};
 
 const MPV_EVENT_SHUTDOWN: c_int = 1;
+const MPV_EVENT_START_FILE: c_int = 6;
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -54,6 +55,7 @@ struct MpvEventProperty {
 #[derive(Default)]
 struct ReviewFakeState {
     pending_events: VecDeque<QueuedEvent>,
+    observed_properties: Vec<(u64, String, c_int)>,
     active_event: Option<Box<ActiveEvent>>,
 }
 
@@ -123,6 +125,20 @@ unsafe extern "C" fn fake_request_log_messages(
     _ctx: *mut MpvHandle,
     _min_level: *const c_char,
 ) -> c_int {
+    0
+}
+
+unsafe extern "C" fn fake_observe_property(
+    _ctx: *mut MpvHandle,
+    reply_userdata: u64,
+    name: *const c_char,
+    format: c_int,
+) -> c_int {
+    let prop_name = unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned();
+    let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+    s.observed_properties.push((reply_userdata, prop_name, format));
     0
 }
 
@@ -240,11 +256,82 @@ fn drain_events(driver: &mut LibMpvDriver) -> Vec<MediaEvent> {
 }
 
 #[test]
-fn untagged_zero_userdata_lifecycle_events_map_to_active_gen() {
+fn stale_untagged_end_file_after_gen_switch_does_not_kill_new_gen() {
+    let _guard = lock_test_guard();
+    let mut initial = ReviewFakeState::default();
+    // Gen 1 starts, then emits stale FILE_LOADED, TimePos, and END_FILE after gen 2 is active.
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_START_FILE,
+        reply_userdata: 0,
+    });
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_FILE_LOADED,
+        reply_userdata: 0,
+    });
+    initial.pending_events.push_back(QueuedEvent::TimePos {
+        reply_userdata: 0,
+        seconds: 1.5,
+    });
+    initial.pending_events.push_back(QueuedEvent::EndFile {
+        reply_userdata: 0,
+        reason: MPV_END_FILE_REASON_EOF,
+        error: 0,
+    });
+    // Gen 2 starts and plays cleanly through FILE_LOADED -> END_FILE.
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_START_FILE,
+        reply_userdata: 0,
+    });
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_FILE_LOADED,
+        reply_userdata: 0,
+    });
+    initial.pending_events.push_back(QueuedEvent::EndFile {
+        reply_userdata: 0,
+        reason: MPV_END_FILE_REASON_EOF,
+        error: 0,
+    });
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_SHUTDOWN,
+        reply_userdata: 0,
+    });
+    reset_state(initial);
+
+    let mut driver = LibMpvDriver::from_api(fake_api()).expect("from_api should succeed");
+    driver.set_active_generation(PlaybackGen(1));
+    driver
+        .load_file("https://stream.example.invalid/old.m3u8")
+        .expect("load_file gen 1");
+    driver.set_active_generation(PlaybackGen(2));
+    driver
+        .load_file("https://stream.example.invalid/new.m3u8")
+        .expect("load_file gen 2");
+
+    let events = drain_events(&mut driver);
+    assert_eq!(
+        events,
+        vec![
+            MediaEvent::StreamReady {
+                gen: PlaybackGen(2),
+            },
+            MediaEvent::Ended {
+                gen: PlaybackGen(2),
+            },
+        ],
+        "stale gen 1 untagged END_FILE must not kill gen 2; got {events:?}"
+    );
+}
+
+#[test]
+fn untagged_start_file_loaded_end_file_emits_with_active_gen() {
     let _guard = lock_test_guard();
     let mut initial = ReviewFakeState::default();
     initial.pending_events.push_back(QueuedEvent::Simple {
         event_id: MPV_EVENT_LOG_MESSAGE,
+        reply_userdata: 0,
+    });
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_START_FILE,
         reply_userdata: 0,
     });
     initial.pending_events.push_back(QueuedEvent::Simple {
@@ -260,10 +347,21 @@ fn untagged_zero_userdata_lifecycle_events_map_to_active_gen() {
         reason: MPV_END_FILE_REASON_EOF,
         error: 0,
     });
+    // Start a second file for the same active gen to verify END_FILE clears current_file_gen
+    // and ERROR end-file also maps cleanly after a new START_FILE.
     initial.pending_events.push_back(QueuedEvent::EndFile {
         reply_userdata: 0,
         reason: MPV_END_FILE_REASON_ERROR,
         error: -13,
+    });
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_START_FILE,
+        reply_userdata: 0,
+    });
+    initial.pending_events.push_back(QueuedEvent::EndFile {
+        reply_userdata: 0,
+        reason: MPV_END_FILE_REASON_ERROR,
+        error: -22,
     });
     initial.pending_events.push_back(QueuedEvent::Simple {
         event_id: MPV_EVENT_SHUTDOWN,
@@ -271,22 +369,35 @@ fn untagged_zero_userdata_lifecycle_events_map_to_active_gen() {
     });
     reset_state(initial);
 
-    let mut driver = LibMpvDriver::from_api(fake_api()).expect("from_api should succeed");
+    let mut driver = LibMpvDriver::from_api_with_observe(fake_api(), Some(fake_observe_property))
+        .expect("from_api_with_observe should succeed");
+    {
+        let s = state().lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            s.observed_properties,
+            vec![(0, "time-pos".to_string(), MPV_FORMAT_DOUBLE)],
+            "expected init to observe time-pos"
+        );
+    }
+
     driver.set_active_generation(PlaybackGen(9));
     driver
         .load_file("https://stream.example.invalid/live.m3u8")
-        .expect("load_file");
+        .expect("load_file 1");
+    driver
+        .load_file("https://stream.example.invalid/live2.m3u8")
+        .expect("load_file 2");
 
     let events = drain_events(&mut driver);
     assert_eq!(
         events.len(),
         4,
-        "expected all four untagged lifecycle events tagged with active gen 9, got {events:?}"
+        "expected StreamReady, PositionTick, Ended, Error (orphan END_FILE dropped), got {events:?}"
     );
     assert_eq!(
         events[0],
         MediaEvent::StreamReady {
-            gen: PlaybackGen(9)
+            gen: PlaybackGen(9),
         }
     );
     assert_eq!(
@@ -299,7 +410,7 @@ fn untagged_zero_userdata_lifecycle_events_map_to_active_gen() {
     assert_eq!(
         events[2],
         MediaEvent::Ended {
-            gen: PlaybackGen(9)
+            gen: PlaybackGen(9),
         }
     );
     assert!(matches!(
@@ -307,7 +418,7 @@ fn untagged_zero_userdata_lifecycle_events_map_to_active_gen() {
         MediaEvent::Error {
             gen: PlaybackGen(9),
             message,
-        } if message.contains("-13")
+        } if message.contains("-22")
     ));
 }
 
@@ -329,7 +440,11 @@ fn stale_nonzero_userdata_is_dropped_while_zero_and_matching_deliver() {
         reason: MPV_END_FILE_REASON_EOF,
         error: 0,
     });
-    // Untagged (0) and matching (5) lifecycle events must be delivered with gen 5.
+    // Untagged (0) after START_FILE and matching (5) lifecycle events must deliver with gen 5.
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_START_FILE,
+        reply_userdata: 0,
+    });
     initial.pending_events.push_back(QueuedEvent::Simple {
         event_id: MPV_EVENT_FILE_LOADED,
         reply_userdata: 0,
@@ -360,14 +475,14 @@ fn stale_nonzero_userdata_is_dropped_while_zero_and_matching_deliver() {
         events,
         vec![
             MediaEvent::StreamReady {
-                gen: PlaybackGen(5)
+                gen: PlaybackGen(5),
             },
             MediaEvent::PositionTick {
                 gen: PlaybackGen(5),
                 position_ms: 7_500,
             },
             MediaEvent::Ended {
-                gen: PlaybackGen(5)
+                gen: PlaybackGen(5),
             },
         ]
     );
@@ -377,6 +492,10 @@ fn stale_nonzero_userdata_is_dropped_while_zero_and_matching_deliver() {
 fn zero_userdata_lifecycle_events_are_dropped_when_active_gen_is_zero() {
     let _guard = lock_test_guard();
     let mut initial = ReviewFakeState::default();
+    initial.pending_events.push_back(QueuedEvent::Simple {
+        event_id: MPV_EVENT_START_FILE,
+        reply_userdata: 0,
+    });
     initial.pending_events.push_back(QueuedEvent::Simple {
         event_id: MPV_EVENT_FILE_LOADED,
         reply_userdata: 0,
