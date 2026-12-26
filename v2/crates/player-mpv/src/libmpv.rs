@@ -5,8 +5,14 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use crate::{redact_mpv_log_line, MpvDriver, MpvError, DEFAULT_VOLUME};
+use contracts::common::PlaybackGen;
+
+use crate::{redact_mpv_log_line, MediaEvent, MpvDriver, MpvError, DEFAULT_VOLUME};
 
 /// Shared-library soname loaded at runtime on Linux/Pi targets.
 pub const LIBMPV_SONAME: &str = "libmpv.so.2";
@@ -16,6 +22,36 @@ pub const MPV_EVENT_NONE: c_int = 0;
 
 /// `mpv_event_id` value for a formatted log message (`mpv_event_log_message`).
 pub const MPV_EVENT_LOG_MESSAGE: c_int = 2;
+const MPV_EVENT_SHUTDOWN: c_int = 1;
+const MPV_EVENT_END_FILE: c_int = 7;
+const MPV_EVENT_FILE_LOADED: c_int = 8;
+const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
+const MPV_END_FILE_REASON_EOF: c_int = 0;
+const MPV_END_FILE_REASON_ERROR: c_int = 4;
+const MPV_FORMAT_DOUBLE: c_int = 5;
+
+#[repr(C)]
+struct MpvEventEndFile {
+    reason: c_int,
+    error: c_int,
+    playlist_entry_id: i64,
+    playlist_insert_id: i64,
+    playlist_insert_num_entries: c_int,
+}
+
+#[repr(C)]
+struct MpvEventProperty {
+    name: *const c_char,
+    format: c_int,
+    data: *mut c_void,
+}
+
+#[derive(Clone, Copy)]
+struct SendMpvHandle(*mut MpvHandle);
+
+// SAFETY: `libmpv` permits calling `mpv_wait_event` on a dedicated event-pump thread while
+// commands/properties are issued on the owner thread; shutdown joins the pump before destroy.
+unsafe impl Send for SendMpvHandle {}
 
 /// Minimum log level requested from `libmpv` so stream/auth lines are observed and redacted.
 pub const MPV_LOG_LEVEL_INFO: &str = "info";
@@ -148,6 +184,9 @@ pub struct LibMpvDriver {
     #[cfg(unix)]
     _lib: Option<DynamicLib>,
     redacted_logs: Vec<String>,
+    active_gen: Arc<Mutex<Option<PlaybackGen>>>,
+    pump_stop: Arc<AtomicBool>,
+    pump_thread: Option<JoinHandle<()>>,
 }
 
 // SAFETY: `MpvHandle` is only accessed through `&mut self` methods on `LibMpvDriver`.
@@ -205,6 +244,9 @@ impl LibMpvDriver {
             #[cfg(unix)]
             _lib: None,
             redacted_logs: Vec::new(),
+            active_gen: Arc::new(Mutex::new(None)),
+            pump_stop: Arc::new(AtomicBool::new(false)),
+            pump_thread: None,
         };
 
         for &(name, value) in PI_INIT_OPTIONS {
@@ -274,6 +316,58 @@ impl LibMpvDriver {
         &self.redacted_logs
     }
 
+    /// Sets the active playback generation used to fence events from the event pump.
+    pub fn set_active_generation(&mut self, gen: PlaybackGen) {
+        *self.active_gen.lock().unwrap_or_else(|e| e.into_inner()) = Some(gen);
+    }
+
+    /// Returns the currently active playback generation, if any.
+    pub fn active_generation(&self) -> Option<PlaybackGen> {
+        *self.active_gen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Spawns a dedicated event-pump thread forwarding only events matching the active generation.
+    pub fn spawn_event_pump(&mut self) -> Result<mpsc::Receiver<MediaEvent>, MpvError> {
+        self.shutdown_event_pump();
+        self.pump_stop.store(false, Ordering::Release);
+
+        let (tx, rx) = mpsc::channel();
+        let api = self.api;
+        let handle = SendMpvHandle(self.ctx);
+        let active_gen = Arc::clone(&self.active_gen);
+        let stop = Arc::clone(&self.pump_stop);
+
+        let join = thread::Builder::new()
+            .name("mpv-event-pump".into())
+            .spawn(move || run_event_pump(api, handle, active_gen, stop, tx))
+            .map_err(|e| MpvError::Driver(format!("failed to spawn mpv event pump: {e}")))?;
+        self.pump_thread = Some(join);
+        Ok(rx)
+    }
+
+    /// Signals the event-pump thread to stop and joins it if running.
+    pub fn shutdown_event_pump(&mut self) {
+        self.pump_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.pump_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Issues `stop` without blocking on teardown and immediately clears the active generation.
+    pub fn stop_nonblocking(&mut self) -> Result<(), MpvError> {
+        let res = self.send_command(&["stop"]);
+        *self.active_gen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        res
+    }
+
+    /// Updates the live `audio-device` property without stopping active playback.
+    pub fn set_audio_device(&mut self, device: &str) -> Result<(), MpvError> {
+        if device.trim().is_empty() {
+            return Err(MpvError::InvalidInput("audio device must not be empty"));
+        }
+        self.set_property_string("audio-device", device)
+    }
+
     fn set_option_string(&self, name: &str, value: &str) -> Result<(), MpvError> {
         let c_name = to_cstring(name, "option name")?;
         let c_val = to_cstring(value, "option value")?;
@@ -322,6 +416,7 @@ impl LibMpvDriver {
 
 impl Drop for LibMpvDriver {
     fn drop(&mut self) {
+        self.shutdown_event_pump();
         if !self.ctx.is_null() {
             // SAFETY: `self.ctx` is owned by `self` and destroyed exactly once before `_lib` drops.
             unsafe {
@@ -367,4 +462,85 @@ impl MpvDriver for LibMpvDriver {
 fn to_cstring(value: &str, label: &str) -> Result<CString, MpvError> {
     CString::new(value)
         .map_err(|_| MpvError::Driver(format!("{label} contains interior NUL byte")))
+}
+
+fn run_event_pump(
+    api: MpvApi,
+    handle: SendMpvHandle,
+    active_gen: Arc<Mutex<Option<PlaybackGen>>>,
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<MediaEvent>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        // SAFETY: `handle.0` remains live until `LibMpvDriver::drop` joins this thread.
+        let ev_ptr = unsafe { (api.wait_event)(handle.0, 0.05) };
+        if ev_ptr.is_null() {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        // SAFETY: `ev_ptr` is owned by `libmpv` until the next `wait_event` call.
+        let event = unsafe { *ev_ptr };
+        if event.event_id == MPV_EVENT_NONE {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        if event.event_id == MPV_EVENT_SHUTDOWN {
+            break;
+        }
+
+        let current_gen = *active_gen.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gen) = current_gen else {
+            continue;
+        };
+        if event.reply_userdata != gen.0 {
+            continue;
+        }
+
+        let Some(media_event) = translate_event(&event, gen) else {
+            continue;
+        };
+        if tx.send(media_event).is_err() {
+            break;
+        }
+    }
+}
+
+fn translate_event(event: &MpvEvent, gen: PlaybackGen) -> Option<MediaEvent> {
+    match event.event_id {
+        MPV_EVENT_FILE_LOADED => Some(MediaEvent::StreamReady { gen }),
+        MPV_EVENT_PROPERTY_CHANGE if !event.data.is_null() => {
+            // SAFETY: For `MPV_EVENT_PROPERTY_CHANGE`, `data` points to `MpvEventProperty`.
+            let prop = unsafe { &*(event.data.cast::<MpvEventProperty>()) };
+            if prop.name.is_null() || prop.data.is_null() || prop.format != MPV_FORMAT_DOUBLE {
+                return None;
+            }
+            // SAFETY: `prop.name` is a NUL-terminated string valid for this event.
+            let name = unsafe { CStr::from_ptr(prop.name) };
+            if name.to_bytes() != b"time-pos" {
+                return None;
+            }
+            // SAFETY: `prop.format == MPV_FORMAT_DOUBLE` guarantees `prop.data` points to `f64`.
+            let secs = unsafe { *(prop.data.cast::<f64>()) };
+            if !secs.is_finite() || secs < 0.0 {
+                return None;
+            }
+            Some(MediaEvent::PositionTick {
+                gen,
+                position_ms: (secs * 1000.0).round() as u64,
+            })
+        }
+        MPV_EVENT_END_FILE if !event.data.is_null() => {
+            // SAFETY: For `MPV_EVENT_END_FILE`, `data` points to `MpvEventEndFile`.
+            let end = unsafe { &*(event.data.cast::<MpvEventEndFile>()) };
+            match end.reason {
+                MPV_END_FILE_REASON_EOF => Some(MediaEvent::Ended { gen }),
+                MPV_END_FILE_REASON_ERROR => Some(MediaEvent::Error {
+                    gen,
+                    message: format!("mpv end-file error (code {})", end.error),
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }

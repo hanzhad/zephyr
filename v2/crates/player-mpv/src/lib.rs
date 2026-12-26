@@ -7,10 +7,21 @@ use std::fmt;
 pub mod linux;
 
 pub mod libmpv;
+pub mod render;
 
 #[cfg(target_os = "linux")]
 pub use linux::LinuxMpvDriver;
+pub use contracts::common::PlaybackGen;
 pub use contracts::provider::DrmScheme;
+
+/// Typed lifecycle and progress events emitted by the `libmpv` async event pump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaEvent {
+    StreamReady { gen: PlaybackGen },
+    PositionTick { gen: PlaybackGen, position_ms: u64 },
+    Ended { gen: PlaybackGen },
+    Error { gen: PlaybackGen, message: String },
+}
 pub use libmpv::{LibMpvDriver, MpvApi};
 
 /// Strips URL query strings and redacts common secret parameters and auth headers
