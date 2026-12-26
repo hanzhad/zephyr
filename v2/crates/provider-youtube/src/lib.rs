@@ -1,10 +1,14 @@
 //! YouTube InnerTube media provider over injected `HttpTransport`.
 
+use std::sync::Arc;
+
+use contracts::common::{AssetId, AssetVariant};
+use contracts::data::AssetManifestSink;
 use contracts::provider::{
     DrmScheme, EpgEntry, MediaItem, MediaKind, MediaProvider, ProviderCapabilities, ProviderError,
     ProviderId, ResolvedStream,
 };
-use http_port::{HttpError, HttpMethod, HttpRequest, HttpResponse, HttpTransport};
+use http_port::{HostPolicy, HttpError, HttpMethod, HttpRequest, HttpResponse, HttpTransport};
 use serde_json::{json, Value};
 
 const PROVIDER_KEY: &str = "youtube";
@@ -17,6 +21,7 @@ const ALLOWED_ASSET_HOSTS: &[&str] = &["www.youtube.com", "i.ytimg.com", "*.goog
 pub struct YouTubeProvider<H> {
     http: H,
     id: ProviderId,
+    manifest_sink: Option<Arc<dyn AssetManifestSink>>,
 }
 
 impl<H: HttpTransport> YouTubeProvider<H> {
@@ -25,7 +30,14 @@ impl<H: HttpTransport> YouTubeProvider<H> {
         Self {
             http,
             id: ProviderId(PROVIDER_KEY.to_string()),
+            manifest_sink: None,
         }
+    }
+
+    /// Configures an [`AssetManifestSink`] for registering allowlisted poster thumbnails.
+    pub fn with_manifest_sink(mut self, sink: Arc<dyn AssetManifestSink>) -> Self {
+        self.manifest_sink = Some(sink);
+        self
     }
 
     fn post_json(&self, url: &str, body: Value, resource: &str) -> Result<Value, ProviderError> {
@@ -70,6 +82,7 @@ impl<H: HttpTransport> YouTubeProvider<H> {
             return Vec::new();
         };
 
+        let host_policy = HostPolicy::from_allowed_hosts(ALLOWED_ASSET_HOSTS.iter().copied());
         let mut items = Vec::new();
         for section in sections {
             let Some(entries) = section
@@ -80,7 +93,7 @@ impl<H: HttpTransport> YouTubeProvider<H> {
             };
             for entry in entries {
                 if let Some(renderer) = entry.get("videoRenderer") {
-                    if let Some(item) = self.map_video_renderer(renderer) {
+                    if let Some(item) = self.map_video_renderer(renderer, &host_policy) {
                         items.push(item);
                     }
                 }
@@ -89,7 +102,11 @@ impl<H: HttpTransport> YouTubeProvider<H> {
         items
     }
 
-    fn map_video_renderer(&self, renderer: &Value) -> Option<MediaItem> {
+    fn map_video_renderer(
+        &self,
+        renderer: &Value,
+        host_policy: &HostPolicy,
+    ) -> Option<MediaItem> {
         let video_id = renderer
             .get("videoId")
             .and_then(Value::as_str)
@@ -112,6 +129,8 @@ impl<H: HttpTransport> YouTubeProvider<H> {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
+        let poster_asset = self.register_thumbnail(video_id, renderer, host_policy);
+
         Some(MediaItem {
             id: video_id.to_string(),
             provider: self.id.clone(),
@@ -122,10 +141,29 @@ impl<H: HttpTransport> YouTubeProvider<H> {
             },
             title,
             category,
-            poster_asset: None,
+            poster_asset,
             duration_sec,
             drm_scheme: DrmScheme::None,
         })
+    }
+
+    fn register_thumbnail(
+        &self,
+        video_id: &str,
+        renderer: &Value,
+        host_policy: &HostPolicy,
+    ) -> Option<AssetId> {
+        let sink = self.manifest_sink.as_ref()?;
+        let url = renderer
+            .pointer("/thumbnail/thumbnails")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(|thumb| thumb.get("url").and_then(Value::as_str))
+            .map(str::trim)
+            .find(|u| !u.is_empty() && host_policy.allows_url(u))?;
+        let asset_id = AssetId(format!("{}:{video_id}:poster", self.id.0));
+        sink.register_url(&asset_id, AssetVariant::Poster, url);
+        Some(asset_id)
     }
 
     fn parse_player_stream(&self, media_id: &str, root: &Value) -> Result<ResolvedStream, ProviderError> {
@@ -154,6 +192,18 @@ impl<H: HttpTransport> YouTubeProvider<H> {
                 resource: media_id.to_string(),
             })?;
 
+        let formats = streaming
+            .get("formats")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        if has_widevine_drm(streaming) || formats.iter().any(has_widevine_drm) {
+            return Err(ProviderError::DrmUnsupported {
+                scheme: DrmScheme::Widevine,
+            });
+        }
+
         if let Some(hls_url) = streaming
             .get("hlsManifestUrl")
             .and_then(Value::as_str)
@@ -164,7 +214,7 @@ impl<H: HttpTransport> YouTubeProvider<H> {
                 media_id: media_id.to_string(),
                 uri: hls_url.to_string(),
                 drm_scheme: DrmScheme::None,
-                expires_at_epoch_sec: None,
+                expires_at_epoch_sec: parse_expire_epoch_sec(hls_url),
                 is_live: true,
             });
         }
@@ -174,21 +224,17 @@ impl<H: HttpTransport> YouTubeProvider<H> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let formats = streaming
-            .get("formats")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-
         let uri = select_vod_url(formats).ok_or_else(|| ProviderError::NotFound {
             resource: media_id.to_string(),
         })?;
+
+        let expires_at_epoch_sec = parse_expire_epoch_sec(&uri);
 
         Ok(ResolvedStream {
             media_id: media_id.to_string(),
             uri,
             drm_scheme: DrmScheme::None,
-            expires_at_epoch_sec: None,
+            expires_at_epoch_sec,
             is_live,
         })
     }
@@ -360,4 +406,27 @@ fn select_vod_url(formats: &[Value]) -> Option<String> {
     }
 
     best.map(|(_, _, _, url)| url.to_string())
+}
+
+fn has_widevine_drm(value: &Value) -> bool {
+    value
+        .get("drmFamilies")
+        .and_then(Value::as_array)
+        .is_some_and(|families| {
+            families
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|family| family.trim().eq_ignore_ascii_case("WIDEVINE"))
+        })
+}
+
+fn parse_expire_epoch_sec(url: &str) -> Option<u64> {
+    let (_, rest) = url.split_once('?')?;
+    let query = rest.split('#').next().unwrap_or(rest);
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == "expire")
+            .then(|| value.trim().parse::<u64>().ok())
+            .flatten()
+    })
 }
