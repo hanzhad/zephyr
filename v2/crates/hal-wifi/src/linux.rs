@@ -1,24 +1,57 @@
 //! Pure-`std` Linux sysfs implementation of [`WifiStatusPort`].
 
+use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use crate::{parse_operstate, NetworkStatus, WifiStatusPort};
+use crate::{parse_operstate, parse_proc_net_wireless, NetworkStatus, WifiProbe, WifiStatusPort};
 
 const DEFAULT_SYSFS_NET_ROOT: &str = "/sys/class/net";
+const PROC_NET_WIRELESS: &str = "/proc/net/wireless";
 const PREFERRED_INTERFACES: [&str; 2] = ["wlan0", "eth0"];
 
+struct DefaultWifiProbe;
+
+impl WifiProbe for DefaultWifiProbe {
+    fn ssid(&self, _iface: &str) -> Option<String> {
+        None
+    }
+
+    fn signal_dbm(&self, iface: &str) -> Option<i32> {
+        let content = fs::read_to_string(PROC_NET_WIRELESS).ok()?;
+        parse_proc_net_wireless(&content, iface)
+    }
+}
+
 /// Read-only Linux sysfs network status reader.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LinuxWifiStatus {
     sysfs_root: PathBuf,
+    probe: Arc<dyn WifiProbe>,
+}
+
+impl fmt::Debug for LinuxWifiStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinuxWifiStatus")
+            .field("sysfs_root", &self.sysfs_root)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LinuxWifiStatus {
-    /// Creates a new reader inspecting network interfaces under `sysfs_root`.
+    /// Creates a new reader inspecting network interfaces under `sysfs_root`
+    /// using the default Linux `/proc/net/wireless` probe.
     pub fn new(sysfs_root: impl Into<PathBuf>) -> Self {
+        Self::with_probe(sysfs_root, DefaultWifiProbe)
+    }
+
+    /// Creates a new reader inspecting network interfaces under `sysfs_root`
+    /// using a custom [`WifiProbe`] for wireless metadata enrichment.
+    pub fn with_probe(sysfs_root: impl Into<PathBuf>, probe: impl WifiProbe + 'static) -> Self {
         Self {
             sysfs_root: sysfs_root.into(),
+            probe: Arc::new(probe),
         }
     }
 
@@ -34,11 +67,23 @@ impl LinuxWifiStatus {
             .unwrap_or(false)
     }
 
-    fn connected_status(interface: String) -> NetworkStatus {
+    fn is_wireless(&self, iface: &str) -> bool {
+        self.sysfs_root.join(iface).join("wireless").exists()
+    }
+
+    fn connected_status(&self, interface: String) -> NetworkStatus {
+        let (ssid, signal_dbm) = if self.is_wireless(&interface) {
+            (
+                self.probe.ssid(&interface),
+                self.probe.signal_dbm(&interface),
+            )
+        } else {
+            (None, None)
+        };
         NetworkStatus::Connected {
             interface,
-            ssid: None,
-            signal_dbm: None,
+            ssid,
+            signal_dbm,
         }
     }
 }
@@ -47,7 +92,7 @@ impl WifiStatusPort for LinuxWifiStatus {
     fn status(&self) -> NetworkStatus {
         for iface in PREFERRED_INTERFACES {
             if self.is_interface_up(iface) {
-                return Self::connected_status(iface.to_string());
+                return self.connected_status(iface.to_string());
             }
         }
 
@@ -64,7 +109,7 @@ impl WifiStatusPort for LinuxWifiStatus {
 
         for iface in other_ifaces {
             if self.is_interface_up(&iface) {
-                return Self::connected_status(iface);
+                return self.connected_status(iface);
             }
         }
 
