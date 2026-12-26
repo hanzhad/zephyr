@@ -1,37 +1,50 @@
 ﻿//! Deterministic TV screen host over `ui-scene-ir`.
 //!
 //! Builds canonical `SceneNode` trees and lowers them via
-//! `ui_scene_ir::lower_to_frame` into `contracts::display::UiFrame` streams
-//! using only the 6 canonical `DrawOp` variants.
+//! `ui_scene_ir::lower_to_frame` / `lower_to_frame_with_atlas` into
+//! `contracts::display::UiFrame` streams using only the 6 canonical `DrawOp` variants.
 
+use std::collections::{HashMap, HashSet};
+
+use bytes::Bytes;
 use contracts::common::{AssetId, AssetVariant, RectU32};
-use contracts::display::{ColorRgba, TextureKey, UiFrame, UvRect, ViewportSpec};
-use ui_scene_ir::{lower_to_frame, SceneNode};
+use contracts::data::{AssetPixelReadPort, DecodedRgba};
+use contracts::display::{
+    ColorRgba, DisplaySurfacePort, SurfaceError, TextureFormat, TextureKey, UiFrame, UvRect,
+    ViewportSpec,
+};
+use ui_scene_ir::{lower_to_frame, lower_to_frame_with_atlas, FontAtlas, SceneNode};
 
 const FULL_UV: UvRect = UvRect { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 };
+const MAX_RESET_RETRIES: usize = 3;
 
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> ColorRgba {
     ColorRgba { r, g, b, a }
 }
 
-const BG_DARK: ColorRgba = rgba(12, 16, 24, 255);
-const BG_ELEVATED: ColorRgba = rgba(22, 28, 40, 255);
-const BG_RAIL: ColorRgba = rgba(16, 20, 30, 255);
-const BG_CARD: ColorRgba = rgba(30, 38, 54, 255);
-const ACCENT: ColorRgba = rgba(86, 156, 255, 255);
+const BG_DARK: ColorRgba = rgba(11, 15, 23, 255); // #0B0F17
+const BG_ELEVATED: ColorRgba = rgba(21, 28, 40, 255); // #151C28
+const BG_RAIL: ColorRgba = rgba(15, 20, 30, 255);
+const BG_CARD: ColorRgba = rgba(28, 35, 49, 255);
+const PLACEHOLDER_DARK: ColorRgba = rgba(21, 28, 40, 255);
+const ACCENT: ColorRgba = rgba(56, 189, 248, 255); // #38BDF8
 const SCRIM_CLEAR: ColorRgba = rgba(0, 0, 0, 0);
-const SCRIM_DARK: ColorRgba = rgba(8, 10, 14, 210);
+const SCRIM_DARK: ColorRgba = rgba(11, 15, 23, 220);
 const SHADOW: ColorRgba = rgba(0, 0, 0, 120);
-const WHITE: ColorRgba = rgba(255, 255, 255, 255);
-const TEXT_MUTED: ColorRgba = rgba(190, 200, 216, 255);
+const WHITE: ColorRgba = rgba(242, 245, 250, 255);
+const TEXT_MUTED: ColorRgba = rgba(180, 189, 208, 255);
 
 /// Canonical TV screens hosted by [`TvScreenHost`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TvScreen {
     Home,
+    Channels,
+    Movies,
+    Detail,
+    Settings,
+    PlayerOsd,
     Catalog,
     Search,
-    Settings,
     Player,
 }
 
@@ -39,12 +52,18 @@ pub enum TvScreen {
 /// `contracts::display::UiFrame`s for each TV screen.
 pub struct TvScreenHost {
     viewport: ViewportSpec,
+    font_atlas: Option<FontAtlas>,
 }
 
 impl TvScreenHost {
     /// Creates a new TV screen host bound to `viewport`.
     pub fn new(viewport: ViewportSpec) -> Self {
-        Self { viewport }
+        Self { viewport, font_atlas: None }
+    }
+
+    /// Creates a new TV screen host with a `DejaVuSans` `Alpha8` [`FontAtlas`].
+    pub fn with_font_atlas(viewport: ViewportSpec, atlas: FontAtlas) -> Self {
+        Self { viewport, font_atlas: Some(atlas) }
     }
 
     /// Returns the host viewport specification.
@@ -57,14 +76,16 @@ impl TvScreenHost {
         if self.viewport.width == 0 || self.viewport.height == 0 {
             return SceneNode::Group { children: Vec::new() };
         }
-        let w = self.viewport.width;
-        let h = self.viewport.height;
+        let (w, h) = (self.viewport.width, self.viewport.height);
         match screen {
-            TvScreen::Home => build_home_scene(w, h),
-            TvScreen::Catalog => build_catalog_scene(w, h),
-            TvScreen::Search => build_search_scene(w, h),
+            TvScreen::Home => build_grid_scene(w, h, "Home", "home", 4, 1, 4),
+            TvScreen::Channels => build_channels_scene(w, h),
+            TvScreen::Movies => build_grid_scene(w, h, "Movies", "movie", 5, 2, 3),
+            TvScreen::Detail => build_detail_scene(w, h),
             TvScreen::Settings => build_settings_scene(w, h),
-            TvScreen::Player => build_player_scene(w, h),
+            TvScreen::PlayerOsd | TvScreen::Player => build_player_osd_scene(w, h, screen == TvScreen::PlayerOsd),
+            TvScreen::Catalog => build_grid_scene(w, h, "Catalog", "catalog", 4, 2, 4),
+            TvScreen::Search => build_search_scene(w, h),
         }
     }
 
@@ -72,6 +93,138 @@ impl TvScreenHost {
     pub fn build_frame(&self, screen: TvScreen, frame_id: u64) -> UiFrame {
         let scene = self.build_scene(screen);
         lower_to_frame(&scene, frame_id, self.viewport)
+    }
+
+    /// Resolves non-blocking `Rgba8` posters, lowers `Alpha8` glyph quads via
+    /// [`FontAtlas`], uploads textures, and submits the frame with `ContextReset` recovery.
+    pub fn render_screen(
+        &mut self,
+        screen: TvScreen,
+        frame_id: u64,
+        pixels: &dyn AssetPixelReadPort,
+        surface: &dyn DisplaySurfacePort,
+    ) -> Result<UiFrame, SurfaceError> {
+        let mut epoch = self.viewport.surface_epoch;
+        for _ in 0..MAX_RESET_RETRIES {
+            let scene = self.build_scene(screen);
+            let mut seen = HashSet::new();
+            let mut keys = Vec::new();
+            collect_asset_keys(&scene, &mut seen, &mut keys);
+
+            let mut available: HashMap<(AssetId, AssetVariant), DecodedRgba> = HashMap::new();
+            for (id, variant) in keys {
+                if let Ok(Some(decoded)) = pixels.read_decoded_rgba(&id, variant) {
+                    available.insert((id, variant), decoded);
+                }
+            }
+            let resolved = resolve_missing_assets(scene, &available);
+            let vp = ViewportSpec { width: self.viewport.width, height: self.viewport.height, surface_epoch: epoch };
+            let frame = match self.font_atlas.as_mut() {
+                Some(atlas) => lower_to_frame_with_atlas(&resolved, frame_id, vp, atlas),
+                None => lower_to_frame(&resolved, frame_id, vp),
+            };
+
+            if let Some(next_epoch) = upload_all_textures(surface, epoch, self.font_atlas.as_ref(), &available)? {
+                epoch = next_epoch;
+                self.viewport.surface_epoch = epoch;
+                continue;
+            }
+            match surface.submit_ui_frame(frame.clone()) {
+                Ok(()) => {
+                    self.viewport.surface_epoch = epoch;
+                    return Ok(frame);
+                }
+                Err(SurfaceError::ContextReset { new_epoch }) => {
+                    epoch = new_epoch;
+                    self.viewport.surface_epoch = epoch;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(SurfaceError::ContextReset { new_epoch: epoch })
+    }
+}
+
+fn upload_all_textures(
+    surface: &dyn DisplaySurfacePort,
+    epoch: u64,
+    atlas: Option<&FontAtlas>,
+    assets: &HashMap<(AssetId, AssetVariant), DecodedRgba>,
+) -> Result<Option<u64>, SurfaceError> {
+    if let Some(atlas) = atlas {
+        for page in atlas.pages() {
+            match surface.upload_texture(
+                epoch,
+                TextureKey::GlyphAtlas(page.index),
+                page.width,
+                page.height,
+                TextureFormat::Alpha8,
+                Bytes::from(page.pixels.clone()),
+            ) {
+                Ok(()) => {}
+                Err(SurfaceError::ContextReset { new_epoch }) => return Ok(Some(new_epoch)),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    for ((id, variant), decoded) in assets {
+        match surface.upload_texture(
+            epoch,
+            TextureKey::Asset { id: id.clone(), variant: *variant },
+            decoded.width,
+            decoded.height,
+            TextureFormat::Rgba8,
+            decoded.pixels.clone(),
+        ) {
+            Ok(()) => {}
+            Err(SurfaceError::ContextReset { new_epoch }) => return Ok(Some(new_epoch)),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
+fn collect_asset_keys(
+    node: &SceneNode,
+    seen: &mut HashSet<(AssetId, AssetVariant)>,
+    out: &mut Vec<(AssetId, AssetVariant)>,
+) {
+    match node {
+        SceneNode::TexturedQuad { key: TextureKey::Asset { id, variant }, .. } => {
+            let entry = (id.clone(), *variant);
+            if seen.insert(entry.clone()) {
+                out.push(entry);
+            }
+        }
+        SceneNode::Group { children } | SceneNode::Clip { children, .. } => {
+            for child in children {
+                collect_asset_keys(child, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_missing_assets(
+    node: SceneNode,
+    available: &HashMap<(AssetId, AssetVariant), DecodedRgba>,
+) -> SceneNode {
+    match node {
+        SceneNode::TexturedQuad { key: TextureKey::Asset { ref id, variant }, dst, .. } => {
+            if available.contains_key(&(id.clone(), variant)) {
+                node
+            } else {
+                SceneNode::Rect { dst, color: PLACEHOLDER_DARK, radius: 8.0 }
+            }
+        }
+        SceneNode::Group { children } => SceneNode::Group {
+            children: children.into_iter().map(|c| resolve_missing_assets(c, available)).collect(),
+        },
+        SceneNode::Clip { rect, children } => SceneNode::Clip {
+            rect,
+            children: children.into_iter().map(|c| resolve_missing_assets(c, available)).collect(),
+        },
+        other => other,
     }
 }
 
@@ -99,6 +252,10 @@ fn shadow(dst: RectU32, spread: f32, radius: f32) -> SceneNode {
     SceneNode::ShadowQuad { dst, color: SHADOW, spread, radius }
 }
 
+fn text_node(text: &str, x: u32, y: u32, font_size: f32, color: ColorRgba) -> SceneNode {
+    SceneNode::Text { text: text.to_string(), x, y, font_size, color }
+}
+
 fn asset_quad(id: &str, variant: AssetVariant, dst: RectU32) -> SceneNode {
     SceneNode::TexturedQuad {
         key: TextureKey::Asset { id: AssetId(id.to_string()), variant },
@@ -108,160 +265,120 @@ fn asset_quad(id: &str, variant: AssetVariant, dst: RectU32) -> SceneNode {
     }
 }
 
-fn glyph_quad(atlas_page: u32, dst: RectU32, tint: ColorRgba) -> SceneNode {
-    SceneNode::TexturedQuad {
-        key: TextureKey::GlyphAtlas(atlas_page),
-        src_uv: FULL_UV,
-        dst,
-        tint,
-    }
-}
-
-fn build_home_scene(w: u32, h: u32) -> SceneNode {
+fn build_grid_scene(w: u32, h: u32, title: &str, prefix: &str, cols: u32, rows: u32, hero_num: u32) -> SceneNode {
     let pad_x = w / 24;
     let nav_h = (h / 12).max(1);
     let hero_y = nav_h + h / 32;
-    let hero_w = w.saturating_sub(pad_x * 2);
-    let hero_h = (h * 4 / 10).max(1);
-    let shelf_y = hero_y + hero_h + h / 24;
+    let hero_w = w.saturating_sub(pad_x * 2).max(1);
+    let hero_h = (h * hero_num / 10).max(1);
+    let shelf_y = (hero_y + hero_h + h / 24).min(h.saturating_sub(2));
     let shelf_h = h.saturating_sub(shelf_y + h / 24).max(1);
     let shelf_rect = clamped_rect(pad_x, shelf_y, hero_w, shelf_h, w, h);
 
-    let card_gap = (w / 64).max(1);
-    let card_count = 4u32;
-    let card_w = (shelf_rect.width.saturating_sub(card_gap * (card_count - 1)) / card_count).max(1);
-    let card_h = (shelf_rect.height * 4 / 5).max(1);
-
-    let mut shelf_children = Vec::with_capacity(card_count as usize * 3);
-    for idx in 0..card_count {
-        let card = clamped_rect(shelf_rect.x + idx * (card_w + card_gap), shelf_rect.y, card_w, card_h, w, h);
-        let label = clamped_rect(
-            card.x + 8,
-            card.y + card.height + 4,
-            card.width.saturating_sub(16),
-            shelf_rect.height.saturating_sub(card.height + 8),
-            w,
-            h,
-        );
-        shelf_children.push(shadow(card, 6.0, 10.0));
-        shelf_children.push(asset_quad(&format!("home-shelf-{idx}"), AssetVariant::Poster, card));
-        shelf_children.push(glyph_quad(0, label, TEXT_MUTED));
+    let gap = (w / 64).max(1);
+    let cw = (shelf_rect.width.saturating_sub(gap * (cols - 1)) / cols).max(1);
+    let ch = (shelf_rect.height.saturating_sub(gap * rows.saturating_sub(1)) / rows).max(1);
+    let mut children = vec![
+        gradient(rect(0, 0, w, h), BG_DARK, BG_ELEVATED),
+        solid(clamped_rect(0, 0, w, nav_h, w, h), BG_RAIL, 0.0),
+        text_node(title, pad_x, nav_h / 2 + 8, 28.0, WHITE),
+        shadow(clamped_rect(pad_x, hero_y, hero_w, hero_h, w, h), 8.0, 12.0),
+        asset_quad(&format!("{prefix}-hero"), AssetVariant::Backdrop, clamped_rect(pad_x, hero_y, hero_w, hero_h, w, h)),
+    ];
+    let mut shelf = Vec::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            let cx = shelf_rect.x + c * (cw + gap);
+            let cy = shelf_rect.y + r * (ch + gap);
+            let card = clamped_rect(cx, cy, cw, ch, w, h);
+            let poster = clamped_rect(card.x + 4, card.y + 4, card.width.saturating_sub(8), card.height * 3 / 4, w, h);
+            shelf.push(solid(card, BG_CARD, 8.0));
+            shelf.push(asset_quad(&format!("{prefix}-{r}-{c}"), AssetVariant::Poster, poster));
+            shelf.push(text_node(&format!("{title} {c}"), card.x + 12, card.y + card.height.saturating_sub(14), 18.0, TEXT_MUTED));
+        }
     }
+    children.push(SceneNode::Clip { rect: shelf_rect, children: shelf });
+    SceneNode::Group { children }
+}
 
-    let hero = clamped_rect(pad_x, hero_y, hero_w, hero_h, w, h);
+fn build_channels_scene(w: u32, h: u32) -> SceneNode {
+    let pad_x = w / 24;
+    let nav_h = (h / 12).max(1);
+    let row_h = (h / 8).max(1);
+    let mut children = vec![
+        gradient(rect(0, 0, w, h), BG_DARK, BG_ELEVATED),
+        solid(clamped_rect(0, 0, w, nav_h, w, h), BG_RAIL, 0.0),
+        text_node("Channels", pad_x, nav_h / 2 + 8, 28.0, WHITE),
+    ];
+    let list_y = nav_h + h / 24;
+    let list_rect = clamped_rect(pad_x, list_y, w.saturating_sub(pad_x * 2), h.saturating_sub(list_y + h / 24), w, h);
+    let mut rows = Vec::new();
+    for idx in 0..4u32 {
+        let ry = list_rect.y + idx * (row_h + h / 36);
+        if ry >= h {
+            break;
+        }
+        let row = clamped_rect(list_rect.x, ry, list_rect.width, row_h, w, h);
+        rows.push(solid(row, if idx == 0 { BG_ELEVATED } else { BG_CARD }, 10.0));
+        rows.push(asset_quad(&format!("ch-{idx}"), AssetVariant::Logo, clamped_rect(row.x + 16, row.y + 12, row.height.saturating_sub(24), row.height.saturating_sub(24), w, h)));
+        rows.push(text_node(&format!("Channel {}", idx + 1), row.x + row.height + 24, row.y + row.height / 2 + 6, 22.0, WHITE));
+    }
+    children.push(SceneNode::Clip { rect: list_rect, children: rows });
+    SceneNode::Group { children }
+}
+
+fn build_detail_scene(w: u32, h: u32) -> SceneNode {
+    let pad_x = w / 20;
+    let poster_w = (w / 4).max(1);
+    let poster_h = (h * 6 / 10).max(1);
+    let poster = clamped_rect(pad_x, h / 6, poster_w, poster_h, w, h);
+    let info_x = (poster.x + poster.width + w / 20).min(w.saturating_sub(2));
+    let cta = clamped_rect(info_x, poster.y + poster.height / 2, (w / 6).max(1), (h / 14).max(1), w, h);
     SceneNode::Group {
         children: vec![
             gradient(rect(0, 0, w, h), BG_DARK, BG_ELEVATED),
-            solid(rect(0, 0, w, nav_h), BG_RAIL, 0.0),
-            glyph_quad(0, clamped_rect(pad_x, nav_h / 4, w / 6, nav_h / 2, w, h), WHITE),
-            shadow(hero, 8.0, 12.0),
-            asset_quad("home-hero", AssetVariant::Backdrop, hero),
-            SceneNode::Clip { rect: shelf_rect, children: shelf_children },
-        ],
-    }
-}
-
-fn build_catalog_scene(w: u32, h: u32) -> SceneNode {
-    let pad_x = w / 24;
-    let bar_h = (h / 10).max(1);
-    let grid_y = bar_h + h / 24;
-    let grid_rect = clamped_rect(pad_x, grid_y, w.saturating_sub(pad_x * 2), h.saturating_sub(grid_y + h / 24), w, h);
-
-    let (cols, rows) = (3u32, 2u32);
-    let gap_x = (w / 48).max(1);
-    let gap_y = (h / 36).max(1);
-    let tile_w = (grid_rect.width.saturating_sub(gap_x * (cols - 1)) / cols).max(1);
-    let tile_h = (grid_rect.height.saturating_sub(gap_y * (rows - 1)) / rows).max(1);
-
-    let mut tiles = Vec::with_capacity((cols * rows) as usize * 3);
-    for row in 0..rows {
-        for col in 0..cols {
-            let idx = row * cols + col;
-            let tile = clamped_rect(
-                grid_rect.x + col * (tile_w + gap_x),
-                grid_rect.y + row * (tile_h + gap_y),
-                tile_w,
-                tile_h,
-                w,
-                h,
-            );
-            let img = clamped_rect(tile.x, tile.y, tile.width, (tile.height * 4 / 5).max(1), w, h);
-            let label = clamped_rect(
-                tile.x + 8,
-                tile.y + img.height + 4,
-                tile.width.saturating_sub(16),
-                tile.height.saturating_sub(img.height + 8),
-                w,
-                h,
-            );
-            tiles.push(solid(tile, BG_CARD, 8.0));
-            tiles.push(asset_quad(&format!("catalog-item-{idx}"), AssetVariant::Thumb, img));
-            tiles.push(glyph_quad(0, label, WHITE));
-        }
-    }
-
-    SceneNode::Group {
-        children: vec![
-            solid(rect(0, 0, w, h), BG_DARK, 0.0),
-            solid(rect(0, 0, w, bar_h), BG_ELEVATED, 0.0),
-            glyph_quad(0, clamped_rect(pad_x, bar_h / 4, w / 5, bar_h / 2, w, h), ACCENT),
-            SceneNode::Clip { rect: grid_rect, children: tiles },
+            shadow(poster, 10.0, 12.0),
+            asset_quad("detail-poster", AssetVariant::Poster, poster),
+            text_node("Alpine Drift", info_x, poster.y + 42, 36.0, WHITE),
+            text_node("Drama", info_x, poster.y + 84, 22.0, TEXT_MUTED),
+            solid(cta, ACCENT, 10.0),
+            text_node("Play", cta.x + 28, cta.y + cta.height / 2 + 8, 22.0, BG_DARK),
         ],
     }
 }
 
 fn build_search_scene(w: u32, h: u32) -> SceneNode {
-    let pad_x = w / 24;
-    let input_rect = clamped_rect(pad_x, h / 16, w.saturating_sub(pad_x * 2), (h / 11).max(1), w, h);
-    let kbd_rect = clamped_rect(pad_x, input_rect.y + input_rect.height + h / 32, input_rect.width, (h / 8).max(1), w, h);
-    let results_y = kbd_rect.y + kbd_rect.height + h / 24;
-    let results_rect = clamped_rect(pad_x, results_y, input_rect.width, h.saturating_sub(results_y + h / 24), w, h);
-
-    let mut children = vec![
-        solid(rect(0, 0, w, h), BG_DARK, 0.0),
-        solid(input_rect, BG_ELEVATED, 10.0),
-        glyph_quad(
-            0,
-            clamped_rect(input_rect.x + 16, input_rect.y + input_rect.height / 4, input_rect.width / 2, input_rect.height / 2, w, h),
-            WHITE,
-        ),
-    ];
-
-    let key_count = 6u32;
-    let key_gap = (w / 96).max(1);
-    let key_w = (kbd_rect.width.saturating_sub(key_gap * (key_count - 1)) / key_count).max(1);
-    for idx in 0..key_count {
-        children.push(solid(clamped_rect(kbd_rect.x + idx * (key_w + key_gap), kbd_rect.y, key_w, kbd_rect.height, w, h), BG_CARD, 6.0));
-    }
-
+    let pad_x = w / 20;
+    let input = clamped_rect(pad_x, h / 12, w.saturating_sub(pad_x * 2), (h / 11).max(1), w, h);
+    let results_y = input.y + input.height + h / 24;
+    let results_rect = clamped_rect(pad_x, results_y, input.width, h.saturating_sub(results_y + h / 20), w, h);
+    let row_h = (h / 9).max(1);
     let mut results = Vec::new();
-    let res_count = 3u32;
-    let res_gap = (h / 48).max(1);
-    let res_h = (results_rect.height.saturating_sub(res_gap * (res_count - 1)) / res_count).max(1);
-    for idx in 0..res_count {
-        let row = clamped_rect(results_rect.x, results_rect.y + idx * (res_h + res_gap), results_rect.width, res_h, w, h);
-        results.push(solid(row, BG_ELEVATED, 8.0));
-        results.push(asset_quad(
-            &format!("search-hit-{idx}"),
-            AssetVariant::Thumb,
-            clamped_rect(row.x + 8, row.y + 6, row.height, row.height.saturating_sub(12), w, h),
-        ));
-        results.push(glyph_quad(
-            0,
-            clamped_rect(row.x + row.height + 20, row.y + row.height / 4, row.width / 2, row.height / 2, w, h),
-            WHITE,
-        ));
+    for idx in 0..4u32 {
+        let ry = results_rect.y + idx * (row_h + h / 40);
+        if ry >= h {
+            break;
+        }
+        let row = clamped_rect(results_rect.x, ry, results_rect.width, row_h, w, h);
+        results.push(solid(row, BG_CARD, 8.0));
+        results.push(asset_quad(&format!("search-{idx}"), AssetVariant::Thumb, clamped_rect(row.x + 12, row.y + 8, row.height.saturating_sub(16), row.height.saturating_sub(16), w, h)));
+        results.push(text_node(&format!("Result {}", idx + 1), row.x + row.height + 20, row.y + row.height / 2 + 6, 20.0, WHITE));
     }
-
-    children.push(SceneNode::Clip { rect: results_rect, children: results });
-    SceneNode::Group { children }
+    SceneNode::Group {
+        children: vec![
+            gradient(rect(0, 0, w, h), BG_DARK, BG_ELEVATED),
+            solid(input, BG_ELEVATED, 12.0),
+            text_node("Search", input.x + 24, input.y + input.height / 2 + 8, 24.0, TEXT_MUTED),
+            SceneNode::Clip { rect: results_rect, children: results },
+        ],
+    }
 }
 
 fn build_settings_scene(w: u32, h: u32) -> SceneNode {
     if w < 2 {
         return SceneNode::Group { children: Vec::new() };
     }
-    // Exactly two top-level non-overlapping Clip panes: left rail + right detail.
+    // Strictly two top-level non-overlapping Clip panes: left rail (~33%) + right detail (~67%).
     let rail_w = (w / 3).max(1).min(w.saturating_sub(1));
     let detail_w = w.saturating_sub(rail_w).max(1);
     let rail_rect = rect(0, 0, rail_w, h);
@@ -270,14 +387,14 @@ fn build_settings_scene(w: u32, h: u32) -> SceneNode {
     let rail_pad = (rail_w / 12).max(1);
     let rail_row_h = (h / 10).max(1);
     let mut rail_children = vec![solid(rail_rect, BG_RAIL, 0.0)];
-    for idx in 0..5u32 {
-        let ry = rail_pad + idx * (rail_row_h + h / 48);
+    for (idx, label) in ["Display", "Audio", "Network", "Account", "About"].iter().enumerate() {
+        let ry = rail_pad + (idx as u32) * (rail_row_h + h / 48);
         if ry >= h {
             break;
         }
         let row = clamped_rect(rail_pad, ry, rail_w.saturating_sub(rail_pad * 2), rail_row_h, rail_w, h);
         rail_children.push(solid(row, if idx == 0 { ACCENT } else { BG_CARD }, 8.0));
-        rail_children.push(glyph_quad(0, clamped_rect(row.x + 12, row.y + row.height / 4, row.width.saturating_sub(24), row.height / 2, rail_w, h), WHITE));
+        rail_children.push(text_node(label, row.x + 16, row.y + row.height / 2 + 6, 20.0, if idx == 0 { BG_DARK } else { WHITE }));
     }
 
     let detail_pad = (detail_w / 16).max(1);
@@ -285,17 +402,17 @@ fn build_settings_scene(w: u32, h: u32) -> SceneNode {
     let mut detail_children = vec![
         solid(detail_rect, BG_DARK, 0.0),
         gradient(rect(detail_rect.x, 0, detail_rect.width, header_h), BG_ELEVATED, BG_DARK),
-        glyph_quad(0, clamped_rect(detail_rect.x + detail_pad, header_h / 3, detail_rect.width / 2, header_h / 3, w, h), WHITE),
+        text_node("Display Options", detail_rect.x + detail_pad, header_h / 2 + 8, 28.0, WHITE),
     ];
     let row_h = (h / 9).max(1);
-    for idx in 0..4u32 {
-        let ry = header_h + detail_pad + idx * (row_h + h / 40);
+    for (idx, label) in ["Resolution", "Overscan", "Color Space", "HDR"].iter().enumerate() {
+        let ry = header_h + detail_pad + (idx as u32) * (row_h + h / 40);
         if ry >= h {
             break;
         }
         let row = clamped_rect(detail_rect.x + detail_pad, ry, detail_rect.width.saturating_sub(detail_pad * 2), row_h, w, h);
         detail_children.push(solid(row, BG_ELEVATED, 8.0));
-        detail_children.push(glyph_quad(0, clamped_rect(row.x + 16, row.y + row.height / 4, row.width / 2, row.height / 2, w, h), TEXT_MUTED));
+        detail_children.push(text_node(label, row.x + 20, row.y + row.height / 2 + 6, 20.0, TEXT_MUTED));
     }
 
     SceneNode::Group {
@@ -306,8 +423,8 @@ fn build_settings_scene(w: u32, h: u32) -> SceneNode {
     }
 }
 
-fn build_player_scene(w: u32, h: u32) -> SceneNode {
-    // Bottom transport overlay only. No top-right corner clock glyph is emitted.
+fn build_player_osd_scene(w: u32, h: u32, osd_variant: bool) -> SceneNode {
+    // Bottom transport overlay only. Zero top-right corner clock glyph is emitted.
     let scrim_h = (h / 4).max(1);
     let scrim = clamped_rect(0, h.saturating_sub(scrim_h), w, scrim_h, w, h);
     let pad_x = w / 20;
@@ -315,19 +432,21 @@ fn build_player_scene(w: u32, h: u32) -> SceneNode {
     let track_h = (h / 90).max(2);
     let track_y = scrim.y + scrim.height / 2;
     let track = clamped_rect(pad_x, track_y, bar_w, track_h, w, h);
-    let fill = clamped_rect(pad_x, track_y, (bar_w / 3).max(1), track_h, w, h);
+    let fill_div = if osd_variant { 2 } else { 3 };
+    let fill = clamped_rect(pad_x, track_y, (bar_w / fill_div).max(1), track_h, w, h);
     let controls_y = (track.y + track.height + h / 40).min(h.saturating_sub(2));
     let controls_h = h.saturating_sub(controls_y + h / 32).max(1);
     let pill = clamped_rect(pad_x, controls_y, (w / 10).max(1), controls_h, w, h);
-    let title = clamped_rect(pad_x, scrim.y + scrim.height / 6, (w / 3).max(1), (scrim.height / 5).max(1), w, h);
+    let title = if osd_variant { "Now Playing" } else { "Player" };
 
     SceneNode::Group {
         children: vec![
             gradient(scrim, SCRIM_CLEAR, SCRIM_DARK),
-            glyph_quad(0, title, WHITE),
+            text_node(title, pad_x, scrim.y + scrim.height / 3, 28.0, WHITE),
             solid(track, BG_CARD, 4.0),
             solid(fill, ACCENT, 4.0),
             solid(pill, BG_ELEVATED, 8.0),
+            text_node("Pause", pill.x + 20, pill.y + pill.height / 2 + 6, 18.0, WHITE),
         ],
     }
 }
@@ -340,40 +459,29 @@ mod tests {
     fn zero_dimension_viewport_emits_empty_frame() {
         let screens = [
             TvScreen::Home,
+            TvScreen::Channels,
+            TvScreen::Movies,
+            TvScreen::Detail,
+            TvScreen::Settings,
+            TvScreen::PlayerOsd,
             TvScreen::Catalog,
             TvScreen::Search,
-            TvScreen::Settings,
             TvScreen::Player,
         ];
-        let viewports = [
+        for viewport in [
             ViewportSpec { width: 0, height: 0, surface_epoch: 0 },
             ViewportSpec { width: 1920, height: 0, surface_epoch: 0 },
-        ];
-        for viewport in viewports {
+        ] {
             let host = TvScreenHost::new(viewport);
             for screen in screens {
-                let frame = host.build_frame(screen, 1);
-                assert!(
-                    frame.ops.is_empty(),
-                    "expected empty ops for {screen:?} at {viewport:?}, got {}",
-                    frame.ops.len()
-                );
+                assert!(host.build_frame(screen, 1).ops.is_empty());
             }
         }
     }
 
     #[test]
     fn settings_width_under_two_emits_empty_frame() {
-        let host = TvScreenHost::new(ViewportSpec {
-            width: 1,
-            height: 10,
-            surface_epoch: 0,
-        });
-        let frame = host.build_frame(TvScreen::Settings, 1);
-        assert!(
-            frame.ops.is_empty(),
-            "expected empty ops for Settings at width=1, got {}",
-            frame.ops.len()
-        );
+        let host = TvScreenHost::new(ViewportSpec { width: 1, height: 10, surface_epoch: 0 });
+        assert!(host.build_frame(TvScreen::Settings, 1).ops.is_empty());
     }
 }
