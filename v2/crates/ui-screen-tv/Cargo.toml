@@ -5,10 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes.workspace = true
 contracts = { path = "../contracts" }
 ui-scene-ir = { path = "../ui-scene-ir" }
 
 [dev-dependencies]
-bytes.workspace = true
 ct-screen-os-assets = { path = "../ct-screen-os-assets" }
-
