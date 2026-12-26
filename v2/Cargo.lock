@@ -159,6 +159,10 @@ version = "0.1.0"
 [[package]]
 name = "ct-kernel-ui"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "serde_json",
+]
 
 [[package]]
 name = "ct-screen-os-assets"
