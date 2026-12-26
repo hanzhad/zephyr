@@ -408,7 +408,7 @@ fn fast_lane_preempts_slow_commands_for_back_and_volume() {
     let third = sub.try_recv().expect("third event");
 
     assert!(
-        matches!(first, CoreEvent::AudioState { snapshot, .. } if snapshot.volume_pct == 40),
+        matches!(first, CoreEvent::AudioState { ref snapshot, .. } if snapshot.volume_pct == 40),
         "volume fast-lane command must drain first, got {first:?}"
     );
     assert!(
@@ -416,7 +416,7 @@ fn fast_lane_preempts_slow_commands_for_back_and_volume() {
         "back fast-lane command must drain second, got {second:?}"
     );
     assert!(
-        matches!(third, CoreEvent::PlaybackState { snapshot, .. } if snapshot.phase == PlaybackPhase::Resolving),
+        matches!(third, CoreEvent::PlaybackState { ref snapshot, .. } if snapshot.phase == PlaybackPhase::Resolving),
         "slow play command must drain last, got {third:?}"
     );
     assert!(sub.try_recv().is_none());
