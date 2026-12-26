@@ -3,3 +3,7 @@ name = "kernel-eventbus"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+contracts = { path = "../contracts" }
+kernel-ports = { path = "../kernel-ports" }
