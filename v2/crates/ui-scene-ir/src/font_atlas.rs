@@ -123,7 +123,7 @@ impl FontAtlas {
             return Ok(entry);
         }
 
-        let (metrics, bitmap) = self.font.rasterize(ch, px_key as f32);
+        let metrics = self.font.metrics(ch, px_key as f32);
         let (w, h) = (metrics.width as u32, metrics.height as u32);
         if w == 0 || h == 0 {
             let entry = GlyphEntry {
@@ -143,6 +143,8 @@ impl FontAtlas {
         if w > max_drawable || h > max_drawable {
             return Err(FontError::GlyphTooLarge { ch, px: px_key as f32, width: w, height: h });
         }
+
+        let (metrics, bitmap) = self.font.rasterize(ch, px_key as f32);
 
         if self.cursor_x + w + GLYPH_PADDING > ATLAS_PAGE_SIZE {
             self.cursor_x = GLYPH_PADDING;
