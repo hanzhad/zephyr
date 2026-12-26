@@ -18,6 +18,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use contracts::data::{DataError, ScopedSecretVault, SecretValue};
 
+mod hardening;
+pub use hardening::ImportReport;
+
 const VAULT_FILE_NAME: &str = "vault.enc";
 const MAGIC: &[u8; 4] = b"ZPV1";
 const FORMAT_VERSION: u8 = 1;
@@ -88,6 +91,12 @@ impl EncfsVault {
     }
 }
 
+impl Drop for EncfsVault {
+    fn drop(&mut self) {
+        hardening::zeroize_bytes(&mut self.key);
+    }
+}
+
 impl fmt::Debug for EncfsVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let entry_count = self.inner.lock().map(|m| m.len()).unwrap_or(0);
@@ -130,7 +139,7 @@ impl ScopedSecretVault for EncfsVault {
     }
 }
 
-fn storage_err(message: impl Into<String>) -> DataError {
+pub(crate) fn storage_err(message: impl Into<String>) -> DataError {
     DataError::Storage { message: message.into() }
 }
 
