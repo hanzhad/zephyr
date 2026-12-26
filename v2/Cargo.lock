@@ -357,6 +357,9 @@ version = "0.1.0"
 [[package]]
 name = "hal-cec"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+]
 
 [[package]]
 name = "hal-drm-egl"
