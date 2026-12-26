@@ -3,3 +3,10 @@ name = "ui-scene-ir"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+contracts = { path = "../contracts" }
+
+[dev-dependencies]
+bytes.workspace = true
+ct-screen-os-assets = { path = "../ct-screen-os-assets" }
