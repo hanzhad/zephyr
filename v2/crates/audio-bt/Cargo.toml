@@ -3,3 +3,8 @@ name = "audio-bt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+audio = { path = "../audio" }
+contracts = { path = "../contracts" }
+hal-bluetooth = { path = "../hal-bluetooth" }

@@ -44,6 +44,11 @@ dependencies = [
 [[package]]
 name = "audio-bt"
 version = "0.1.0"
+dependencies = [
+ "audio",
+ "contracts",
+ "hal-bluetooth",
+]
 
 [[package]]
 name = "audio-hdmi"
