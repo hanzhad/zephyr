@@ -1,0 +1,1 @@
+//! http-reqwest crate stub.

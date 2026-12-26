@@ -1,0 +1,1 @@
+//! hal-input crate stub.

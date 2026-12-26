@@ -1,0 +1,1 @@
+//! hal-alsa crate stub.

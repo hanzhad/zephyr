@@ -1,0 +1,1 @@
+//! imgdec-cpu crate stub.

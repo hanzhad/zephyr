@@ -1,0 +1,1 @@
+//! provider-youtube crate stub.

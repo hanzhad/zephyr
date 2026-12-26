@@ -1,0 +1,1 @@
+//! provider-registry crate stub.

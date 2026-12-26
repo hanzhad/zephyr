@@ -1,0 +1,1 @@
+//! kernel-router crate stub.

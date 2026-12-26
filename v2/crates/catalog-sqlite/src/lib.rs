@@ -1,0 +1,1 @@
+//! catalog-sqlite crate stub.

@@ -1,0 +1,1 @@
+//! display-hdmi crate stub.

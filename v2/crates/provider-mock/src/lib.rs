@@ -1,0 +1,1 @@
+//! provider-mock crate stub.
