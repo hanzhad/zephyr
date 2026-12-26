@@ -148,6 +148,9 @@ dependencies = [
 [[package]]
 name = "ct-kernel-os"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+]
 
 [[package]]
 name = "ct-kernel-providers"
