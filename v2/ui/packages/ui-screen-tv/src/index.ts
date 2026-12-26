@@ -196,16 +196,19 @@ export function createErrorScreen(input: ErrorScreenInput): ErrorScreenSpec {
 
 export function createHomeScreen(input: HomeScreenInput): HomeScreenSpec {
   const vm = selectCatalogViewModel(input.items);
+  const totalRails = input.items.length > 0 ? 1 + Object.keys(vm.groups).length : 1;
+  const activeRailIndex = clampIndex(input.focus.railIndex, totalRails);
   const featured = createRailSpec({
     id: "featured",
     title: "Featured",
     items: input.items.map(toMediaCardInput),
-    active: input.focus.activePane === "rail" && input.focus.railIndex === 0,
+    active: input.focus.activePane === "rail" && activeRailIndex === 0,
     focusedIndex: clampIndex(input.focus.detailIndex, input.items.length),
   });
   const categoryRails = buildGroupedRails(vm.groups, {
     ...input.focus,
-    railIndex: Math.max(0, input.focus.railIndex - 1),
+    activePane: activeRailIndex === 0 ? "detail" : input.focus.activePane,
+    railIndex: Math.max(0, activeRailIndex - 1),
   });
   return {
     kind: "screen",
@@ -308,18 +311,18 @@ export function createPlayerScreen(input: PlayerScreenInput): PlayerScreenSpec {
   };
 }
 
-function renderCardElement(card: CardSpec, x: number, y: number, width: number, height: number): HostElement {
+function renderCardElement(card: CardSpec, x: number, y: number, width: number, height: number): HostElement[] {
   const shadow: HostElement = card.focused
     ? { type: "shadow", props: { x: Math.max(0, x - 4), y: Math.max(0, y - 4), width: width + 8, height: height + 8, color: COLOR_FOCUS_RING, spread: 6, radius: RADII.md } }
     : { type: "shadow", props: { x, y: y + 2, width, height, color: COLOR_SHADOW, spread: 4, radius: RADII.md } };
-  return {
+  const body: HostElement = {
     type: "clip",
     props: { x, y, width, height },
     children: [
-      shadow,
       { type: "rect", props: { x, y, width, height, color: card.focused ? COLOR_SURFACE_RAISED : COLOR_SURFACE, radius: RADII.md } },
     ],
   };
+  return [shadow, body];
 }
 
 export function renderScreenToHostElement(screen: TvScreenSpec, viewport: HostRootConfig): HostElement {
@@ -340,7 +343,7 @@ export function renderScreenToHostElement(screen: TvScreenSpec, viewport: HostRo
       let cursorX = safeX;
       for (const card of rail.items) {
         if (cursorX + cardWidth > viewport.width) break;
-        children.push(renderCardElement(card, cursorX, cursorY, cardWidth, 160));
+        children.push(...renderCardElement(card, cursorX, cursorY, cardWidth, 160));
         cursorX += cardWidth + SPACING.md;
       }
       cursorY += 160 + SPACING.xl;
@@ -351,15 +354,15 @@ export function renderScreenToHostElement(screen: TvScreenSpec, viewport: HostRo
     let cursorX = safeX;
     for (const card of screen.results) {
       if (cursorX + cardWidth > viewport.width) break;
-      children.push(renderCardElement(card, cursorX, safeY + 80, cardWidth, 160));
+      children.push(...renderCardElement(card, cursorX, safeY + 80, cardWidth, 160));
       cursorX += cardWidth + SPACING.md;
     }
   } else if (screen.screen === "Settings") {
     const railWidth = Math.max(240, Math.floor(contentWidth * 0.3));
     const detailX = safeX + railWidth + SPACING.lg;
     const detailWidth = Math.max(240, contentWidth - railWidth - SPACING.lg);
-    screen.rail.items.forEach((item, index) => children.push(renderCardElement(item, safeX, safeY + index * 84, railWidth, 72)));
-    screen.detail.items.forEach((item, index) => children.push(renderCardElement(item, detailX, safeY + index * 84, detailWidth, 72)));
+    screen.rail.items.forEach((item, index) => children.push(...renderCardElement(item, safeX, safeY + index * 84, railWidth, 72)));
+    screen.detail.items.forEach((item, index) => children.push(...renderCardElement(item, detailX, safeY + index * 84, detailWidth, 72)));
   } else if (screen.screen === "Player") {
     const barY = Math.max(0, viewport.height - safeY - 12);
     const fillWidth = Math.round(contentWidth * screen.progressRatio);
