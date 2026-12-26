@@ -247,6 +247,10 @@ dependencies = [
 [[package]]
 name = "display-sim"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "display",
+]
 
 [[package]]
 name = "displaydoc"
