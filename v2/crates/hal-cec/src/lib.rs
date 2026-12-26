@@ -8,7 +8,10 @@ use contracts::common::KeyCode;
 
 mod linux;
 
-pub use linux::{parse_cec_frame, LinuxCecInput};
+pub use linux::{
+    parse_cec_frame, CecFdApi, CecReceiveError, LinuxCecInput, CEC_MODE_FOLLOWER,
+    CEC_OPEN_FLAGS_RDWR_NONBLOCK,
+};
 
 /// Maps an HDMI-CEC User Control Code byte to a canonical [`KeyCode`].
 ///
