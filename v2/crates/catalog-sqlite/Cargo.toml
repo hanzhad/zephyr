@@ -3,3 +3,10 @@ name = "catalog-sqlite"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+catalog = { path = "../catalog" }
+contracts = { path = "../contracts" }
+search = { path = "../search" }
+serde_json.workspace = true
+sqlite-core = { path = "../sqlite-core" }

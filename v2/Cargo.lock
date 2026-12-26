@@ -102,6 +102,13 @@ dependencies = [
 [[package]]
 name = "catalog-sqlite"
 version = "0.1.0"
+dependencies = [
+ "catalog",
+ "contracts",
+ "search",
+ "serde_json",
+ "sqlite-core",
+]
 
 [[package]]
 name = "cc"
