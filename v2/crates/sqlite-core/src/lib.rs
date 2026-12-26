@@ -121,6 +121,12 @@ impl SqliteDb {
             );",
         )?;
 
+        let mut max_applied: Option<u32> = conn.query_row(
+            "SELECT MAX(version) FROM _schema_migrations;",
+            [],
+            |row| row.get(0),
+        )?;
+
         let mut applied = 0usize;
         for migration in migrations {
             let already_applied: bool = conn.query_row(
@@ -132,6 +138,16 @@ impl SqliteDb {
                 continue;
             }
 
+            if let Some(prev) = max_applied {
+                if migration.version <= prev {
+                    return Err(SqliteError::NonMonotonicMigrationOrder {
+                        previous: prev,
+                        current: migration.version,
+                        name: migration.name,
+                    });
+                }
+            }
+
             let tx = conn.transaction()?;
             tx.execute_batch(migration.sql)?;
             tx.execute(
@@ -139,6 +155,7 @@ impl SqliteDb {
                 params![migration.version, migration.name],
             )?;
             tx.commit()?;
+            max_applied = Some(migration.version);
             applied += 1;
         }
 
@@ -233,4 +250,62 @@ fn apply_pi_pragmas(conn: &Connection, enable_wal: bool) -> Result<(), SqliteErr
     };
     conn.execute_batch(&pragmas)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_migrations_rejects_unapplied_version_below_max_applied() {
+        let db = SqliteDb::open_in_memory().expect("open_in_memory should succeed");
+        let v1 = Migration {
+            version: 1,
+            name: "v1_out_of_order",
+            sql: "CREATE TABLE v1_should_not_exist (id INTEGER PRIMARY KEY);",
+        };
+        let v2 = Migration {
+            version: 2,
+            name: "v2_initial",
+            sql: "CREATE TABLE v2_marker (id INTEGER PRIMARY KEY);",
+        };
+
+        assert_eq!(db.run_migrations(&[v2]).expect("apply v2"), 1);
+
+        let err_slice = db
+            .run_migrations(&[v1, v2])
+            .expect_err("passing [v1, v2] after v2 must fail");
+        assert!(matches!(
+            err_slice,
+            SqliteError::NonMonotonicMigrationOrder {
+                previous: 2,
+                current: 1,
+                name: "v1_out_of_order",
+            }
+        ));
+
+        let err_single = db
+            .run_migrations(&[v1])
+            .expect_err("passing [v1] after v2 must fail");
+        assert!(matches!(
+            err_single,
+            SqliteError::NonMonotonicMigrationOrder {
+                previous: 2,
+                current: 1,
+                name: "v1_out_of_order",
+            }
+        ));
+
+        let v1_table_count = db
+            .query_i64(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'v1_should_not_exist';",
+            )
+            .expect("query sqlite_master");
+        assert_eq!(v1_table_count, 0, "v1 SQL must not have been executed");
+
+        let v1_recorded = db
+            .query_i64("SELECT COUNT(*) FROM _schema_migrations WHERE version = 1;")
+            .expect("query _schema_migrations");
+        assert_eq!(v1_recorded, 0, "v1 must not be recorded in _schema_migrations");
+    }
 }
