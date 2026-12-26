@@ -250,7 +250,7 @@ impl LiveRuntime {
                 return vec![r#"{"type":"error","message":"unknown key command"}"#.to_owned()];
             }
             if let Err(err) = guard.render_and_present() {
-                return vec![format!(r#"{{"type":"error","message":"{err}"}}"#)];
+                return vec![error_json(&err)];
             }
             vec![guard.state_json(key)]
         });
@@ -368,13 +368,101 @@ fn append_live_overlay(
     });
 }
 
+fn escape_json_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn error_json(message: &str) -> String {
+    format!(r#"{{"type":"error","message":"{}"}}"#, escape_json_string(message))
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn parse_json_string<'a>(bytes: &[u8], raw: &'a str, mut i: usize) -> Option<(&'a str, usize)> {
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = i.checked_add(2).filter(|&n| n <= bytes.len())?,
+            b'"' => return Some((&raw[start..i], i + 1)),
+            b if b < 0x20 => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_primitive(bytes: &[u8], raw: &str, i: usize) -> Option<usize> {
+    if bytes.get(i) == Some(&b'"') {
+        return parse_json_string(bytes, raw, i).map(|(_, next)| next);
+    }
+    let mut end = i;
+    while end < bytes.len() && !matches!(bytes[end], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+        if matches!(bytes[end], b'{' | b'[' | b']' | b'"') {
+            return None;
+        }
+        end += 1;
+    }
+    let tok = &raw[i..end];
+    (matches!(tok, "true" | "false" | "null") || (!tok.starts_with('+') && tok.parse::<f64>().is_ok()))
+        .then_some(end)
+}
+
+/// Strictly parses a top-level JSON object and extracts its `"key"` string field.
 fn extract_json_key(raw: &str) -> Option<&str> {
-    let idx = raw.find("\"key\"")?;
-    let rest = raw[idx + 5..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+    let bytes = raw.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_ws(bytes, i + 1);
+    if bytes.get(i) == Some(&b'}') {
+        return None;
+    }
+    let mut found = None;
+    loop {
+        let (field, next) = parse_json_string(bytes, raw, i)?;
+        i = skip_ws(bytes, next);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(bytes, i + 1);
+        if field == "key" {
+            let (val, next) = parse_json_string(bytes, raw, i)?;
+            found = Some(val);
+            i = skip_ws(bytes, next);
+        } else {
+            i = skip_ws(bytes, skip_json_primitive(bytes, raw, i)?);
+        }
+        match bytes.get(i) {
+            Some(b',') => i = skip_ws(bytes, i + 1),
+            Some(b'}') => return (skip_ws(bytes, i + 1) == bytes.len()).then_some(found).flatten(),
+            _ => return None,
+        }
+    }
 }
 
 /// Dispatches a hardware smoke test to the real Linux backend for `target`.
@@ -599,5 +687,31 @@ mod tests {
         assert!(report.detail.contains("wrote 4800 PCM frames"), "got {}", report.detail);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn error_json_escapes_quotes_backslashes_and_newlines() {
+        let raw = "bad \"path\" at C:\\fb0\nline2\t\x01";
+        let encoded = error_json(raw);
+        assert_eq!(
+            encoded,
+            r#"{"type":"error","message":"bad \"path\" at C:\\fb0\nline2\t\u0001"}"#
+        );
+    }
+
+    #[test]
+    fn extract_json_key_accepts_valid_objects_and_rejects_malformed() {
+        assert_eq!(extract_json_key(r#"{"key":"Down"}"#), Some("Down"));
+        assert_eq!(
+            extract_json_key(r#"  { "seq" : 1 , "key" : "Home" , "ok" : true }  "#),
+            Some("Home")
+        );
+        assert_eq!(extract_json_key(r#"{"key":"Down""#), None);
+        assert_eq!(extract_json_key(r#"garbage "key":"Down""#), None);
+        assert_eq!(extract_json_key(r#"{"key":"Down"} trailing"#), None);
+        assert_eq!(extract_json_key(r#"{"key":123}"#), None);
+        assert_eq!(extract_json_key(r#"{"other":"val"}"#), None);
+        assert_eq!(extract_json_key(r#"{}"#), None);
+        assert_eq!(extract_json_key(r#"{"key":"Down",}"#), None);
     }
 }
