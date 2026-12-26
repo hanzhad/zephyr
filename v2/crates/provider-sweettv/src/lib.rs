@@ -1,23 +1,52 @@
 //! Sweet.tv media provider adapter over [`http_port::HostScopedHttp`].
 
+use std::fmt;
+use std::sync::{Arc, Mutex, RwLock};
+
+use contracts::common::{AssetId, AssetVariant};
+use contracts::data::{AssetManifestSink, SecretValue};
 use contracts::provider::{
     DrmScheme, EpgEntry, MediaItem, MediaKind, MediaProvider, ProviderCapabilities, ProviderError,
     ProviderId, ResolvedStream,
 };
-use http_port::{HostScopedHttp, HttpMethod, HttpRequest, HttpTransport};
+use http_port::{HostScopedHttp, HttpMethod, HttpRequest, HttpResponse, HttpTransport};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Canonical provider identifier for Sweet.tv.
 pub const PROVIDER_ID: &str = "sweettv";
 
 const ALLOWED_ASSET_HOSTS: &[&str] = &["api.sweet.tv", "*.sweet.tv"];
 
+struct TokenPair {
+    generation: u64,
+    access_token: SecretValue,
+    refresh_token: SecretValue,
+}
+
+struct AuthState {
+    tokens: RwLock<TokenPair>,
+    refresh_lock: Mutex<()>,
+}
+
 /// Sweet.tv [`MediaProvider`] backed by an injected [`HostScopedHttp`] transport.
 pub struct SweetTvProvider<T: HttpTransport> {
     http: HostScopedHttp<T>,
     base_url: String,
     provider_id: ProviderId,
+    manifest_sink: Option<Arc<dyn AssetManifestSink>>,
+    auth: Option<Arc<AuthState>>,
+}
+
+impl<T: HttpTransport> fmt::Debug for SweetTvProvider<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SweetTvProvider")
+            .field("base_url", &self.base_url)
+            .field("provider_id", &self.provider_id)
+            .field("has_manifest_sink", &self.manifest_sink.is_some())
+            .field("has_bearer_tokens", &self.auth.is_some())
+            .finish()
+    }
 }
 
 impl<T: HttpTransport> SweetTvProvider<T> {
@@ -28,22 +57,138 @@ impl<T: HttpTransport> SweetTvProvider<T> {
             http,
             base_url,
             provider_id: ProviderId(PROVIDER_ID.to_string()),
+            manifest_sink: None,
+            auth: None,
+        }
+    }
+
+    /// Attaches an [`AssetManifestSink`] to register allowed catalog artwork URLs.
+    pub fn with_manifest_sink(mut self, sink: Arc<dyn AssetManifestSink>) -> Self {
+        self.manifest_sink = Some(sink);
+        self
+    }
+
+    /// Configures bearer access and refresh tokens with singleflight HTTP `401` refresh.
+    pub fn with_bearer_tokens(
+        mut self,
+        access_token: SecretValue,
+        refresh_token: SecretValue,
+    ) -> Self {
+        self.auth = Some(Arc::new(AuthState {
+            tokens: RwLock::new(TokenPair {
+                generation: 0,
+                access_token,
+                refresh_token,
+            }),
+            refresh_lock: Mutex::new(()),
+        }));
+        self
+    }
+
+    fn send_with_auth(&self, url: &str) -> Result<HttpResponse, ProviderError> {
+        let Some(auth) = &self.auth else {
+            return self
+                .http
+                .send(HttpRequest::new(HttpMethod::Get, url))
+                .map_err(|err| ProviderError::Network {
+                    message: err.to_string(),
+                });
+        };
+
+        let (observed_gen, access_token) = {
+            let guard = auth.tokens.read().unwrap_or_else(|e| e.into_inner());
+            (guard.generation, guard.access_token.expose().to_string())
+        };
+
+        let response = self.send_authorized_get(url, &access_token)?;
+        if response.status != 401 {
+            return Ok(response);
+        }
+
+        let refreshed_access = self.refresh_tokens_singleflight(auth, observed_gen)?;
+        self.send_authorized_get(url, &refreshed_access)
+    }
+
+    fn send_authorized_get(&self, url: &str, token: &str) -> Result<HttpResponse, ProviderError> {
+        let mut request = HttpRequest::new(HttpMethod::Get, url);
+        request
+            .headers
+            .push(("Authorization".to_string(), format!("Bearer {token}")));
+        self.http
+            .send(request)
+            .map_err(|_| ProviderError::Network {
+                message: "HTTP request failed".to_string(),
+            })
+    }
+
+    fn refresh_tokens_singleflight(
+        &self,
+        auth: &AuthState,
+        observed_gen: u64,
+    ) -> Result<String, ProviderError> {
+        let _singleflight = auth.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let refresh_token = {
+            let guard = auth.tokens.read().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != observed_gen {
+                return Ok(guard.access_token.expose().to_string());
+            }
+            guard.refresh_token.expose().to_string()
+        };
+
+        let refresh_url = format!("{}/v1/auth/refresh", self.base_url);
+        let mut request = HttpRequest::new(HttpMethod::Post, refresh_url);
+        request
+            .headers
+            .push(("Content-Type".to_string(), "application/json".to_string()));
+        request.body = serde_json::to_vec(&RefreshRequest {
+            refresh_token: &refresh_token,
+        })
+        .map_err(|_| ProviderError::Network {
+            message: "failed to encode auth refresh request".to_string(),
+        })?;
+
+        let response = self
+            .http
+            .send(request)
+            .map_err(|_| ProviderError::Network {
+                message: "auth refresh request failed".to_string(),
+            })?;
+
+        match response.status {
+            200..=299 => {
+                let payload: RefreshResponse = serde_json::from_slice(&response.body).map_err(
+                    |_| ProviderError::Network {
+                        message: "invalid auth refresh JSON response".to_string(),
+                    },
+                )?;
+                let mut guard = auth.tokens.write().unwrap_or_else(|e| e.into_inner());
+                guard.generation += 1;
+                guard.access_token = SecretValue::new(payload.access_token);
+                if let Some(new_refresh) = payload.refresh_token {
+                    guard.refresh_token = SecretValue::new(new_refresh);
+                }
+                Ok(guard.access_token.expose().to_string())
+            }
+            401 | 403 => Err(ProviderError::AuthRequired {
+                provider: self.provider_id.clone(),
+            }),
+            429 => Err(ProviderError::RateLimited {
+                retry_after_sec: parse_retry_after(&response.headers),
+            }),
+            status => Err(ProviderError::Network {
+                message: format!("auth refresh failed with HTTP status {status}"),
+            }),
         }
     }
 
     fn get_json<R: DeserializeOwned>(&self, url: &str, resource: &str) -> Result<R, ProviderError> {
-        let request = HttpRequest::new(HttpMethod::Get, url);
-        let response = self
-            .http
-            .send(request)
-            .map_err(|err| ProviderError::Network {
-                message: err.to_string(),
-            })?;
+        let response = self.send_with_auth(url)?;
 
         match response.status {
-            200..=299 => serde_json::from_slice(&response.body).map_err(|err| {
+            200..=299 => serde_json::from_slice(&response.body).map_err(|_| {
                 ProviderError::Network {
-                    message: format!("invalid JSON response: {err}"),
+                    message: "invalid JSON response".to_string(),
                 }
             }),
             401 | 403 => Err(ProviderError::AuthRequired {
@@ -59,6 +204,23 @@ impl<T: HttpTransport> SweetTvProvider<T> {
                 message: format!("unexpected HTTP status {status}"),
             }),
         }
+    }
+
+    fn register_asset_if_allowed(
+        &self,
+        item_id: &str,
+        variant: AssetVariant,
+        suffix: &str,
+        url: Option<&str>,
+    ) -> Option<AssetId> {
+        let sink = self.manifest_sink.as_ref()?;
+        let url = url?;
+        if !self.http.policy().allows_url(url) {
+            return None;
+        }
+        let asset_id = AssetId(format!("{}:{item_id}:{suffix}", self.provider_id.0));
+        sink.register_url(&asset_id, variant, url);
+        Some(asset_id)
     }
 }
 
@@ -88,15 +250,29 @@ impl<T: HttpTransport> MediaProvider for SweetTvProvider<T> {
         Ok(payload
             .items
             .into_iter()
-            .map(|item| MediaItem {
-                id: item.id,
-                provider: self.provider_id.clone(),
-                kind: item.kind.into(),
-                title: item.title,
-                category: item.category,
-                poster_asset: None,
-                duration_sec: item.duration_sec,
-                drm_scheme: item.drm_scheme.into(),
+            .map(|item| {
+                let poster_asset = self.register_asset_if_allowed(
+                    &item.id,
+                    AssetVariant::Poster,
+                    "poster",
+                    item.poster_url.as_deref(),
+                );
+                let _ = self.register_asset_if_allowed(
+                    &item.id,
+                    AssetVariant::Logo,
+                    "logo",
+                    item.logo_url.as_deref(),
+                );
+                MediaItem {
+                    id: item.id,
+                    provider: self.provider_id.clone(),
+                    kind: item.kind.into(),
+                    title: item.title,
+                    category: item.category,
+                    poster_asset,
+                    duration_sec: item.duration_sec,
+                    drm_scheme: item.drm_scheme.into(),
+                }
             })
             .collect())
     }
@@ -173,6 +349,18 @@ fn parse_retry_after(headers: &[(String, String)]) -> Option<u64> {
     })
 }
 
+#[derive(Serialize)]
+struct RefreshRequest<'a> {
+    refresh_token: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RefreshResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct CatalogResponse {
     items: Vec<CatalogItemWire>,
@@ -184,6 +372,10 @@ struct CatalogItemWire {
     kind: MediaKindWire,
     title: String,
     category: Option<String>,
+    #[serde(default)]
+    poster_url: Option<String>,
+    #[serde(default)]
+    logo_url: Option<String>,
     duration_sec: Option<u64>,
     drm_scheme: DrmSchemeWire,
 }
