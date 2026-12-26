@@ -1,7 +1,8 @@
 use std::process::ExitCode;
 
-use app::{build_sim_app, parse_args, run_smoke, start_live_server, AppMode};
+use app::{build_sim_app, parse_args, run_smoke, AppMode, LiveRuntime};
 use display::DisplayOutput;
+use hal_drm_egl::LinuxFbScanout;
 use ui_screen_tv::TvScreen;
 
 fn main() -> ExitCode {
@@ -37,13 +38,17 @@ fn main() -> ExitCode {
         AppMode::Live {
             bind_addr,
             data_dir,
-        } => match start_live_server(&bind_addr, &data_dir) {
-            Ok(_server) => {
-                let addr = _server
+        } => match LiveRuntime::start(&bind_addr, &data_dir, LinuxFbScanout::default_linux().ok()) {
+            Ok(runtime) => {
+                let addr = runtime
                     .local_addr()
                     .map(|a| a.to_string())
                     .unwrap_or_else(|_| bind_addr.clone());
-                println!("live server listening on {addr} (data_dir={})", data_dir.display());
+                println!(
+                    "live server listening on {addr} (data_dir={}, {})",
+                    data_dir.display(),
+                    runtime.fb_summary()
+                );
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
