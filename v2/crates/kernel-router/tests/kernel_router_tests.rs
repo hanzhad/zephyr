@@ -238,7 +238,7 @@ fn classify_lane_assigns_back_and_audio_control_to_fast_lane() {
     );
     assert_eq!(
         classify_lane(&RouterCommand::Client(ClientCommand::HardwareKey(
-            KeyCode::Ok
+            KeyCode::Select
         ))),
         Lane::Slow
     );
