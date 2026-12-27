@@ -563,3 +563,123 @@ fn open_repairs_v2_backfill_when_migrations_already_applied() {
     drop(reopened);
     cleanup_db_files(&path);
 }
+
+#[test]
+fn import_v1_sweettv_preserves_existing_v2_rows_and_newer_entries() {
+    use sqlite_core::SqliteDb;
+
+    let path = unique_db_path("v1-preserve-v2");
+    cleanup_db_files(&path);
+
+    {
+        let db = SqliteDb::open(&path).expect("create v1 fixture db");
+        db.with_transaction(|tx| {
+            tx.execute(
+                "CREATE TABLE channels (cid TEXT PRIMARY KEY, name TEXT NOT NULL, \
+                 category_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL DEFAULT 0);",
+                &[],
+            )?;
+            tx.execute(
+                "CREATE TABLE titles (title_key TEXT PRIMARY KEY, kind TEXT NOT NULL, \
+                 title TEXT NOT NULL, duration INTEGER NOT NULL DEFAULT 0, \
+                 genres_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL DEFAULT 0);",
+                &[],
+            )?;
+            tx.execute(
+                "CREATE TABLE programmes (cid TEXT NOT NULL, epg_id TEXT NOT NULL, \
+                 title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', \
+                 time_start INTEGER NOT NULL, time_stop INTEGER NOT NULL, \
+                 day_key TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0, \
+                 PRIMARY KEY (cid, epg_id));",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO channels (cid, name, category_json, updated_at) \
+                 VALUES ('ch-101', 'V1 Older Channel', '[\"News\"]', 1700000000);",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO channels (cid, name, category_json, updated_at) \
+                 VALUES ('ch-102', 'V1 New Channel', '[\"Movies\"]', 1700000000);",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO titles (title_key, kind, title, duration, genres_json, updated_at) \
+                 VALUES ('vod-1', 'movie', 'V1 Movie', 5400, '[\"Drama\"]', 1700000000);",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO programmes (cid, epg_id, title, description, time_start, time_stop, day_key, updated_at) \
+                 VALUES ('ch-101', 'e1', 'V1 Show', 'desc', 1700000000, 1700003600, '2023-11-14', 1700000000);",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed v1 fixture");
+    }
+
+    let store = SqliteCatalogStore::open_in_memory().expect("open catalog store");
+    let provider = ProviderId("sweettv".to_owned());
+    let newer_freshness = FreshnessMeta {
+        fetched_at_epoch_sec: 2_000_000_000,
+        ttl_sec: 300,
+        etag: Some("v2-newer".to_owned()),
+    };
+
+    store
+        .commit_catalog_batch(
+            &provider,
+            "live",
+            vec![
+                item(&provider, "v2-only", MediaKind::LiveChannel, "V2 Only Channel"),
+                item(&provider, "ch-101", MediaKind::LiveChannel, "V2 Newer Channel"),
+            ],
+            newer_freshness.clone(),
+        )
+        .expect("seed newer v2 live channels");
+    store
+        .commit_epg_batch(
+            &provider,
+            "2023-11-14",
+            vec![epg("v2-only", "V2 Live Show", 1_700_000_000, 1_700_003_600)],
+            newer_freshness,
+        )
+        .expect("seed v2 epg");
+
+    let report = store.import_v1_sweettv(&path).expect("import v1 sweettv");
+    assert_eq!(report.channels_imported, 2);
+    assert_eq!(report.titles_imported, 1);
+    assert_eq!(report.programmes_imported, 1);
+
+    let v2_only = store
+        .find_item_by_id("v2-only")
+        .expect("lookup v2-only")
+        .expect("v2-only must remain present after v1 import");
+    assert_eq!(v2_only.title, "V2 Only Channel");
+
+    let ch101 = store
+        .find_item_by_id("ch-101")
+        .expect("lookup ch-101")
+        .expect("ch-101 must remain present");
+    assert_eq!(
+        ch101.title, "V2 Newer Channel",
+        "older v1 row must not overwrite newer v2 row"
+    );
+
+    assert!(store.find_item_by_id("ch-102").expect("lookup ch-102").is_some());
+    assert!(store.find_item_by_id("vod-1").expect("lookup vod-1").is_some());
+
+    let v2_epg = store
+        .list_epg(&provider, "v2-only", "2023-11-14")
+        .expect("list v2-only epg");
+    assert_eq!(v2_epg.len(), 1);
+    assert_eq!(v2_epg[0].title, "V2 Live Show");
+
+    let v1_epg = store
+        .list_epg(&provider, "ch-101", "2023-11-14")
+        .expect("list ch-101 epg");
+    assert_eq!(v1_epg.len(), 1);
+    assert_eq!(v1_epg[0].title, "V1 Show");
+
+    cleanup_db_files(&path);
+}
