@@ -84,7 +84,8 @@ impl MpvVideoRenderBridge {
 
     /// Returns `true` if an active context exists and reports a ready frame.
     pub fn has_frame(&self) -> bool {
-        let Some(ctx) = self.lock_active().as_ref().copied() else {
+        let guard = self.lock_active();
+        let Some(ctx) = guard.as_ref() else {
             return false;
         };
         self.api.has_frame(ctx.handle)
@@ -92,7 +93,8 @@ impl MpvVideoRenderBridge {
 
     /// Clears the pending frame on the active context, or does nothing if detached.
     pub fn clear_frame(&self) {
-        let Some(ctx) = self.lock_active().as_ref().copied() else {
+        let guard = self.lock_active();
+        let Some(ctx) = guard.as_ref() else {
             return;
         };
         self.api.clear_frame(ctx.handle);
@@ -100,19 +102,19 @@ impl MpvVideoRenderBridge {
 
     /// Detaches and frees the active render context, if any.
     pub fn reset(&self) {
-        let prev = self.lock_active().take();
-        if let Some(ctx) = prev {
+        let mut guard = self.lock_active();
+        if let Some(ctx) = guard.take() {
             self.api.free_context(ctx.handle);
         }
     }
 
     fn attach(&self, kind: TargetKind) -> Result<(), SurfaceError> {
-        self.reset();
-        let handle = self.api.create_context(kind.as_str())?;
-        let displaced = self.lock_active().replace(ActiveContext { handle, kind });
-        if let Some(old) = displaced {
-            self.api.free_context(old.handle);
+        let mut guard = self.lock_active();
+        if let Some(ctx) = guard.take() {
+            self.api.free_context(ctx.handle);
         }
+        let handle = self.api.create_context(kind.as_str())?;
+        *guard = Some(ActiveContext { handle, kind });
         Ok(())
     }
 
@@ -123,7 +125,8 @@ impl MpvVideoRenderBridge {
 
 impl VideoRenderBridge for MpvVideoRenderBridge {
     fn render_video(&self, target: VideoRenderTarget) -> Result<bool, SurfaceError> {
-        let Some(ctx) = self.lock_active().as_ref().copied() else {
+        let guard = self.lock_active();
+        let Some(ctx) = guard.as_ref() else {
             return Err(SurfaceError::DeviceLost);
         };
         validate_target(ctx.kind, &target)?;
