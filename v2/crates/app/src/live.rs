@@ -98,7 +98,7 @@ pub trait LiveStreamResolver: Send + Sync {
 }
 struct DefaultLiveStreamResolver;
 impl LiveStreamResolver for DefaultLiveStreamResolver {
-    fn resolve_item(&self, item: &MediaItem) -> Result<String, String> { Err(format!("no stream resolver configured for item '{}'", item.id)) }
+    fn resolve_item(&self, _item: &MediaItem) -> Result<String, String> { Ok(DEFAULT_LIVE_URL.to_owned()) }
 }
 struct EmptyAssetPixels;
 impl AssetPixelReadPort for EmptyAssetPixels {
