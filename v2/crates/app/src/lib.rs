@@ -51,11 +51,13 @@ use vault::MemVault;
 
 mod live;
 mod live_media;
+mod live_stream;
 mod smoke;
 
 #[cfg(unix)]
 pub use live_media::LibMpvLiveMediaPort;
 pub use live_media::{LiveMediaPort, NoopLiveMediaPort};
+pub use live_stream::{SweetTvHttpPost, SweetTvStreamResolver};
 pub use live::{
     build_screen_content, load_tv_screen_host, load_ui_remote_pwa_html,
     run_audio_smoke_candidates, run_audio_smoke_candidates_with, run_smoke, start_live_server,

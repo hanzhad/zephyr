@@ -317,7 +317,8 @@ impl LiveRuntime {
         let catalog = Arc::new(SqliteCatalogStore::open(&data_dir.join("catalog.db")).map_err(|err| AppError::Backend { target: "live", reason: format!("failed to open catalog.db: {err:?}") })?);
         let userstate = SqliteUserStateStore::open(&data_dir.join("userstate.db")).map_err(|err| AppError::Backend { target: "live", reason: format!("failed to open userstate.db: {err:?}") })?;
         import_v1_if_present(&catalog, &userstate)?;
-        let mut initial_state = LiveState::new(fb_scanout, Arc::clone(&catalog), media, Arc::new(DefaultLiveStreamResolver));
+        let resolver: Arc<dyn LiveStreamResolver> = if crate::live_stream::default_tokens_path().exists() { Arc::new(crate::live_stream::SweetTvStreamResolver::from_default_env()) } else { Arc::new(DefaultLiveStreamResolver) };
+        let mut initial_state = LiveState::new(fb_scanout, Arc::clone(&catalog), media, resolver);
         initial_state.render_and_present().map_err(|reason| AppError::Backend { target: "live", reason })?;
         initial_state.on_present = on_present;
         let state = Arc::new(Mutex::new(initial_state));
