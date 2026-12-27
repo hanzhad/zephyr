@@ -325,7 +325,8 @@ fn play_with_non_empty_headers_is_rejected_at_enqueue() {
 fn stale_commands_are_dropped_at_drain_without_calling_driver() {
     let (mut runtime, calls) = build_runtime(false);
 
-    // Gen 10: pause and seek queued, then superseded by play(11) before drain.
+    // Gen 10: load and mark ready, enqueue pause/seek/resume/stop, then advance
+    // the player causally to gen 11 before draining so gen 10 commands are stale.
     runtime
         .play(PlaySpec {
             gen: 10,
@@ -342,92 +343,74 @@ fn stale_commands_are_dropped_at_drain_without_calling_driver() {
 
     runtime.pause(10).expect("pause 10");
     runtime.seek(10, 45).expect("seek 10");
+    runtime.resume(10).expect("resume 10");
+    runtime.stop(10).expect("stop 10");
+
+    // Advance underlying player state to a different generation (gen 11).
+    let stream11 = player_mpv::StreamSpec::new(
+        "https://example.invalid/s11.m3u8",
+        player_mpv::DrmScheme::None,
+    );
     runtime
-        .play(PlaySpec {
-            gen: 11,
-            url: "https://example.invalid/s11.m3u8".to_string(),
-            start_position_sec: None,
-            headers: Vec::new(),
-        })
-        .expect("play 11");
+        .player_mut()
+        .load_stream(&stream11, 11)
+        .expect("load gen 11");
 
     calls.lock().expect("calls lock").clear();
     let applied = runtime
         .drain_commands()
-        .expect("drain superseded pause/seek");
-    assert_eq!(applied, 1, "only play 11 should apply");
+        .expect("drain stale gen 10 commands");
+    assert_eq!(applied, 0, "stale gen 10 commands must all be dropped");
 
     let recorded = calls.lock().expect("calls lock").clone();
     assert!(
-        !recorded
-            .iter()
-            .any(|c| matches!(c, RecordedCall::SetPaused(_))),
-        "stale pause called driver: {recorded:?}"
+        recorded.is_empty(),
+        "stale commands must not call driver: {recorded:?}"
     );
-    assert!(
-        !recorded
-            .iter()
-            .any(|c| matches!(c, RecordedCall::SeekMs(_))),
-        "stale seek called driver: {recorded:?}"
-    );
-    assert!(recorded
-        .iter()
-        .any(|c| matches!(c, RecordedCall::LoadFile(u) if u.ends_with("s11.m3u8"))));
+}
 
-    // Gen 11: resume queued, then superseded by play(12) before drain.
-    runtime
-        .player_mut()
-        .on_stream_ready(11, 101)
-        .expect("ready 11");
-    runtime.player_mut().pause().expect("pause player 11");
-    runtime.resume(11).expect("resume 11");
+#[test]
+fn queued_play_pause_seek_stop_same_gen_all_apply_in_fifo_order() {
+    let (mut runtime, calls) = build_runtime(false);
+    let url = "https://example.invalid/fifo-same-gen.m3u8".to_string();
+
     runtime
         .play(PlaySpec {
-            gen: 12,
-            url: "https://example.invalid/s12.m3u8".to_string(),
+            gen: 1,
+            url: url.clone(),
             start_position_sec: None,
             headers: Vec::new(),
         })
-        .expect("play 12");
+        .expect("play 1");
+    runtime.pause(1).expect("pause 1");
+    runtime.seek(1, 30).expect("seek 1");
+    runtime.stop(1).expect("stop 1");
 
-    calls.lock().expect("calls lock").clear();
-    let applied = runtime.drain_commands().expect("drain superseded resume");
-    assert_eq!(applied, 1, "only play 12 should apply");
-
-    let recorded = calls.lock().expect("calls lock").clone();
-    assert!(
-        !recorded
-            .iter()
-            .any(|c| matches!(c, RecordedCall::SetPaused(false))),
-        "stale resume called driver: {recorded:?}"
-    );
-    assert!(recorded
-        .iter()
-        .any(|c| matches!(c, RecordedCall::LoadFile(u) if u.ends_with("s12.m3u8"))));
-
-    // Gen 12: stop queued, then superseded by play(13) before drain.
-    runtime.stop(12).expect("stop 12");
-    runtime
-        .play(PlaySpec {
-            gen: 13,
-            url: "https://example.invalid/s13.m3u8".to_string(),
-            start_position_sec: None,
-            headers: Vec::new(),
-        })
-        .expect("play 13");
-
-    calls.lock().expect("calls lock").clear();
-    let applied = runtime.drain_commands().expect("drain superseded stop");
-    assert_eq!(applied, 1, "only play 13 should apply");
+    let applied = runtime
+        .drain_commands()
+        .expect("drain play/pause/seek/stop");
+    assert_eq!(applied, 4, "all 4 FIFO commands for gen 1 should apply");
 
     let recorded = calls.lock().expect("calls lock").clone();
-    assert!(
-        !recorded
-            .iter()
-            .any(|c| matches!(c, RecordedCall::StopNonblocking | RecordedCall::Stop)),
-        "stale stop called driver: {recorded:?}"
-    );
-    assert!(recorded
+    let load_idx = recorded
         .iter()
-        .any(|c| matches!(c, RecordedCall::LoadFile(u) if u.ends_with("s13.m3u8"))));
+        .position(|c| matches!(c, RecordedCall::LoadFile(u) if u == &url))
+        .expect("expected LoadFile(url)");
+    let pause_idx = recorded
+        .iter()
+        .position(|c| matches!(c, RecordedCall::SetPaused(true)))
+        .expect("expected SetPaused(true)");
+    let seek_idx = recorded
+        .iter()
+        .position(|c| matches!(c, RecordedCall::SeekMs(30_000)))
+        .expect("expected SeekMs(30_000)");
+    let stop_idx = recorded
+        .iter()
+        .position(|c| matches!(c, RecordedCall::StopNonblocking))
+        .expect("expected StopNonblocking");
+
+    assert!(
+        load_idx < pause_idx && pause_idx < seek_idx && seek_idx < stop_idx,
+        "expected LoadFile -> SetPaused(true) -> SeekMs(30_000) -> StopNonblocking; calls = {recorded:?}"
+    );
 }

@@ -280,12 +280,12 @@ where
     pub fn drain_commands(&mut self) -> Result<usize, MpvError> {
         let mut applied = 0usize;
         loop {
-            let (next, active_gen) = {
+            let next = {
                 let mut state = self
                     .commands
                     .lock()
                     .unwrap_or_else(|err| err.into_inner());
-                (state.queue.pop_front(), state.active_gen)
+                state.queue.pop_front()
             };
             let Some(cmd) = next else {
                 return Ok(applied);
@@ -307,33 +307,47 @@ where
                     }
                 }
                 QueuedOsCommand::Stop { expected_gen } => {
-                    let gen_matches = active_gen == Some(expected_gen)
-                        || (active_gen.is_none() && current_player_gen == Some(expected_gen));
-                    if !gen_matches {
+                    if current_player_gen != Some(expected_gen) {
                         continue;
                     }
                     self.stop_playback(true)?;
                 }
                 QueuedOsCommand::Pause { expected_gen } => {
-                    if active_gen != Some(expected_gen) {
+                    if current_player_gen != Some(expected_gen) {
                         continue;
                     }
-                    self.player.pause()?;
+                    if matches!(self.player.state(), PlaybackState::Playing { .. }) {
+                        self.player.pause()?;
+                    } else {
+                        self.player.driver_mut().set_paused(true)?;
+                    }
                 }
                 QueuedOsCommand::Resume { expected_gen } => {
-                    if active_gen != Some(expected_gen) {
+                    if current_player_gen != Some(expected_gen) {
                         continue;
                     }
-                    self.player.resume()?;
+                    if matches!(self.player.state(), PlaybackState::Paused { .. }) {
+                        self.player.resume()?;
+                    } else {
+                        self.player.driver_mut().set_paused(false)?;
+                    }
                 }
                 QueuedOsCommand::Seek {
                     expected_gen,
                     position_sec,
                 } => {
-                    if active_gen != Some(expected_gen) {
+                    if current_player_gen != Some(expected_gen) {
                         continue;
                     }
-                    self.player.seek_ms(position_sec.saturating_mul(1000))?;
+                    let position_ms = position_sec.saturating_mul(1000);
+                    if matches!(
+                        self.player.state(),
+                        PlaybackState::Playing { .. } | PlaybackState::Paused { .. }
+                    ) {
+                        self.player.seek_ms(position_ms)?;
+                    } else {
+                        self.player.driver_mut().seek_ms(position_ms)?;
+                    }
                 }
             }
             applied += 1;
