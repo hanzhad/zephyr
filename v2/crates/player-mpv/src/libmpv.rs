@@ -59,7 +59,6 @@ pub const PI_INIT_OPTIONS: &[(&str, &str)] = &[
     ("demuxer-max-bytes", "33554432"),
     ("ao", "alsa"),
     ("audio-device", "alsa/plughw:vc4hdmi"),
-    ("softvol", "yes"),
     ("ytdl", "no"),
     ("osc", "no"),
     ("osd-level", "0"),

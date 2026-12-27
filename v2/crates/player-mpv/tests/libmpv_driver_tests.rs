@@ -195,12 +195,15 @@ fn init_applies_all_pi_safe_options_via_injected_mpv_api_vtable() {
             ("demuxer-max-bytes", "33554432"),
             ("ao", "alsa"),
             ("audio-device", "alsa/plughw:vc4hdmi"),
-            ("softvol", "yes"),
             ("ytdl", "no"),
             ("osc", "no"),
             ("osd-level", "0"),
             ("idle", "yes"),
         ];
+        assert!(
+            !PI_INIT_OPTIONS.iter().any(|(k, _)| *k == "softvol"),
+            "softvol was removed in libmpv.so.2.5 / mpv 0.40"
+        );
         assert_eq!(PI_INIT_OPTIONS, expected.as_slice());
         for (k, v) in expected {
             assert!(
