@@ -7,6 +7,7 @@ use std::fmt;
 pub mod linux;
 
 pub mod libmpv;
+pub mod render_bridge;
 
 #[cfg(target_os = "linux")]
 pub use linux::LinuxMpvDriver;
