@@ -325,18 +325,38 @@ fn build_content_scene(w: u32, h: u32, active_label: &str, prefix: &str, content
     let hero_h = (h * 35 / 100).max(1);
     let hero = clamped_rect(main_x, pad_y, main_w, hero_h, w, h);
     let header = if content.section_title.is_empty() { active_label } else { &content.section_title };
+    let focused = content.items.get(content.focused_index);
+    let hero_key = focused
+        .filter(|item| !item.id.is_empty())
+        .map(|item| format!("{prefix}-hero-{}", item.id))
+        .unwrap_or_else(|| format!("{prefix}-hero"));
     let mut children = vec![
         gradient(rect(0, 0, w, h), BG_DARK, BG_ELEVATED),
         SceneNode::Clip { rect: rect(0, 0, rail_w, h), children: rail_children },
         shadow(hero, 8.0, 12.0),
-        asset_quad(&format!("{prefix}-hero"), AssetVariant::Backdrop, hero),
+        asset_quad(&hero_key, AssetVariant::Backdrop, hero),
         gradient(hero, SCRIM_CLEAR, SCRIM_DARK),
         text_node(header, hero.x + 28, hero.y + 44, 24.0, TEXT_MUTED),
     ];
-    if let Some(focused) = content.items.get(content.focused_index) {
-        children.push(text_node(&focused.title, hero.x + 28, hero.y + hero.height / 2, 36.0, WHITE));
-        children.push(text_node(&focused.subtitle, hero.x + 28, hero.y + hero.height / 2 + 40, 22.0, TEXT_MUTED));
+    if let Some(item) = focused {
+        children.push(text_node(&item.title, hero.x + 28, hero.y + hero.height / 2, 36.0, WHITE));
+        children.push(text_node(&item.subtitle, hero.x + 28, hero.y + hero.height / 2 + 40, 22.0, TEXT_MUTED));
     }
+    let vol_label = if content.muted {
+        "Muted".to_string()
+    } else {
+        format!("Vol {}%", content.volume)
+    };
+    let mut status_parts = Vec::new();
+    if let Some(title) = content.now_playing.as_deref().filter(|t| !t.is_empty()) {
+        status_parts.push(title.to_string());
+    }
+    if !content.playback_status.is_empty() {
+        status_parts.push(content.playback_status.clone());
+    }
+    status_parts.push(vol_label);
+    let status_line = status_parts.join(" â€¢ ");
+    children.push(text_node(&status_line, hero.x + 28, hero.y + hero.height.saturating_sub(24), 18.0, TEXT_MUTED));
 
     let shelf_y = (hero.y + hero.height + pad_y).min(h.saturating_sub(2));
     let shelf_h = h.saturating_sub(shelf_y + pad_y).max(1);
@@ -362,7 +382,8 @@ fn build_content_scene(w: u32, h: u32, active_label: &str, prefix: &str, content
         let poster_h = (inner.height * 65 / 100).max(1);
         let poster = clamped_rect(inner.x + 4, inner.y + 4, inner.width.saturating_sub(8), poster_h, w, h);
         shelf.push(solid(inner, BG_CARD, 8.0));
-        shelf.push(asset_quad(&format!("{prefix}-{idx}"), AssetVariant::Poster, poster));
+        let poster_key = if item.id.is_empty() { format!("{prefix}-{idx}") } else { format!("{prefix}-{}", item.id) };
+        shelf.push(asset_quad(&poster_key, AssetVariant::Poster, poster));
         shelf.push(text_node(&item.title, inner.x + 12, inner.y + inner.height.saturating_sub(34), 20.0, WHITE));
         shelf.push(text_node(&item.subtitle, inner.x + 12, inner.y + inner.height.saturating_sub(12), 16.0, TEXT_MUTED));
     }
