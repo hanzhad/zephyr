@@ -182,13 +182,11 @@ where
     /// Drains all queued playback commands in causal FIFO order, validating
     /// each control command against the player's current generation.
     pub fn drain_commands(&mut self) -> Result<usize, OsRuntimeError> {
-        let commands = {
-            let mut state = self.lock_queue();
-            std::mem::take(&mut state.commands)
-        };
-
         let mut applied = 0usize;
-        for cmd in commands {
+        loop {
+            let Some(cmd) = self.lock_queue().commands.pop_front() else {
+                break;
+            };
             match cmd {
                 QueuedCommand::Play(spec) => {
                     let stream = StreamSpec::new(spec.url, DrmScheme::None);
