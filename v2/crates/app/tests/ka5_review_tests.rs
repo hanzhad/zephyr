@@ -9,9 +9,12 @@
 //!   to a missing directory (no hand-written HTML fallback).
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Mutex;
+use std::time::Duration;
 
-use app::{build_sim_app, load_ui_remote_pwa_html, AppError, RecordedOsCommand};
+use app::{build_sim_app, load_ui_remote_pwa_html, AppError, LiveRuntime, RecordedOsCommand};
 use contracts::common::PlaybackGen;
 use contracts::kernel::{ClientCommand, CoreEvent, PlaybackPhase};
 use kernel::KernelIngressPort;
@@ -125,8 +128,148 @@ fn load_ui_remote_pwa_html_errors_when_override_dir_is_missing_from_temp_cwd() {
 
     let html = default_from_temp_cwd
         .expect("canonical ui-remote-pwa index.html should resolve independent of CWD");
-    assert!(
-        html.contains("Phone Remote") && html.contains("WebSocket"),
-        "expected canonical ui-remote-pwa HTML"
+    assert_eq!(
+        html,
+        include_str!("../../../ui/packages/ui-remote-pwa/index.html"),
+        "default load_ui_remote_pwa_html() must return embedded canonical ui-remote-pwa/index.html"
     );
+}
+
+fn ws_connect(addr: SocketAddr) -> TcpStream {
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect ws");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set ws read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .expect("set ws write timeout");
+
+    let req = "GET /ws HTTP/1.1\r\n\
+               Host: 127.0.0.1\r\n\
+               Upgrade: websocket\r\n\
+               Connection: Upgrade\r\n\
+               Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+               Sec-WebSocket-Version: 13\r\n\
+               \r\n";
+    stream.write_all(req.as_bytes()).expect("write ws upgrade");
+    stream.flush().expect("flush ws upgrade");
+
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut byte).expect("read ws upgrade response");
+        assert!(n > 0, "unexpected EOF during ws upgrade");
+        buf.push(byte[0]);
+    }
+    let response = String::from_utf8(buf).expect("utf-8 ws upgrade response");
+    assert!(
+        response.starts_with("HTTP/1.1 101 Switching Protocols"),
+        "expected 101 Switching Protocols, got: {response}"
+    );
+    stream
+}
+
+fn ws_send_masked_text(stream: &mut TcpStream, payload: &str, mask: [u8; 4]) {
+    let bytes = payload.as_bytes();
+    assert!(bytes.len() < 126, "test payload must fit in 7-bit length");
+    let mut frame = Vec::with_capacity(6 + bytes.len());
+    frame.push(0x81);
+    frame.push(0x80 | (bytes.len() as u8));
+    frame.extend_from_slice(&mask);
+    for (i, b) in bytes.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    stream.write_all(&frame).expect("write masked ws frame");
+    stream.flush().expect("flush masked ws frame");
+}
+
+fn ws_read_text(stream: &mut TcpStream) -> String {
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).expect("read ws frame header");
+    assert_eq!(hdr[0], 0x81, "expected final text frame (0x81)");
+    assert_eq!(hdr[1] & 0x80, 0, "server frame must not be masked");
+
+    let len = match hdr[1] & 0x7f {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).expect("read 16-bit ws len");
+            u16::from_be_bytes(ext) as usize
+        }
+        n => n as usize,
+    };
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).expect("read ws payload");
+    String::from_utf8(payload).expect("utf-8 ws payload")
+}
+
+#[test]
+fn ws_accepts_canonical_v1_hardware_key_envelope_from_ui_remote_pwa() {
+    let data_dir = std::env::temp_dir().join(format!("zephyr_ka5_ws_v1_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&data_dir);
+
+    let runtime =
+        LiveRuntime::start("127.0.0.1:0", &data_dir, None).expect("start LiveRuntime");
+    let addr = runtime.local_addr().expect("runtime local_addr");
+    let mut ws = ws_connect(addr);
+
+    let cases = [
+        (
+            r#"{"protocol":{"version":1},"payload":{"HardwareKey":"Select"}}"#,
+            [0x11, 0x22, 0x33, 0x44],
+            r#""screen":"catalog""#,
+        ),
+        (
+            r#"{"protocol":{"version":1},"payload":{"HardwareKey":"VolumeUp"}}"#,
+            [0x22, 0x33, 0x44, 0x55],
+            r#""volume":70"#,
+        ),
+        (
+            r#"{"protocol":{"version":1},"payload":{"HardwareKey":"VolumeDown"}}"#,
+            [0x33, 0x44, 0x55, 0x66],
+            r#""volume":65"#,
+        ),
+        (
+            r#"{"protocol":{"version":1},"payload":{"HardwareKey":"PlayPause"}}"#,
+            [0x44, 0x55, 0x66, 0x77],
+            r#""playback":"playing""#,
+        ),
+        (
+            r#"{"protocol":{"version":1},"payload":{"HardwareKey":"PlayPause"}}"#,
+            [0x55, 0x66, 0x77, 0x88],
+            r#""playback":"paused""#,
+        ),
+    ];
+
+    for (cmd, mask, expected_fragment) in cases {
+        ws_send_masked_text(&mut ws, cmd, mask);
+        let reply = ws_read_text(&mut ws);
+        assert!(
+            reply.contains(r#""type":"state""#),
+            "expected state reply for {cmd}, got: {reply}"
+        );
+        assert!(
+            reply.contains(expected_fragment),
+            "expected {expected_fragment} for {cmd}, got: {reply}"
+        );
+    }
+
+    // Wrong protocol version must be rejected with a WebSocket Close frame (0x88).
+    ws_send_masked_text(
+        &mut ws,
+        r#"{"protocol":{"version":2},"payload":{"HardwareKey":"Select"}}"#,
+        [0x66, 0x77, 0x88, 0x99],
+    );
+    let mut close_hdr = [0u8; 2];
+    ws.read_exact(&mut close_hdr)
+        .expect("read close frame header for unsupported protocol version");
+    assert_eq!(
+        close_hdr[0], 0x88,
+        "expected Close frame (0x88) for unsupported protocol version, got: 0x{:02x}",
+        close_hdr[0]
+    );
+
+    drop(ws);
+    runtime.shutdown();
+    let _ = fs::remove_dir_all(&data_dir);
 }

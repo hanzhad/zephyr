@@ -182,17 +182,25 @@ impl LiveState {
                 self.screen = TvScreen::Player;
             }
             "Pause" => self.playback = "paused",
+            "PlayPause" => {
+                if self.playback == "playing" {
+                    self.playback = "paused";
+                } else {
+                    self.playback = "playing";
+                    self.screen = TvScreen::Player;
+                }
+            }
             "Stop" => {
                 self.playback = "stopped";
                 if self.screen == TvScreen::Player {
                     self.screen = TvScreen::Home;
                 }
             }
-            "VolUp" => {
+            "VolUp" | "VolumeUp" => {
                 self.volume = self.volume.saturating_add(5).min(100);
                 self.muted = false;
             }
-            "VolDown" => self.volume = self.volume.saturating_sub(5),
+            "VolDown" | "VolumeDown" => self.volume = self.volume.saturating_sub(5),
             "Mute" => self.muted = !self.muted,
             _ => return false,
         }
@@ -294,15 +302,17 @@ impl LiveRuntime {
     }
 }
 
+const EMBEDDED_UI_REMOTE_PWA_HTML: &str =
+    include_str!("../../../ui/packages/ui-remote-pwa/index.html");
+
 /// Resolves and reads the canonical `ui-remote-pwa` `index.html` asset.
 ///
-/// Resolution order (independent of current working directory):
+/// Resolution order (independent of current working directory and build tree):
 /// 1. Explicit `ZEPHYR_REMOTE_PWA_DIR` environment variable -> `<dir>/index.html`.
-/// 2. Compile-time anchored canonical paths under `CARGO_MANIFEST_DIR`:
-///    - `../../ui/packages/ui-remote-pwa/dist/index.html`
-///    - `../../ui/packages/ui-remote-pwa/index.html`
+/// 2. Embedded canonical `v2/ui/packages/ui-remote-pwa/index.html` via `include_str!`.
 ///
-/// Returns an [`AppError::Backend`] when the asset cannot be found or is empty.
+/// Returns an [`AppError::Backend`] when `ZEPHYR_REMOTE_PWA_DIR` is explicitly set
+/// and the asset cannot be found or is empty.
 pub fn load_ui_remote_pwa_html() -> Result<String, AppError> {
     if let Some(dir) = std::env::var_os("ZEPHYR_REMOTE_PWA_DIR").filter(|v| !v.is_empty()) {
         let path = Path::new(&dir).join("index.html");
@@ -322,28 +332,7 @@ pub fn load_ui_remote_pwa_html() -> Result<String, AppError> {
         return Ok(html);
     }
 
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let candidates = [
-        manifest_dir.join("../../ui/packages/ui-remote-pwa/dist/index.html"),
-        manifest_dir.join("../../ui/packages/ui-remote-pwa/index.html"),
-    ];
-    for path in &candidates {
-        if let Ok(html) = fs::read_to_string(path) {
-            if !html.trim().is_empty() {
-                return Ok(html);
-            }
-        }
-    }
-
-    let searched = candidates
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(AppError::Backend {
-        target: "live",
-        reason: format!("ui-remote-pwa index.html not found; searched: {searched}"),
-    })
+    Ok(EMBEDDED_UI_REMOTE_PWA_HTML.to_owned())
 }
 
 fn screen_slug(screen: TvScreen) -> &'static str {
@@ -490,7 +479,121 @@ fn skip_json_primitive(bytes: &[u8], raw: &str, i: usize) -> Option<usize> {
         .then_some(end)
 }
 
-/// Strictly parses a top-level JSON object and extracts its `"key"` string field.
+fn skip_json_value(bytes: &[u8], raw: &str, i: usize) -> Option<usize> {
+    match bytes.get(i) {
+        Some(b'{') => {
+            let mut j = skip_ws(bytes, i + 1);
+            if bytes.get(j) == Some(&b'}') {
+                return Some(j + 1);
+            }
+            loop {
+                let (_, next) = parse_json_string(bytes, raw, j)?;
+                j = skip_ws(bytes, next);
+                if bytes.get(j) != Some(&b':') {
+                    return None;
+                }
+                j = skip_ws(bytes, j + 1);
+                j = skip_ws(bytes, skip_json_value(bytes, raw, j)?);
+                match bytes.get(j) {
+                    Some(b',') => j = skip_ws(bytes, j + 1),
+                    Some(b'}') => return Some(j + 1),
+                    _ => return None,
+                }
+            }
+        }
+        Some(b'[') => {
+            let mut j = skip_ws(bytes, i + 1);
+            if bytes.get(j) == Some(&b']') {
+                return Some(j + 1);
+            }
+            loop {
+                j = skip_ws(bytes, skip_json_value(bytes, raw, j)?);
+                match bytes.get(j) {
+                    Some(b',') => j = skip_ws(bytes, j + 1),
+                    Some(b']') => return Some(j + 1),
+                    _ => return None,
+                }
+            }
+        }
+        Some(_) => skip_json_primitive(bytes, raw, i),
+        None => None,
+    }
+}
+
+fn parse_protocol_version<'a>(
+    bytes: &[u8],
+    raw: &'a str,
+    i: usize,
+) -> Option<(Option<&'a str>, usize)> {
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    let mut j = skip_ws(bytes, i + 1);
+    if bytes.get(j) == Some(&b'}') {
+        return Some((None, j + 1));
+    }
+    let mut version = None;
+    loop {
+        let (field, next) = parse_json_string(bytes, raw, j)?;
+        j = skip_ws(bytes, next);
+        if bytes.get(j) != Some(&b':') {
+            return None;
+        }
+        j = skip_ws(bytes, j + 1);
+        if field == "version" {
+            let start = j;
+            let end = skip_json_primitive(bytes, raw, j)?;
+            version = Some(&raw[start..end]);
+            j = skip_ws(bytes, end);
+        } else {
+            j = skip_ws(bytes, skip_json_value(bytes, raw, j)?);
+        }
+        match bytes.get(j) {
+            Some(b',') => j = skip_ws(bytes, j + 1),
+            Some(b'}') => return Some((version, j + 1)),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_payload_hardware_key<'a>(
+    bytes: &[u8],
+    raw: &'a str,
+    i: usize,
+) -> Option<(Option<&'a str>, usize)> {
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    let mut j = skip_ws(bytes, i + 1);
+    if bytes.get(j) == Some(&b'}') {
+        return Some((None, j + 1));
+    }
+    let mut hw_key = None;
+    loop {
+        let (field, next) = parse_json_string(bytes, raw, j)?;
+        j = skip_ws(bytes, next);
+        if bytes.get(j) != Some(&b':') {
+            return None;
+        }
+        j = skip_ws(bytes, j + 1);
+        if field == "HardwareKey" {
+            let (val, next) = parse_json_string(bytes, raw, j)?;
+            hw_key = Some(val);
+            j = skip_ws(bytes, next);
+        } else {
+            j = skip_ws(bytes, skip_json_value(bytes, raw, j)?);
+        }
+        match bytes.get(j) {
+            Some(b',') => j = skip_ws(bytes, j + 1),
+            Some(b'}') => return Some((hw_key, j + 1)),
+            _ => return None,
+        }
+    }
+}
+
+/// Strictly parses either the canonical v1 envelope
+/// `{"protocol":{"version":1},"payload":{"HardwareKey":"..."}}`
+/// or the legacy flat command `{"key":"..."}`.
 fn extract_json_key(raw: &str) -> Option<&str> {
     let bytes = raw.as_bytes();
     let mut i = skip_ws(bytes, 0);
@@ -501,7 +604,9 @@ fn extract_json_key(raw: &str) -> Option<&str> {
     if bytes.get(i) == Some(&b'}') {
         return None;
     }
-    let mut found = None;
+    let mut legacy_key = None;
+    let mut payload_hw_key = None;
+    let mut protocol_version = None;
     loop {
         let (field, next) = parse_json_string(bytes, raw, i)?;
         i = skip_ws(bytes, next);
@@ -509,16 +614,39 @@ fn extract_json_key(raw: &str) -> Option<&str> {
             return None;
         }
         i = skip_ws(bytes, i + 1);
-        if field == "key" {
-            let (val, next) = parse_json_string(bytes, raw, i)?;
-            found = Some(val);
-            i = skip_ws(bytes, next);
-        } else {
-            i = skip_ws(bytes, skip_json_primitive(bytes, raw, i)?);
+        match field {
+            "key" => {
+                let (val, next) = parse_json_string(bytes, raw, i)?;
+                legacy_key = Some(val);
+                i = skip_ws(bytes, next);
+            }
+            "protocol" => {
+                let (ver, next) = parse_protocol_version(bytes, raw, i)?;
+                protocol_version = ver;
+                i = skip_ws(bytes, next);
+            }
+            "payload" => {
+                let (hw_key, next) = parse_payload_hardware_key(bytes, raw, i)?;
+                payload_hw_key = hw_key;
+                i = skip_ws(bytes, next);
+            }
+            _ => {
+                i = skip_ws(bytes, skip_json_value(bytes, raw, i)?);
+            }
         }
         match bytes.get(i) {
             Some(b',') => i = skip_ws(bytes, i + 1),
-            Some(b'}') => return (skip_ws(bytes, i + 1) == bytes.len()).then_some(found).flatten(),
+            Some(b'}') => {
+                if skip_ws(bytes, i + 1) != bytes.len() {
+                    return None;
+                }
+                if payload_hw_key.is_some() {
+                    return (protocol_version == Some("1"))
+                        .then_some(payload_hw_key)
+                        .flatten();
+                }
+                return legacy_key;
+            }
             _ => return None,
         }
     }
