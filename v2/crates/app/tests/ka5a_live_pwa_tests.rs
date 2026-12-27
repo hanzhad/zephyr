@@ -7,8 +7,8 @@
 //!   ZEPHYR_REMOTE_PWA_DIR is explicitly set to a missing or empty directory.
 //! - LiveRuntime WS handles canonical v1 HardwareKey envelopes for all 11 keys
 //!   emitted by ui-remote-pwa/index.html.
-//! - LiveRuntime WS handles v1 AudioControl.SetVolume with level_pct rounded and
-//!   clamped to 0..=100.
+//! - LiveRuntime WS handles v1 AudioControl.SetVolume with integer level_pct in
+//!   0..=100 and rejects float or out-of-range values with error replies.
 //! - LiveRuntime WS preserves legacy {"key":"..."} compatibility.
 //! - LiveRuntime WS rejects unsupported protocol.version: 2 with Close (0x88).
 
@@ -233,31 +233,11 @@ fn ws_handles_audio_control_set_volume_and_all_pwa_commands() {
     let addr = runtime.local_addr().expect("runtime local_addr");
     let mut ws = ws_connect(addr);
 
-    let volume_cases = [
+    let valid_volume_cases = [
         (
             r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":42}}}}"#,
             [0x12, 0x23, 0x34, 0x45],
             r#""volume":42"#,
-        ),
-        (
-            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":42.6}}}}"#,
-            [0x13, 0x24, 0x35, 0x46],
-            r#""volume":43"#,
-        ),
-        (
-            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":42.4}}}}"#,
-            [0x14, 0x25, 0x36, 0x47],
-            r#""volume":42"#,
-        ),
-        (
-            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":150}}}}"#,
-            [0x23, 0x34, 0x45, 0x56],
-            r#""volume":100"#,
-        ),
-        (
-            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":-5}}}}"#,
-            [0x34, 0x45, 0x56, 0x67],
-            r#""volume":0"#,
         ),
         (
             r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":80}}}}"#,
@@ -266,7 +246,7 @@ fn ws_handles_audio_control_set_volume_and_all_pwa_commands() {
         ),
     ];
 
-    for (cmd, mask, expected_volume) in volume_cases {
+    for (cmd, mask, expected_volume) in valid_volume_cases {
         ws_send_masked_text(&mut ws, cmd, mask);
         let reply = ws_read_text(&mut ws);
         assert!(
@@ -276,6 +256,34 @@ fn ws_handles_audio_control_set_volume_and_all_pwa_commands() {
         assert!(
             reply.contains(expected_volume),
             "expected {expected_volume} for {cmd}, got: {reply}"
+        );
+    }
+
+    let invalid_volume_cases = [
+        (
+            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":42.6}}}}"#,
+            [0x13, 0x24, 0x35, 0x46],
+        ),
+        (
+            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":42.4}}}}"#,
+            [0x14, 0x25, 0x36, 0x47],
+        ),
+        (
+            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":150}}}}"#,
+            [0x23, 0x34, 0x45, 0x56],
+        ),
+        (
+            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":-5}}}}"#,
+            [0x34, 0x45, 0x56, 0x67],
+        ),
+    ];
+
+    for (cmd, mask) in invalid_volume_cases {
+        ws_send_masked_text(&mut ws, cmd, mask);
+        let reply = ws_read_text(&mut ws);
+        assert!(
+            reply.contains(r#""type":"error""#),
+            "expected error reply for {cmd}, got: {reply}"
         );
     }
 
