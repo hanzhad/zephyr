@@ -167,12 +167,14 @@ fn create_v1_sweettv_fixture(path: &Path) {
             INSERT INTO programmes (cid, epg_id, title, base_title, description, time_start, time_stop, day_key, updated_at) VALUES
                 ('ch-101', 'epg-1', 'Morning Briefing', 'Morning Briefing', 'Top stories', 1700006400, 1700010000, '2023-11-14', 1700000100),
                 ('ch-102', 'epg-2', 'Ночной Сеанс', 'Ночной Сеанс', 'Классика кино', 1700010000, 1700017200, '2023-11-14', 1700000200);
-            PRAGMA wal_checkpoint(TRUNCATE);
             ",
         )?;
         Ok(())
     })
     .expect("seed v1 sweettv.db");
+    let _ = db
+        .query_i64("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint v1 sweettv.db");
     drop(db);
 
     // Ensure no WAL/SHM sidecars remain before snapshotting read-only expectations.

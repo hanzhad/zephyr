@@ -139,12 +139,14 @@ fn create_v1_state_fixture(path: &Path) {
             INSERT INTO prefs (key, value) VALUES
                 ('locale', 'uk'),
                 ('subtitle_lang', 'en');
-            PRAGMA wal_checkpoint(TRUNCATE);
             ",
         )?;
         Ok(())
     })
     .expect("seed v1 state.db");
+    let _ = db
+        .query_i64("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint v1 state.db");
     drop(db);
     remove_sidecars(path);
 }
@@ -154,10 +156,12 @@ fn create_v1_quick_resume_fixture(path: &Path, rows_sql: &str) {
     db.with_transaction(|tx| {
         tx.execute_batch(V1_QUICK_RESUME_SCHEMA)?;
         tx.execute_batch(rows_sql)?;
-        tx.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     })
     .expect("seed v1 quick_resume.db");
+    let _ = db
+        .query_i64("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint v1 quick_resume.db");
     drop(db);
     remove_sidecars(path);
 }
