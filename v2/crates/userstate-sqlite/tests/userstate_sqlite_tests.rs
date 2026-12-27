@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use contracts::common::DeviceId;
 use contracts::data::{UserStatePort, WatchProgress};
 use ct_kernel_data::verify_user_state_progress_and_audio_pref;
+use sqlite_core::SqliteDb;
 use userstate_sqlite::SqliteUserStateStore;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -341,5 +342,40 @@ fn settings_persist_update_and_delete_across_reopen() {
     assert_eq!(
         store.get_setting("locale").expect("read deleted locale"),
         None
+    );
+}
+
+#[test]
+fn import_v1_state_preserves_existing_v2_settings() {
+    let v1_db = TempDbFile::new("v1_prefs_preserve");
+    {
+        let db = SqliteDb::open(v1_db.path()).expect("open synthetic v1 state.db");
+        db.with_transaction(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE resume (media_key TEXT PRIMARY KEY, app TEXT NOT NULL, pos INTEGER NOT NULL, total INTEGER NOT NULL, done INTEGER NOT NULL, updated_at REAL NOT NULL, meta_json TEXT NOT NULL DEFAULT '{}');
+                 CREATE TABLE favourites (fav_key TEXT PRIMARY KEY, app TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', thumb TEXT NOT NULL DEFAULT '', meta_json TEXT NOT NULL DEFAULT '{}', added_at REAL NOT NULL);
+                 CREATE TABLE app_recent (app_id TEXT PRIMARY KEY, launched_at REAL NOT NULL);
+                 CREATE TABLE prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO prefs (key, value) VALUES ('theme', 'v1-light');",
+            )
+        })
+        .expect("seed v1 state.db");
+        let _ = db
+            .query_i64("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("checkpoint v1 state.db");
+    }
+
+    let store = SqliteUserStateStore::open_in_memory().expect("open userstate store");
+    store
+        .set_setting("theme", "v2-dark")
+        .expect("seed v2 theme setting");
+
+    let report = store
+        .import_v1_state(v1_db.path())
+        .expect("import v1 state.db");
+    assert_eq!(report.prefs_imported, 0);
+    assert_eq!(
+        store.get_setting("theme").expect("read theme after import"),
+        Some("v2-dark".to_owned())
     );
 }

@@ -8,6 +8,9 @@ use contracts::common::DeviceId;
 use contracts::data::{DataError, UserStatePort, WatchProgress};
 use sqlite_core::{Migration, SqliteDb, SqliteError};
 
+mod v1_import;
+pub use v1_import::{V1QuickResumeImportReport, V1StateImportReport};
+
 const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     name: "create_userstate_tables",
@@ -39,6 +42,22 @@ const MIGRATIONS: &[Migration] = &[Migration {
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY NOT NULL,
             value TEXT NOT NULL
+        );
+    ",
+},
+Migration {
+    version: 2,
+    name: "create_quick_resume_capsules",
+    sql: "
+        CREATE TABLE IF NOT EXISTS quick_resume_capsules (
+            app_id TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            schema_v INTEGER NOT NULL,
+            payload BLOB NOT NULL,
+            thumbnail_webp BLOB,
+            size_bytes INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (app_id, profile_id)
         );
     ",
 }];

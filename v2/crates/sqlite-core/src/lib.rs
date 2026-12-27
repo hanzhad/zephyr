@@ -154,9 +154,24 @@ impl SqliteDb {
     }
 
     /// Open an existing SQLite database in read-only mode with Pi PRAGMAs.
+    ///
+    /// When no `-wal` sidecar exists, opens with `mode=ro&immutable=1` so SQLite
+    /// never creates `-wal`/`-shm` sidecars on a WAL-flagged database file.
     pub fn open_read_only(path: &Path) -> Result<Self, SqliteError> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(path, flags)?;
+        let wal_exists = path
+            .file_name()
+            .map(|n| path.with_file_name(format!("{}-wal", n.to_string_lossy())).exists())
+            .unwrap_or(false);
+        let conn = if wal_exists {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(path, flags)?
+        } else {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let uri = format!("file:{}?mode=ro&immutable=1", uri_encode_path(path));
+            Connection::open_with_flags(&uri, flags)?
+        };
         conn.execute_batch(&format!(
             "PRAGMA query_only = ON;
              PRAGMA busy_timeout = {PI_BUSY_TIMEOUT_MS};
@@ -410,4 +425,16 @@ mod tests {
             .expect("query _schema_migrations");
         assert_eq!(v1_recorded, 0, "v1 must not be recorded in _schema_migrations");
     }
+}
+fn uri_encode_path(path: &Path) -> String {
+    let mut out = String::new();
+    for b in path.to_string_lossy().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }

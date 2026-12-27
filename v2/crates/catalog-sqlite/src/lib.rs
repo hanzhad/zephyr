@@ -12,6 +12,9 @@ use contracts::provider::{EpgEntry, MediaItem, ProviderId};
 use search::{normalize_query, SearchHit};
 use sqlite_core::{Migration, SqlValue, SqliteDb, SqliteError};
 
+mod v1_import;
+pub use v1_import::V1ImportReport;
+
 const SCORE_EXACT: u32 = 1_000;
 const SCORE_PREFIX: u32 = 800;
 const SCORE_FTS5: u32 = 600;
