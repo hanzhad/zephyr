@@ -28,7 +28,6 @@ use kernel_router::KernelRouter;
 use os_runtime::OsRuntime;
 use player_mpv::{FakeMpvDriver, MpvPlayer};
 use provider_registry::ProviderRegistry;
-use search::MemSearchIndex;
 use userstate::MemUserState;
 use vault::MemVault;
 
@@ -189,7 +188,6 @@ fn build_without_with_eventbus_shares_router_eventbus() {
         MemUserState::new(),
         MemVault::new(),
         EmptyAssetLookup,
-        MemSearchIndex::new(),
         vec!["provider-alpha".to_owned()],
     );
     let providers = ProviderRegistry::new();

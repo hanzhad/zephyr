@@ -36,7 +36,6 @@ use os_runtime::OsRuntime;
 use player_mpv::{FakeMpvDriver, MpvPlayer};
 use provider_mock::MockProvider;
 use provider_registry::ProviderRegistry;
-use search::MemSearchIndex;
 use ui_screen_tv::TvScreenHost;
 use userstate::MemUserState;
 use vault::MemVault;
@@ -268,7 +267,7 @@ impl CatalogBackend for SimCatalogBackend {
     fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>, DataError> {
         Ok(self
             .data
-            .search(query, limit)
+            .search(query, limit)?
             .into_iter()
             .map(|hit| SearchResult {
                 id: hit.id,
@@ -346,7 +345,6 @@ pub fn build_sim_app() -> SimApp {
         MemUserState::new(),
         MemVault::new(),
         EmptyAssetLookup,
-        MemSearchIndex::new(),
         ["mock".to_owned()],
     ));
 

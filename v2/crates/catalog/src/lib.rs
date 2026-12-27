@@ -5,6 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use contracts::data::{BatchCommitReceipt, CatalogIngestPort, DataError, FreshnessMeta};
 use contracts::provider::{EpgEntry, MediaItem, ProviderId};
+use search::{MemSearchIndex, SearchHit};
 
 /// Read-only port for querying committed catalog items and EPG entries.
 pub trait CatalogReadPort: Send + Sync {
@@ -19,6 +20,10 @@ pub trait CatalogReadPort: Send + Sync {
         item_id: &str,
     ) -> Result<Option<MediaItem>, DataError>;
 
+    /// Retrieves an active media item by ID across all providers and scopes,
+    /// breaking ties deterministically by minimum `(provider, scope)`.
+    fn find_item_by_id(&self, item_id: &str) -> Result<Option<MediaItem>, DataError>;
+
     /// Lists all active EPG entries for the given provider, channel, and UTC day.
     fn list_epg(
         &self,
@@ -26,6 +31,12 @@ pub trait CatalogReadPort: Send + Sync {
         channel_id: &str,
         day_utc: &str,
     ) -> Result<Vec<EpgEntry>, DataError>;
+}
+
+/// Read-only port for searching committed catalog titles.
+pub trait CatalogSearchPort: Send + Sync {
+    /// Searches active catalog items matching `query`, returning up to `limit` hits.
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, DataError>;
 }
 
 type CatalogScopeKey = (ProviderId, String);
@@ -37,6 +48,7 @@ struct CatalogState {
     revision: u64,
     items: HashMap<CatalogScopeKey, BTreeMap<String, MediaItem>>,
     epg: HashMap<EpgScopeKey, BTreeMap<EpgEntryKey, EpgEntry>>,
+    search_index: MemSearchIndex,
 }
 
 /// Thread-safe in-memory implementation of [CatalogIngestPort] and [CatalogReadPort].
@@ -56,6 +68,25 @@ impl MemCatalog {
             message: "catalog state lock poisoned".to_owned(),
         })
     }
+}
+
+fn encode_search_key(provider: &str, scope: &str, item_id: &str) -> String {
+    format!("{}:{}:{}:{provider}{scope}{item_id}", provider.len(), scope.len(), item_id.len())
+}
+
+fn decode_search_key(key: &str) -> Option<&str> {
+    let (p_len, rest) = key.split_once(':')?;
+    let (s_len, rest) = rest.split_once(':')?;
+    let (i_len, payload) = rest.split_once(':')?;
+    let p_len: usize = p_len.parse().ok()?;
+    let s_len: usize = s_len.parse().ok()?;
+    let i_len: usize = i_len.parse().ok()?;
+    let start = p_len.checked_add(s_len)?;
+    let end = start.checked_add(i_len)?;
+    if end != payload.len() {
+        return None;
+    }
+    payload.get(start..end)
 }
 
 fn next_revision(state: &mut CatalogState) -> Result<u64, DataError> {
@@ -84,17 +115,29 @@ impl CatalogIngestPort for MemCatalog {
         let revision = next_revision(&mut state)?;
         let key = (provider.clone(), scope.to_owned());
         let applied_count = next.len();
-        let tombstoned_count = state
-            .items
-            .insert(key, next)
+        let next_search: Vec<(String, String)> = next
+            .values()
+            .map(|item| (encode_search_key(&provider.0, scope, &item.id), item.title.clone()))
+            .collect();
+        let prev = state.items.insert(key, next);
+        let tombstoned_count = prev
             .map(|old| {
-                let current = state
-                    .items
-                    .get(&(provider.clone(), scope.to_owned()))
-                    .expect("just inserted catalog scope");
-                old.keys().filter(|id| !current.contains_key(*id)).count()
+                let removed_ids: Vec<String> = {
+                    let current = state
+                        .items
+                        .get(&(provider.clone(), scope.to_owned()))
+                        .expect("just inserted catalog scope");
+                    old.keys().filter(|id| !current.contains_key(*id)).cloned().collect()
+                };
+                for id in &removed_ids {
+                    state.search_index.remove(&encode_search_key(&provider.0, scope, id));
+                }
+                removed_ids.len()
             })
             .unwrap_or(0);
+        for (search_key, title) in next_search {
+            state.search_index.index(&search_key, &title);
+        }
 
         Ok(BatchCommitReceipt {
             applied_count,
@@ -170,6 +213,16 @@ impl CatalogReadPort for MemCatalog {
             .and_then(|items| items.get(item_id).cloned()))
     }
 
+    fn find_item_by_id(&self, item_id: &str) -> Result<Option<MediaItem>, DataError> {
+        let state = self.lock_state()?;
+        Ok(state
+            .items
+            .iter()
+            .filter(|(_, items)| items.contains_key(item_id))
+            .min_by(|((pa, sa), _), ((pb, sb), _)| pa.0.cmp(&pb.0).then_with(|| sa.cmp(sb)))
+            .and_then(|(_, items)| items.get(item_id).cloned()))
+    }
+
     fn list_epg(
         &self,
         provider: &ProviderId,
@@ -189,5 +242,18 @@ impl CatalogReadPort for MemCatalog {
                     .collect()
             })
             .unwrap_or_default())
+    }
+}
+
+impl CatalogSearchPort for MemCatalog {
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, DataError> {
+        let state = self.lock_state()?;
+        let mut hits = state.search_index.search(query, limit);
+        for hit in &mut hits {
+            if let Some(item_id) = decode_search_key(&hit.id) {
+                hit.id = item_id.to_owned();
+            }
+        }
+        Ok(hits)
     }
 }
