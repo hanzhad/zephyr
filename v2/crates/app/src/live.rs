@@ -378,11 +378,28 @@ impl LiveState {
         render_res
     }
 
+    fn current_item_count(&self) -> usize {
+        self.current_content().items.len()
+    }
+
+    fn max_focus_index(&self) -> usize {
+        let count = self.current_item_count();
+        if count > 0 { count - 1 } else { MAX_FOCUS_INDEX }
+    }
+
     fn apply_key(&mut self, key: &str) -> Option<MediaAction> {
         Some(match key {
             "Up" | "Left" => { self.focus_index = self.focus_index.saturating_sub(1); MediaAction::None }
-            "Down" | "Right" => { self.focus_index = (self.focus_index + 1).min(MAX_FOCUS_INDEX); MediaAction::None }
+            "Down" | "Right" => {
+                let max_idx = self.max_focus_index();
+                self.focus_index = (self.focus_index + 1).min(max_idx);
+                MediaAction::None
+            }
             "Select" => match self.screen {
+                TvScreen::Home if self.current_item_count() > 0 => {
+                    self.screen = TvScreen::Player;
+                    self.start_playback()
+                }
                 TvScreen::Home => {
                     self.screen = match self.focus_index { 0 => TvScreen::Catalog, 1 => TvScreen::Search, 2 => TvScreen::Settings, _ => TvScreen::Player };
                     self.focus_index = 0;
