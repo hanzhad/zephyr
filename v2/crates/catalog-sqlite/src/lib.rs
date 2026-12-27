@@ -141,9 +141,8 @@ impl SqliteCatalogStore {
     }
 
     fn init(db: SqliteDb) -> Result<Self, DataError> {
-        if db.run_migrations(MIGRATIONS).map_err(map_sqlite_err)? > 0 {
-            backfill_v2_fts(&db)?;
-        }
+        db.run_migrations(MIGRATIONS).map_err(map_sqlite_err)?;
+        backfill_v2_fts(&db)?;
         let rev_raw = db
             .query_i64("SELECT revision FROM catalog_meta WHERE id = 1;")
             .map_err(map_sqlite_err)?;
@@ -389,7 +388,12 @@ fn push_hits(
 }
 
 fn backfill_v2_fts(db: &SqliteDb) -> Result<(), DataError> {
-    let rows = db.query_rows("SELECT rowid, title, tombstoned FROM catalog_items;", &[]).map_err(map_sqlite_err)?;
+    let rows = db.query_rows(
+        "SELECT rowid, title, tombstoned FROM catalog_items \
+         WHERE (title_norm = '' AND title != '') \
+            OR (tombstoned = 0 AND rowid NOT IN (SELECT rowid FROM catalog_items_fts));",
+        &[],
+    ).map_err(map_sqlite_err)?;
     if rows.is_empty() {
         return Ok(());
     }
