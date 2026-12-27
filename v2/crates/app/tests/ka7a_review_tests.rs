@@ -143,6 +143,10 @@ con.execute(
     "INSERT INTO titles (title_key, kind, title, duration, genres_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
     ("vod-atlas", "movie", "Atlas", 3600, '["Drama"]', 1700000025),
 )
+con.execute(
+    "INSERT INTO titles (title_key, kind, title, duration, genres_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ("vod-cpp", "movie", "C++ Primer", 2400, '["Education"]', 1700000030),
+)
 con.commit()
 con.close()
 "#;
@@ -188,7 +192,7 @@ fn http_get(addr: SocketAddr, target: &str) -> (String, String, Vec<u8>) {
 }
 
 #[test]
-fn catalog_search_preserves_percent_encoded_ampersand_and_plus_space() {
+fn catalog_search_preserves_percent_encoded_ampersand_plus_and_space() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let v1_dir = TempDir::new("amp_v1_src");
     let data_dir = TempDir::new("amp_data");
@@ -221,16 +225,27 @@ fn catalog_search_preserves_percent_encoded_ampersand_and_plus_space() {
         "query must not be truncated at '&' to 'AT', got: {body}"
     );
 
-    let (status_plus, _, body_plus_bytes) =
-        http_get(addr, "/api/v1/catalog/search?q=AT%26T+News");
-    let body_plus = String::from_utf8(body_plus_bytes).expect("utf-8 plus response");
+    let (status_cpp, _, body_cpp_bytes) = http_get(addr, "/api/v1/catalog/search?q=C%2B%2B");
+    let body_cpp = String::from_utf8(body_cpp_bytes).expect("utf-8 cpp response");
     assert!(
-        status_plus.starts_with("HTTP/1.1 200"),
-        "expected 200 OK for q=AT%26T+News, got {status_plus:?}"
+        status_cpp.starts_with("HTTP/1.1 200"),
+        "expected 200 OK for q=C%2B%2B, got {status_cpp:?}"
     );
     assert!(
-        body_plus.contains("AT&T News"),
-        "expected AT&T News for q=AT%26T+News, got: {body_plus}"
+        body_cpp.contains("C++ Primer"),
+        "expected C++ Primer for q=C%2B%2B, got: {body_cpp}"
+    );
+
+    let (status_space, _, body_space_bytes) =
+        http_get(addr, "/api/v1/catalog/search?q=AT%26T%20News");
+    let body_space = String::from_utf8(body_space_bytes).expect("utf-8 space response");
+    assert!(
+        status_space.starts_with("HTTP/1.1 200"),
+        "expected 200 OK for q=AT%26T%20News, got {status_space:?}"
+    );
+    assert!(
+        body_space.contains("AT&T News"),
+        "expected AT&T News for q=AT%26T%20News, got: {body_space}"
     );
 
     runtime.shutdown();

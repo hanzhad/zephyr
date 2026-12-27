@@ -391,8 +391,7 @@ impl CatalogHttpPort for LiveCatalogHttpPort {
 }
 
 fn extract_search_query(query: &str) -> String {
-    let raw = query.strip_prefix("q=").unwrap_or(query);
-    raw.replace('+', " ")
+    query.strip_prefix("q=").unwrap_or(query).to_owned()
 }
 
 fn resolve_v1_data_dir() -> Option<PathBuf> {
