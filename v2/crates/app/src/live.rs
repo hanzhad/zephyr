@@ -309,9 +309,13 @@ impl LiveState {
         self.focus_index
     }
 
-    /// Switches the active [`TvScreen`].
+    /// Switches the active [`TvScreen`], resetting and clamping `focus_index`.
     pub fn set_screen(&mut self, screen: TvScreen) {
-        self.screen = screen;
+        if self.screen != screen {
+            self.screen = screen;
+            self.focus_index = 0;
+        }
+        self.focus_index = self.focus_index.min(self.max_focus_index());
     }
 
     /// Returns the number of frames presented so far.
@@ -337,11 +341,16 @@ impl LiveState {
         if self.playback == "playing" { self.playback = "paused"; MediaAction::SetPaused(true) } else { self.start_playback() }
     }
 
-    fn exit_to_home(&mut self) -> MediaAction {
+    fn switch_screen_stopping_playback(&mut self, target: TvScreen) -> MediaAction {
         let was_active = self.playback != "stopped";
-        self.screen = TvScreen::Home;
+        self.set_screen(target);
+        self.focus_index = 0;
         self.playback = "stopped";
         if was_active { MediaAction::Stop } else { MediaAction::None }
+    }
+
+    fn exit_to_home(&mut self) -> MediaAction {
+        self.switch_screen_stopping_playback(TvScreen::Home)
     }
 
     fn apply_set_volume(&mut self, level: u8) -> MediaAction {
@@ -401,7 +410,12 @@ impl LiveState {
                     self.start_playback()
                 }
                 TvScreen::Home => {
-                    self.screen = match self.focus_index { 0 => TvScreen::Catalog, 1 => TvScreen::Search, 2 => TvScreen::Settings, _ => TvScreen::Player };
+                    self.screen = match self.focus_index {
+                        0 => TvScreen::Catalog,
+                        1 => TvScreen::Search,
+                        2 => TvScreen::Settings,
+                        _ => TvScreen::Player,
+                    };
                     self.focus_index = 0;
                     MediaAction::None
                 }
@@ -417,7 +431,12 @@ impl LiveState {
                 self.focus_index = 0;
                 if in_player { self.exit_to_home() } else { self.screen = TvScreen::Home; MediaAction::None }
             }
-            "Home" | "home" => { self.focus_index = 0; self.exit_to_home() }
+            "Home" | "home" => self.exit_to_home(),
+            "Channels" | "channels" => self.switch_screen_stopping_playback(TvScreen::Channels),
+            "Movies" | "movies" => self.switch_screen_stopping_playback(TvScreen::Movies),
+            "Catalog" | "catalog" => self.switch_screen_stopping_playback(TvScreen::Catalog),
+            "Search" | "search" => self.switch_screen_stopping_playback(TvScreen::Search),
+            "Settings" | "settings" => self.switch_screen_stopping_playback(TvScreen::Settings),
             "Play" => { self.screen = TvScreen::Player; self.start_playback() }
             "Pause" => if self.playback == "playing" { self.playback = "paused"; MediaAction::SetPaused(true) } else { MediaAction::None },
             "PlayPause" => { if self.playback == "stopped" { self.screen = TvScreen::Player; } self.toggle_play_pause() }
