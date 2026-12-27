@@ -5,7 +5,10 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use catalog_sqlite::SqliteCatalogStore;
 use contracts::common::{DeviceId, KeyCode, RectU32};
@@ -14,9 +17,9 @@ use contracts::display::{ColorRgba, DrawOp, UiFrame, ViewportSpec};
 use contracts::kernel::{AudioControlCmd, ClientCommand};
 use display_sim::SimDisplayOutput;
 use hal_alsa::{generate_sine_440hz_pcm, AlsaPcmPort, LinuxAlsaBackend};
-use hal_cec::LinuxCecInput;
+use hal_cec::{CecError, CecInputPort, LinuxCecInput};
 use hal_drm_egl::{DrmDisplayBackend, LinuxDrmBackend, LinuxFbScanout};
-use hal_input::LinuxEvdevInput;
+use hal_input::{EvdevInputPort, LinuxEvdevInput};
 use hal_wifi::{LinuxWifiStatus, WifiStatusPort};
 use kernel_transport_ws::{
     decode_command_frame, extract_raw_query_param, CatalogHttpPort, FrameError, HttpResponse,
@@ -27,6 +30,9 @@ use player_mpv::LinuxMpvDriver;
 use ui_screen_tv::{TvScreen, TvScreenHost};
 use userstate_sqlite::SqliteUserStateStore;
 
+use crate::live_media::{
+    open_default_cec_port, open_default_evdev_port, open_default_media_port, LiveMediaPort,
+};
 use crate::SmokeTarget;
 
 const DEFAULT_DRM_CARD: &str = "/dev/dri/card0";
@@ -92,12 +98,13 @@ struct LiveState {
     frame_id: u64,
     presented_frames: u64,
     fb_scanout: Option<LinuxFbScanout>,
+    _media: Arc<dyn LiveMediaPort>,
     display: SimDisplayOutput,
     screens: TvScreenHost,
 }
 
 impl LiveState {
-    fn new(fb_scanout: Option<LinuxFbScanout>) -> Self {
+    fn new(fb_scanout: Option<LinuxFbScanout>, media: Arc<dyn LiveMediaPort>) -> Self {
         let (width, height) = fb_scanout
             .as_ref()
             .map(|fb| (fb.width(), fb.height()))
@@ -116,6 +123,7 @@ impl LiveState {
             frame_id: 1,
             presented_frames: 0,
             fb_scanout,
+            _media: media,
             display: SimDisplayOutput::with_dimensions(width, height),
             screens: TvScreenHost::new(viewport),
         }
@@ -230,6 +238,8 @@ impl LiveState {
 pub struct LiveRuntime {
     server: WsServer,
     state: Arc<Mutex<LiveState>>,
+    hw_stop: Arc<AtomicBool>,
+    hw_thread: Option<JoinHandle<()>>,
     fb_summary: String,
     _catalog: Arc<SqliteCatalogStore>,
     _userstate: SqliteUserStateStore,
@@ -243,6 +253,27 @@ impl LiveRuntime {
         data_dir: &Path,
         fb_scanout: Option<LinuxFbScanout>,
     ) -> Result<Self, AppError> {
+        Self::start_with_backends(
+            bind_addr,
+            data_dir,
+            fb_scanout,
+            open_default_media_port(),
+            open_default_cec_port(),
+            open_default_evdev_port(),
+            None,
+        )
+    }
+
+    /// Starts [`LiveRuntime`] with injected media, CEC, evdev, and present-hook backends.
+    pub fn start_with_backends(
+        bind_addr: &str,
+        data_dir: &Path,
+        fb_scanout: Option<LinuxFbScanout>,
+        media: Arc<dyn LiveMediaPort>,
+        cec: Arc<dyn CecInputPort>,
+        evdev: Arc<dyn EvdevInputPort>,
+        on_present: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
+    ) -> Result<Self, AppError> {
         fs::create_dir_all(data_dir).map_err(|err| AppError::Backend {
             target: "live",
             reason: format!("failed to create data dir {}: {err}", data_dir.display()),
@@ -253,7 +284,7 @@ impl LiveRuntime {
             .map(|fb| format!("fb={}x{}@{}bpp", fb.width(), fb.height(), fb.bpp()))
             .unwrap_or_else(|| "fb=absent".to_owned());
 
-        let mut initial_state = LiveState::new(fb_scanout);
+        let mut initial_state = LiveState::new(fb_scanout, media);
         initial_state
             .render_and_present()
             .map_err(|reason| AppError::Backend {
@@ -321,9 +352,13 @@ impl LiveRuntime {
             reason: format!("failed to bind websocket server on {bind_addr}: {err}"),
         })?;
 
+        let hw_stop = Arc::new(AtomicBool::new(false));
+        let hw_thread = spawn_hw_input_thread(Arc::clone(&hw_stop), Arc::clone(&state), cec, evdev, on_present);
         Ok(Self {
             server,
             state,
+            hw_stop,
+            hw_thread: Some(hw_thread),
             fb_summary,
             _catalog: catalog,
             _userstate: userstate,
@@ -347,8 +382,65 @@ impl LiveRuntime {
     }
 
     /// Stops the HTTP/WebSocket server cleanly.
-    pub fn shutdown(self) {
+    pub fn shutdown(mut self) {
+        self.hw_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.hw_thread.take() {
+            let _ = handle.join();
+        }
         self.server.shutdown();
+    }
+}
+
+fn spawn_hw_input_thread(
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<LiveState>>,
+    cec: Arc<dyn CecInputPort>,
+    evdev: Arc<dyn EvdevInputPort>,
+    on_present: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("zephyr-hw-input".to_owned())
+        .spawn(move || {
+            let mut cec_enabled = true;
+            while !stop.load(Ordering::Acquire) {
+                let mut active = false;
+                if cec_enabled {
+                    match cec.poll_key() {
+                        Ok(Some(key)) => {
+                            dispatch_hw_key(&state, key, on_present.as_deref());
+                            active = true;
+                        }
+                        Ok(None) => {}
+                        Err(CecError::Unavailable { .. }) => cec_enabled = false,
+                        Err(_) => {}
+                    }
+                }
+                if let Some(key) = evdev.next_key() {
+                    dispatch_hw_key(&state, key, on_present.as_deref());
+                    active = true;
+                }
+                if !active {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        })
+        .expect("spawn zephyr-hw-input thread")
+}
+
+fn dispatch_hw_key(
+    state: &Mutex<LiveState>,
+    key: KeyCode,
+    on_present: Option<&(dyn Fn(&str, u64) + Send + Sync)>,
+) {
+    let presented = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.apply_key(key_code_name(key)) || guard.render_and_present().is_err() {
+            return;
+        }
+        (screen_slug(guard.screen), guard.presented_frames)
+    };
+    if let Some(cb) = on_present {
+        cb(presented.0, presented.1);
     }
 }
 
