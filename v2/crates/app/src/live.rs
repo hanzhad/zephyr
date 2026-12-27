@@ -113,6 +113,8 @@ struct LiveState {
     screens: TvScreenHost,
     media: Arc<dyn LiveMediaPort>,
     on_present: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
+    #[cfg(test)]
+    fail_next_render: bool,
 }
 
 impl LiveState {
@@ -144,6 +146,8 @@ impl LiveState {
             screens: TvScreenHost::new(viewport),
             media,
             on_present,
+            #[cfg(test)]
+            fail_next_render: false,
         }
     }
 
@@ -153,6 +157,11 @@ impl LiveState {
     }
 
     fn render_and_present(&mut self) -> Result<(), String> {
+        #[cfg(test)]
+        if self.fail_next_render {
+            self.fail_next_render = false;
+            return Err("injected render failure".to_owned());
+        }
         self.display.clear(LIVE_BG);
         let mut frame = self.screens.build_frame(self.screen, self.frame_id);
         append_live_overlay(
@@ -193,6 +202,15 @@ impl LiveState {
         };
     }
 
+    /// HA-01: present the updated screen frame strictly BEFORE dispatching
+    /// media side effects (notably `stop_nonblocking()`). Media dispatch still
+    /// runs if presentation fails so playback state never drifts from mpv.
+    fn present_and_dispatch(&mut self, action: Option<MediaAction>) -> Result<(), String> {
+        let render_res = self.render_and_present();
+        self.dispatch_media_action(action);
+        render_res
+    }
+
     fn apply_key(&mut self, key: &str) -> Option<Option<MediaAction>> {
         let action = match key {
             "Up" | "Left" => {
@@ -228,11 +246,25 @@ impl LiveState {
                     })
                 }
                 TvScreen::Settings => None,
-                TvScreen::Player | TvScreen::PlayerOsd => {
-                    let pause = self.playback == "playing";
-                    self.playback = if pause { "paused" } else { "playing" };
-                    Some(MediaAction::SetPaused(pause))
-                }
+                TvScreen::Player | TvScreen::PlayerOsd => match self.playback {
+                    "playing" => {
+                        self.playback = "paused";
+                        Some(MediaAction::SetPaused(true))
+                    }
+                    "paused" => {
+                        self.playback = "playing";
+                        Some(MediaAction::SetPaused(false))
+                    }
+                    _ => {
+                        self.playback = "playing";
+                        self.screen = TvScreen::Player;
+                        let gen = self.next_playback_gen();
+                        Some(MediaAction::LoadUrl {
+                            url: DEFAULT_PLAY_URL.to_owned(),
+                            gen,
+                        })
+                    }
+                },
             },
             "Back" => {
                 let was_player = matches!(self.screen, TvScreen::Player | TvScreen::PlayerOsd);
@@ -265,16 +297,26 @@ impl LiveState {
                 self.playback = "paused";
                 Some(MediaAction::SetPaused(true))
             }
-            "PlayPause" => {
-                if self.playback == "playing" {
+            "PlayPause" => match self.playback {
+                "playing" => {
                     self.playback = "paused";
                     Some(MediaAction::SetPaused(true))
-                } else {
+                }
+                "paused" => {
                     self.playback = "playing";
                     self.screen = TvScreen::Player;
                     Some(MediaAction::SetPaused(false))
                 }
-            }
+                _ => {
+                    self.playback = "playing";
+                    self.screen = TvScreen::Player;
+                    let gen = self.next_playback_gen();
+                    Some(MediaAction::LoadUrl {
+                        url: DEFAULT_PLAY_URL.to_owned(),
+                        gen,
+                    })
+                }
+            },
             "Stop" => {
                 self.playback = "stopped";
                 if matches!(self.screen, TvScreen::Player | TvScreen::PlayerOsd) {
@@ -390,12 +432,9 @@ impl LiveRuntime {
                     ("SetVolume", Some(MediaAction::SetVolume(level)))
                 }
             };
-            // HA-01: present the updated screen frame strictly BEFORE dispatching
-            // media side effects (notably `stop_nonblocking()`).
-            if let Err(err) = guard.render_and_present() {
+            if let Err(err) = guard.present_and_dispatch(action) {
                 return vec![error_json(&err)];
             }
-            guard.dispatch_media_action(action);
             vec![guard.state_json(last_key)]
         });
 
@@ -487,8 +526,8 @@ fn dispatch_hardware_key(state: &Arc<Mutex<LiveState>>, key: KeyCode) {
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     let name = key_code_name(key);
     if let Some(action) = guard.apply_key(name) {
-        if guard.render_and_present().is_ok() {
-            guard.dispatch_media_action(action);
+        if let Err(err) = guard.present_and_dispatch(action) {
+            eprintln!("zephyr: hardware key render error: {err}");
         }
     }
 }
@@ -1136,5 +1175,123 @@ mod tests {
         assert_eq!(extract_json_key(r#"{"other":"val"}"#), None);
         assert_eq!(extract_json_key(r#"{}"#), None);
         assert_eq!(extract_json_key(r#"{"key":"Down",}"#), None);
+    }
+
+    struct StopCountingMedia {
+        stops: std::sync::atomic::AtomicUsize,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl LiveMediaPort for StopCountingMedia {
+        fn load_url(&self, _url: &str, _gen: PlaybackGen) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_paused(&self, _paused: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop_nonblocking(&self) -> Result<(), String> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("stop_nonblocking");
+            Ok(())
+        }
+        fn set_volume(&self, _volume: u8) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_muted(&self, _muted: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn present_and_dispatch_runs_stop_nonblocking_even_when_render_fails() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let media = Arc::new(StopCountingMedia {
+            stops: std::sync::atomic::AtomicUsize::new(0),
+            events: Arc::clone(&events),
+        });
+        let hook_events = Arc::clone(&events);
+        let on_present: Arc<dyn Fn(&str, u64) + Send + Sync> = Arc::new(move |_screen, _id| {
+            hook_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("present");
+        });
+
+        let mut state = LiveState::new(None, media.clone(), Some(on_present));
+        assert!(state.apply_key("Play").is_some());
+        state.fail_next_render = true;
+
+        let action = state.apply_key("Stop").expect("Stop must be recognized");
+        let res = state.present_and_dispatch(action);
+        assert!(res.is_err(), "expected injected render error");
+        assert_eq!(state.playback, "stopped");
+        assert_eq!(media.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *events.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["stop_nonblocking"]
+        );
+    }
+
+    #[test]
+    fn dispatch_hardware_key_runs_stop_nonblocking_even_when_render_fails() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let media = Arc::new(StopCountingMedia {
+            stops: std::sync::atomic::AtomicUsize::new(0),
+            events: Arc::clone(&events),
+        });
+        let hook_events = Arc::clone(&events);
+        let on_present: Arc<dyn Fn(&str, u64) + Send + Sync> = Arc::new(move |_screen, _id| {
+            hook_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("present");
+        });
+
+        let mut initial = LiveState::new(None, media.clone(), Some(on_present));
+        assert!(initial.apply_key("Play").is_some());
+        initial.fail_next_render = true;
+        let state = Arc::new(Mutex::new(initial));
+
+        dispatch_hardware_key(&state, KeyCode::Back);
+
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.playback, "stopped");
+        assert_eq!(media.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *events.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["stop_nonblocking"]
+        );
+    }
+
+    #[test]
+    fn present_and_dispatch_preserves_ha01_present_before_stop_order() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let media = Arc::new(StopCountingMedia {
+            stops: std::sync::atomic::AtomicUsize::new(0),
+            events: Arc::clone(&events),
+        });
+        let hook_events = Arc::clone(&events);
+        let on_present: Arc<dyn Fn(&str, u64) + Send + Sync> = Arc::new(move |_screen, _id| {
+            hook_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("present");
+        });
+
+        let mut state = LiveState::new(None, media.clone(), Some(on_present));
+        assert!(state.apply_key("Play").is_some());
+
+        let action = state.apply_key("Stop").expect("Stop must be recognized");
+        state
+            .present_and_dispatch(action)
+            .expect("normal present_and_dispatch should succeed");
+        assert_eq!(media.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *events.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["present", "stop_nonblocking"]
+        );
     }
 }
