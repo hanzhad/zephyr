@@ -353,3 +353,92 @@ fn play_pause_playpause_resumes_with_set_paused_false() {
 
     runtime.shutdown();
 }
+struct FailingLoadMediaPort;
+
+impl LiveMediaPort for FailingLoadMediaPort {
+    fn load_url(&self, _url: &str, _gen: PlaybackGen) -> Result<(), String> {
+        Err("bad url".to_owned())
+    }
+
+    fn set_paused(&self, _paused: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn stop_nonblocking(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_volume(&self, _volume: u8) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_muted(&self, _muted: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn play_home_stops_playback_and_calls_stop_nonblocking() {
+    let (_tmp, media, runtime) = start_runtime("play_home_stop");
+    let mut ws = ws_connect(runtime.local_addr().expect("local_addr"));
+
+    let r1 = send_cmd(&mut ws, r#"{"key":"Play"}"#, 1);
+    assert!(r1.contains(r#""screen":"player""#), "unexpected: {r1}");
+    assert!(r1.contains(r#""playback":"playing""#), "unexpected: {r1}");
+
+    let r2 = send_cmd(&mut ws, r#"{"key":"Home"}"#, 2);
+    assert!(r2.contains(r#""screen":"home""#), "unexpected: {r2}");
+    assert!(r2.contains(r#""playback":"stopped""#), "unexpected: {r2}");
+
+    let calls = media.calls();
+    assert_eq!(calls.len(), 2, "unexpected calls: {calls:?}");
+    assert!(matches!(calls[0], MediaCall::LoadUrl { .. }));
+    assert_eq!(calls[1], MediaCall::StopNonblocking);
+
+    runtime.shutdown();
+}
+
+#[test]
+fn failed_load_url_returns_ws_error_and_rolls_back_playback_to_stopped() {
+    let tmp = TempDir::new("failed_load_url");
+    let media: Arc<dyn LiveMediaPort> = Arc::new(FailingLoadMediaPort);
+    let cec: Arc<dyn CecInputPort> = Arc::new(FakeCecInput::unavailable("test"));
+    let evdev: Arc<dyn EvdevInputPort> = Arc::new(IdleEvdevInput);
+    let runtime = LiveRuntime::start_with_backends(
+        "127.0.0.1:0",
+        tmp.path(),
+        None,
+        media,
+        cec,
+        evdev,
+        None,
+    )
+    .expect("start_with_backends");
+    let mut ws = ws_connect(runtime.local_addr().expect("local_addr"));
+
+    let err_reply = send_cmd(&mut ws, r#"{"key":"Play"}"#, 1);
+    assert!(
+        err_reply.contains(r#""type":"error""#),
+        "expected error reply, got: {err_reply}"
+    );
+    assert!(
+        err_reply.contains("bad url"),
+        "expected error reason in reply, got: {err_reply}"
+    );
+
+    let state_reply = send_cmd(&mut ws, r#"{"key":"Up"}"#, 2);
+    assert!(
+        state_reply.contains(r#""type":"state""#),
+        "expected state reply, got: {state_reply}"
+    );
+    assert!(
+        state_reply.contains(r#""playback":"stopped""#),
+        "expected rolled-back playback stopped, got: {state_reply}"
+    );
+    assert!(
+        state_reply.contains(r#""screen":"home""#),
+        "expected rolled-back screen home, got: {state_reply}"
+    );
+
+    runtime.shutdown();
+}

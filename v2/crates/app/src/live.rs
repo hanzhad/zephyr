@@ -92,8 +92,14 @@ pub struct SmokeReport {
 }
 
 enum MediaAction {
-    LoadUrl { url: String, gen: PlaybackGen },
-    SetPaused(bool),
+    LoadUrl {
+        url: String,
+        gen: PlaybackGen,
+    },
+    SetPaused {
+        paused: bool,
+        prev_playback: &'static str,
+    },
     StopNonblocking,
     SetVolume(u8),
     SetMuted(bool),
@@ -189,17 +195,33 @@ impl LiveState {
         Ok(())
     }
 
-    fn dispatch_media_action(&self, action: Option<MediaAction>) {
+    fn dispatch_media_action(&mut self, action: Option<MediaAction>) -> Result<(), String> {
         let Some(action) = action else {
-            return;
+            return Ok(());
         };
-        let _ = match action {
-            MediaAction::LoadUrl { url, gen } => self.media.load_url(&url, gen),
-            MediaAction::SetPaused(paused) => self.media.set_paused(paused),
+        match action {
+            MediaAction::LoadUrl { url, gen } => {
+                if let Err(err) = self.media.load_url(&url, gen) {
+                    self.playback = "stopped";
+                    self.screen = TvScreen::Home;
+                    return Err(err);
+                }
+                Ok(())
+            }
+            MediaAction::SetPaused {
+                paused,
+                prev_playback,
+            } => {
+                if let Err(err) = self.media.set_paused(paused) {
+                    self.playback = prev_playback;
+                    return Err(err);
+                }
+                Ok(())
+            }
             MediaAction::StopNonblocking => self.media.stop_nonblocking(),
             MediaAction::SetVolume(vol) => self.media.set_volume(vol),
             MediaAction::SetMuted(muted) => self.media.set_muted(muted),
-        };
+        }
     }
 
     /// HA-01: present the updated screen frame strictly BEFORE dispatching
@@ -207,8 +229,13 @@ impl LiveState {
     /// runs if presentation fails so playback state never drifts from mpv.
     fn present_and_dispatch(&mut self, action: Option<MediaAction>) -> Result<(), String> {
         let render_res = self.render_and_present();
-        self.dispatch_media_action(action);
-        render_res
+        let media_res = self.dispatch_media_action(action);
+        match (render_res, media_res) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(r), Ok(())) => Err(r),
+            (Ok(()), Err(m)) => Err(m),
+            (Err(r), Err(m)) => Err(format!("{r}; {m}")),
+        }
     }
 
     fn apply_key(&mut self, key: &str) -> Option<Option<MediaAction>> {
@@ -248,12 +275,20 @@ impl LiveState {
                 TvScreen::Settings => None,
                 TvScreen::Player | TvScreen::PlayerOsd => match self.playback {
                     "playing" => {
+                        let prev_playback = self.playback;
                         self.playback = "paused";
-                        Some(MediaAction::SetPaused(true))
+                        Some(MediaAction::SetPaused {
+                            paused: true,
+                            prev_playback,
+                        })
                     }
                     "paused" => {
+                        let prev_playback = self.playback;
                         self.playback = "playing";
-                        Some(MediaAction::SetPaused(false))
+                        Some(MediaAction::SetPaused {
+                            paused: false,
+                            prev_playback,
+                        })
                     }
                     _ => {
                         self.playback = "playing";
@@ -282,7 +317,12 @@ impl LiveState {
             "Home" | "home" => {
                 self.screen = TvScreen::Home;
                 self.focus_index = 0;
-                None
+                if self.playback != "stopped" {
+                    self.playback = "stopped";
+                    Some(MediaAction::StopNonblocking)
+                } else {
+                    None
+                }
             }
             "Play" => {
                 self.playback = "playing";
@@ -294,18 +334,30 @@ impl LiveState {
                 })
             }
             "Pause" => {
+                let prev_playback = self.playback;
                 self.playback = "paused";
-                Some(MediaAction::SetPaused(true))
+                Some(MediaAction::SetPaused {
+                    paused: true,
+                    prev_playback,
+                })
             }
             "PlayPause" => match self.playback {
                 "playing" => {
+                    let prev_playback = self.playback;
                     self.playback = "paused";
-                    Some(MediaAction::SetPaused(true))
+                    Some(MediaAction::SetPaused {
+                        paused: true,
+                        prev_playback,
+                    })
                 }
                 "paused" => {
+                    let prev_playback = self.playback;
                     self.playback = "playing";
                     self.screen = TvScreen::Player;
-                    Some(MediaAction::SetPaused(false))
+                    Some(MediaAction::SetPaused {
+                        paused: false,
+                        prev_playback,
+                    })
                 }
                 _ => {
                     self.playback = "playing";
@@ -527,7 +579,7 @@ fn dispatch_hardware_key(state: &Arc<Mutex<LiveState>>, key: KeyCode) {
     let name = key_code_name(key);
     if let Some(action) = guard.apply_key(name) {
         if let Err(err) = guard.present_and_dispatch(action) {
-            eprintln!("zephyr: hardware key render error: {err}");
+            eprintln!("zephyr: hardware key error: {err}");
         }
     }
 }
