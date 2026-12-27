@@ -10,7 +10,7 @@ use audio::AudioRouter;
 use compositor::{Compositor, CompositorMode};
 use contracts::common::{KeyCode, RectU32};
 use contracts::display::SurfaceError;
-use contracts::os::AudioError;
+use contracts::os::{AudioError, OsEvent};
 use display::DisplayOutput;
 use hal_cec::CecInputPort;
 use hal_input::EvdevInputPort;
@@ -24,6 +24,8 @@ pub enum OsRuntimeError {
     Audio(AudioError),
     /// Error from the mpv playback facade or underlying driver.
     Player(MpvError),
+    /// Error from the display surface or compositor presentation path.
+    Surface(SurfaceError),
 }
 
 impl From<AudioError> for OsRuntimeError {
@@ -38,16 +40,57 @@ impl From<MpvError> for OsRuntimeError {
     }
 }
 
+impl From<SurfaceError> for OsRuntimeError {
+    fn from(err: SurfaceError) -> Self {
+        Self::Surface(err)
+    }
+}
+
 impl fmt::Display for OsRuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Audio(err) => write!(f, "audio error: {err:?}"),
             Self::Player(err) => write!(f, "player error: {err:?}"),
+            Self::Surface(err) => write!(f, "surface error: {err:?}"),
         }
     }
 }
 
 impl std::error::Error for OsRuntimeError {}
+
+/// Read-only snapshot of host system telemetry metrics.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TelemetrySnapshot {
+    pub cpu_percent: u8,
+    pub memory_used_mb: u64,
+    pub memory_total_mb: u64,
+    pub uptime_secs: u64,
+}
+
+/// Read-only port for sampling system telemetry without coupling to OS probes.
+pub trait SystemTelemetryPort: Send + Sync {
+    /// Returns the latest telemetry snapshot.
+    fn snapshot(&self) -> TelemetrySnapshot;
+}
+
+/// Zero-subprocess stub [`SystemTelemetryPort`] returning a deterministic snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StubSystemTelemetry {
+    snapshot: TelemetrySnapshot,
+}
+
+impl StubSystemTelemetry {
+    /// Creates a stub returning the provided snapshot.
+    pub fn new(snapshot: TelemetrySnapshot) -> Self {
+        Self { snapshot }
+    }
+}
+
+impl SystemTelemetryPort for StubSystemTelemetry {
+    fn snapshot(&self) -> TelemetrySnapshot {
+        self.snapshot.clone()
+    }
+}
 
 /// Facade coordinating display composition, audio routing, media playback,
 /// unified remote/keyboard input, and network status over OS port traits.
@@ -174,6 +217,33 @@ where
         let result = self.player.stop();
         self.compositor.set_mode(CompositorMode::UiOnly);
         result
+    }
+
+    /// Stops playback. When `immediate_ui_only` is `true`, atomically exits the
+    /// compositor to [`CompositorMode::UiOnly`] before calling `stop_nonblocking`,
+    /// propagating any [`SurfaceError`] without stopping the player.
+    pub fn stop_playback(&mut self, immediate_ui_only: bool) -> Result<(), OsRuntimeError> {
+        if immediate_ui_only {
+            self.compositor.exit_to_ui_only(&[])?;
+            self.player.stop_nonblocking()?;
+            Ok(())
+        } else {
+            self.stop()?;
+            Ok(())
+        }
+    }
+
+    /// Handles audio route loss by advancing the fallback chain and hot-switching
+    /// the player's live audio device without stopping playback.
+    pub fn handle_audio_route_lost(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> Result<Vec<OsEvent>, OsRuntimeError> {
+        let events = self.audio.handle_route_lost(reason)?;
+        if let Some(route) = self.audio.active_route() {
+            self.player.set_audio_device(&route.device_id.0)?;
+        }
+        Ok(events)
     }
 
     /// Returns the current network status snapshot from the Wi-Fi port.
