@@ -184,6 +184,7 @@ impl DevicePorts for StubDevicePorts {
     fn network_status(&self) -> Result<NetworkSnapshot, DeviceError> {
         Ok(NetworkSnapshot {
             connected: true,
+            interface: None,
             ssid: None,
             signal_dbm: None,
         })
