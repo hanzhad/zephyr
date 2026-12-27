@@ -361,8 +361,8 @@ impl CatalogHttpPort for LiveCatalogHttpPort {
         if path != "/api/v1/catalog/search" {
             return HttpResponse::new(404, "application/json", br#"{"error":"not found"}"#.to_vec());
         }
-        let q = extract_query_param(query, "q").unwrap_or("");
-        match self.store.search(q, DEFAULT_SEARCH_LIMIT) {
+        let q = extract_search_query(query);
+        match self.store.search(&q, DEFAULT_SEARCH_LIMIT) {
             Ok(hits) => {
                 let mut json = String::from("[");
                 for (i, hit) in hits.iter().enumerate() {
@@ -390,11 +390,9 @@ impl CatalogHttpPort for LiveCatalogHttpPort {
     }
 }
 
-fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=')?;
-        (k == key).then_some(v)
-    })
+fn extract_search_query(query: &str) -> String {
+    let raw = query.strip_prefix("q=").unwrap_or(query);
+    raw.replace('+', " ")
 }
 
 fn resolve_v1_data_dir() -> Option<PathBuf> {
