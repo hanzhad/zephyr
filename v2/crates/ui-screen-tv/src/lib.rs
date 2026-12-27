@@ -355,7 +355,7 @@ fn build_content_scene(w: u32, h: u32, active_label: &str, prefix: &str, content
         status_parts.push(content.playback_status.clone());
     }
     status_parts.push(vol_label);
-    let status_line = status_parts.join(" â€¢ ");
+    let status_line = status_parts.join(" \u{2022} ");
     children.push(text_node(&status_line, hero.x + 28, hero.y + hero.height.saturating_sub(24), 18.0, TEXT_MUTED));
 
     let shelf_y = (hero.y + hero.height + pad_y).min(h.saturating_sub(2));
