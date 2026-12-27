@@ -50,10 +50,15 @@ use userstate::MemUserState;
 use vault::MemVault;
 
 mod live;
+mod smoke;
 
 pub use live::{
-    load_ui_remote_pwa_html, run_audio_smoke_candidates, run_smoke, start_live_server, AppError,
-    LiveRuntime, SmokeReport, ALSA_HDMI_CANDIDATES,
+    load_ui_remote_pwa_html, run_audio_smoke_candidates, run_audio_smoke_candidates_with,
+    run_smoke, start_live_server, AppError, LiveRuntime, SmokeReport, ALSA_HDMI_CANDIDATES,
+};
+pub use smoke::{
+    run_smoke_all_with_probes, run_smoke_cli_with_probes, run_smoke_with_probes, RealSmokeProbes,
+    SmokeProbeOutcome, SmokeProbes, SmokeSummary,
 };
 
 /// Hardware smoke-test targets selectable via `--smoke <target>`.
@@ -75,7 +80,7 @@ impl SmokeTarget {
             "audio-hdmi" => Ok(Self::AudioHdmi),
             "audio-jack" => Ok(Self::AudioJack),
             "display-hdmi" => Ok(Self::DisplayHdmi),
-            "compositor" => Ok(Self::Compositor),
+            "compositor" | "mpv-compositor" => Ok(Self::Compositor),
             "hal-cec" => Ok(Self::HalCec),
             "hal-input" => Ok(Self::HalInput),
             "hal-wifi" => Ok(Self::HalWifi),
@@ -107,6 +112,8 @@ pub enum AppMode {
         bind_addr: String,
         data_dir: PathBuf,
     },
+    /// Run all 7 hardware smoke checks and report per-probe pass/fail summary.
+    SmokeAll,
     /// Targeted hardware smoke check.
     Smoke(SmokeTarget),
 }
@@ -134,6 +141,7 @@ pub fn parse_args(args: &[&str]) -> Result<AppMode, String> {
         }
         ["--live"] => Err("missing bind_addr and data_dir after --live".to_owned()),
         ["--live", _] => Err("missing data_dir after --live <bind_addr>".to_owned()),
+        ["--smoke", "all"] => Ok(AppMode::SmokeAll),
         ["--smoke", target] => SmokeTarget::parse(target).map(AppMode::Smoke),
         ["--smoke"] => Err("missing target after --smoke".to_owned()),
         [] => Err("expected --sim, --live <bind_addr> <data_dir>, or --smoke <target>".to_owned()),

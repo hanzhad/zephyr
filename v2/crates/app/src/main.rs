@@ -1,6 +1,9 @@
 use std::process::ExitCode;
 
-use app::{build_sim_app, parse_args, run_smoke, AppMode, LiveRuntime};
+use app::{
+    build_sim_app, parse_args, run_smoke_all_with_probes, run_smoke_with_probes, AppMode,
+    LiveRuntime, RealSmokeProbes,
+};
 use display::{CompositorMode, DisplayOutput};
 use hal_drm_egl::LinuxFbScanout;
 use ui_screen_tv::TvScreen;
@@ -14,7 +17,7 @@ fn main() -> ExitCode {
         Err(err) => {
             eprintln!("error: {err}");
             eprintln!(
-                "usage: app --sim | --live <bind_addr> <data_dir> | --smoke <audio-hdmi|audio-jack|display-hdmi|compositor|hal-cec|hal-input|hal-wifi>"
+                "usage: app --sim | --live <bind_addr> <data_dir> | --smoke <all|mpv-compositor|compositor|display-hdmi|audio-hdmi|audio-jack|hal-cec|hal-input|hal-wifi>"
             );
             return ExitCode::from(2);
         }
@@ -58,15 +61,23 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        AppMode::Smoke(target) => match run_smoke(target) {
-            Ok(report) => {
-                println!("smoke {}: ok ({})", report.target.as_str(), report.detail);
-                ExitCode::SUCCESS
+        AppMode::SmokeAll => {
+            let summary = run_smoke_all_with_probes(&RealSmokeProbes);
+            if summary.all_passed() {
+                println!("{}", summary.format_summary());
+            } else {
+                eprintln!("{}", summary.format_summary());
             }
-            Err(err) => {
-                eprintln!("smoke {}: failed ({err})", target.as_str());
-                ExitCode::FAILURE
+            ExitCode::from(summary.exit_code())
+        }
+        AppMode::Smoke(target) => {
+            let summary = run_smoke_with_probes(target, &RealSmokeProbes);
+            if summary.all_passed() {
+                println!("{}", summary.format_summary());
+            } else {
+                eprintln!("{}", summary.format_summary());
             }
-        },
+            ExitCode::from(summary.exit_code())
+        }
     }
 }

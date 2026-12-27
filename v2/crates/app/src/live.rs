@@ -612,6 +612,19 @@ pub fn run_audio_smoke_candidates(
     target: SmokeTarget,
     candidates: &[&str],
 ) -> Result<SmokeReport, AppError> {
+    run_audio_smoke_candidates_with(target, candidates, |dev| LinuxAlsaBackend::new(dev))
+}
+
+/// Runs audio smoke checks against `candidates` using an injectable backend factory.
+pub fn run_audio_smoke_candidates_with<F, B>(
+    target: SmokeTarget,
+    candidates: &[&str],
+    make_backend: F,
+) -> Result<SmokeReport, AppError>
+where
+    F: Fn(&str) -> B,
+    B: AlsaPcmPort,
+{
     if candidates.is_empty() {
         return Err(AppError::Backend {
             target: target.as_str(),
@@ -620,7 +633,8 @@ pub fn run_audio_smoke_candidates(
     }
     let mut failures = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        match run_audio_smoke(target, candidate) {
+        let backend = make_backend(candidate);
+        match run_audio_smoke_with(target, candidate, &backend) {
             Ok(report) => return Ok(report),
             Err(err) => failures.push(err.to_string()),
         }
@@ -633,6 +647,14 @@ pub fn run_audio_smoke_candidates(
 
 fn run_audio_smoke(target: SmokeTarget, device_name: &str) -> Result<SmokeReport, AppError> {
     let backend = LinuxAlsaBackend::new(device_name);
+    run_audio_smoke_with(target, device_name, &backend)
+}
+
+fn run_audio_smoke_with(
+    target: SmokeTarget,
+    device_name: &str,
+    backend: &dyn AlsaPcmPort,
+) -> Result<SmokeReport, AppError> {
     let device_id = DeviceId(device_name.to_owned());
     let samples = generate_sine_440hz_pcm(48_000, 100, 8_000);
 
@@ -756,50 +778,33 @@ fn run_wifi_smoke(target: SmokeTarget) -> SmokeReport {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use contracts::os::AudioError;
+    use hal_alsa::AlsaPcmSink;
 
-    struct PathGuard(Option<std::ffi::OsString>);
+    struct StubAlsaSink;
 
-    impl Drop for PathGuard {
-        fn drop(&mut self) {
-            if let Some(prev) = self.0.take() {
-                std::env::set_var("PATH", prev);
-            } else {
-                std::env::remove_var("PATH");
-            }
+    impl AlsaPcmSink for StubAlsaSink {
+        fn open(&self, _device_name: &str, _sample_rate_hz: u32, _channels: u16) -> Result<(), AudioError> {
+            Ok(())
+        }
+        fn write_frames(&self, _device_name: &str, frames: &[i16]) -> Result<usize, AudioError> {
+            Ok(frames.len())
+        }
+        fn drain(&self, _device_name: &str) -> Result<(), AudioError> {
+            panic!("run_audio_smoke must not call drain")
+        }
+        fn close(&self, _device_name: &str) -> Result<(), AudioError> {
+            Ok(())
         }
     }
 
     #[test]
-    fn run_audio_smoke_succeeds_with_stub_aplay_without_drain() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let tmp_dir = std::env::temp_dir().join(format!("zephyr-app-aplay-stub-{stamp}"));
-        fs::create_dir_all(&tmp_dir).expect("create temp dir");
-        let stub = tmp_dir.join("aplay");
-        fs::write(&stub, "#!/bin/sh\ncat >/dev/null\nexit 0\n").expect("write stub aplay");
-        let mut perms = fs::metadata(&stub).expect("stub metadata").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&stub, perms).expect("chmod stub aplay");
-
-        let prev_path = std::env::var_os("PATH");
-        let mut new_path = tmp_dir.as_os_str().to_owned();
-        if let Some(ref existing) = prev_path {
-            new_path.push(":");
-            new_path.push(existing);
-        }
-        let _guard = PathGuard(prev_path);
-        std::env::set_var("PATH", new_path);
-
-        let report = run_audio_smoke(SmokeTarget::AudioHdmi, "stub:hdmi")
-            .expect("run_audio_smoke should succeed with stub aplay");
+    fn run_audio_smoke_succeeds_with_stub_alsa_sink_without_drain() {
+        let backend = LinuxAlsaBackend::with_sink("stub:hdmi", Arc::new(StubAlsaSink));
+        let report = run_audio_smoke_with(SmokeTarget::AudioHdmi, "stub:hdmi", &backend)
+            .expect("run_audio_smoke_with should succeed with stub ALSA sink");
         assert_eq!(report.target, SmokeTarget::AudioHdmi);
         assert!(report.detail.contains("wrote 4800 PCM frames"), "got {}", report.detail);
-
-        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
