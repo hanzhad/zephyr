@@ -214,6 +214,14 @@ pub trait MpvDriver {
     fn stop(&mut self) -> Result<(), MpvError>;
     /// Releases the attached video handle, if any.
     fn release_video_handle(&mut self) -> Result<(), MpvError>;
+    /// Requests a non-blocking stop; defaults to synchronous [`Self::stop`].
+    fn stop_nonblocking(&mut self) -> Result<(), MpvError> {
+        self.stop()
+    }
+    /// Hot-switches the live audio output device; no-op by default.
+    fn set_audio_device(&mut self, _device: &str) -> Result<(), MpvError> {
+        Ok(())
+    }
 }
 
 /// In-memory fake implementation of [`MpvDriver`] for deterministic tests.
@@ -475,6 +483,19 @@ impl<D: MpvDriver> MpvPlayer<D> {
         self.video_handle = None;
         self.state = PlaybackState::Idle;
         self.driver.release_video_handle()
+    }
+
+    /// Stops playback without blocking, clearing any video handle and resetting to `Idle`.
+    pub fn stop_nonblocking(&mut self) -> Result<(), MpvError> {
+        self.driver.stop_nonblocking()?;
+        self.video_handle = None;
+        self.state = PlaybackState::Idle;
+        Ok(())
+    }
+
+    /// Hot-switches the live audio output device without stopping playback.
+    pub fn set_audio_device(&mut self, device: &str) -> Result<(), MpvError> {
+        self.driver.set_audio_device(device)
     }
 }
 
