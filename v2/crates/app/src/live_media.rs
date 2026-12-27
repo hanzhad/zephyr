@@ -60,8 +60,9 @@ impl LiveMediaPort for LibMpvLiveMediaPort {
 
 pub(crate) fn open_default_media_port() -> Arc<dyn LiveMediaPort> {
     #[cfg(unix)]
-    if let Ok(port) = LibMpvLiveMediaPort::open_default() {
-        return Arc::new(port);
+    match LibMpvLiveMediaPort::open_default() {
+        Ok(port) => return Arc::new(port),
+        Err(err) => eprintln!("warning: {err}; falling back to NoopLiveMediaPort"),
     }
     Arc::new(NoopLiveMediaPort)
 }
