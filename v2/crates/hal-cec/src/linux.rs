@@ -17,8 +17,17 @@ const CEC_MAX_MSG_SIZE: usize = 16;
 /// Linux `<fcntl.h>` open flag bits required when opening `/dev/cec*`.
 pub const CEC_OPEN_FLAGS_RDWR_NONBLOCK: i32 = 0x802; // O_RDWR (0x2) | O_NONBLOCK (0x800)
 
+/// Linux `<linux/cec.h>` `CEC_MODE_INITIATOR` bit passed via `CEC_S_MODE`.
+pub const CEC_MODE_INITIATOR: u32 = 0x01;
+
 /// Linux `<linux/cec.h>` `CEC_MODE_FOLLOWER` bit passed via `CEC_S_MODE`.
 pub const CEC_MODE_FOLLOWER: u32 = 0x10;
+
+/// Combined `CEC_MODE_INITIATOR | CEC_MODE_FOLLOWER` mode required by `vc4_hdmi`.
+pub const CEC_MODE_INITIATOR_FOLLOWER: u32 = CEC_MODE_INITIATOR | CEC_MODE_FOLLOWER;
+
+/// Default Linux HDMI-CEC character device path.
+pub const DEFAULT_CEC_DEVICE: &str = "/dev/cec0";
 
 /// Linux `<linux/cec.h>` `CEC_S_MODE` ioctl request (`_IOW('a', 9, __u32)`).
 pub const CEC_IOCTL_S_MODE: u64 = 0x4004_6109;
@@ -240,7 +249,7 @@ impl LinuxCecInput {
             let api: Arc<dyn CecFdApi> = Arc::new(LinuxCecFdApi);
             let fd = api.open(&device_path, CEC_OPEN_FLAGS_RDWR_NONBLOCK)?;
             let handle = Arc::new(CecFdHandle { api, fd });
-            match LinuxCecFdApi::set_mode_raw(handle.fd, CEC_MODE_FOLLOWER) {
+            match LinuxCecFdApi::set_mode_raw(handle.fd, CEC_MODE_INITIATOR_FOLLOWER) {
                 Ok(()) => Ok(Self {
                     device_path,
                     fd_handle: Some(handle),
@@ -278,7 +287,7 @@ impl LinuxCecInput {
         let device_path = device_path.into();
         let fd = api.open(&device_path, CEC_OPEN_FLAGS_RDWR_NONBLOCK)?;
         let handle = Arc::new(CecFdHandle { api, fd });
-        handle.api.set_mode(handle.fd, CEC_MODE_FOLLOWER)?;
+        handle.api.set_mode(handle.fd, CEC_MODE_INITIATOR_FOLLOWER)?;
         Ok(Self {
             device_path,
             fd_handle: Some(handle),
