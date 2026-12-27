@@ -429,3 +429,137 @@ fn persists_catalog_epg_and_search_across_reopen() {
 
     cleanup_db_files(&path);
 }
+
+#[test]
+fn open_repairs_v2_backfill_when_migrations_already_applied() {
+    use sqlite_core::{Migration, SqlValue, SqliteDb};
+
+    const V1_AND_V2: &[Migration] = &[
+        Migration {
+            version: 1,
+            name: "catalog_sqlite_v1",
+            sql: "
+                CREATE TABLE IF NOT EXISTS catalog_meta (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    revision INTEGER NOT NULL
+                );
+                INSERT OR IGNORE INTO catalog_meta (id, revision) VALUES (1, 0);
+                CREATE TABLE IF NOT EXISTS catalog_items (
+                    provider TEXT NOT NULL, scope TEXT NOT NULL, item_id TEXT NOT NULL,
+                    title TEXT NOT NULL, payload_json TEXT NOT NULL, revision INTEGER NOT NULL,
+                    tombstoned INTEGER NOT NULL DEFAULT 0, fetched_at_epoch_sec INTEGER NOT NULL,
+                    ttl_sec INTEGER NOT NULL, etag TEXT,
+                    PRIMARY KEY (provider, scope, item_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_catalog_items_active
+                    ON catalog_items (provider, scope, tombstoned);
+                CREATE TABLE IF NOT EXISTS epg_entries (
+                    provider TEXT NOT NULL, day_utc TEXT NOT NULL, channel_id TEXT NOT NULL,
+                    start_epoch_sec INTEGER NOT NULL, end_epoch_sec INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL, revision INTEGER NOT NULL,
+                    tombstoned INTEGER NOT NULL DEFAULT 0, fetched_at_epoch_sec INTEGER NOT NULL,
+                    ttl_sec INTEGER NOT NULL, etag TEXT,
+                    PRIMARY KEY (provider, day_utc, channel_id, start_epoch_sec, end_epoch_sec)
+                );
+                CREATE INDEX IF NOT EXISTS idx_epg_entries_active
+                    ON epg_entries (provider, day_utc, channel_id, tombstoned);
+            ",
+        },
+        Migration {
+            version: 2,
+            name: "catalog_sqlite_v2_fts5",
+            sql: "
+                ALTER TABLE catalog_items ADD COLUMN title_norm TEXT NOT NULL DEFAULT '';
+                CREATE INDEX IF NOT EXISTS idx_catalog_items_item_id ON catalog_items (item_id);
+                CREATE VIRTUAL TABLE IF NOT EXISTS catalog_items_fts USING fts5(
+                    title_norm, tokenize='unicode61 remove_diacritics 0', prefix='2 3'
+                );
+            ",
+        },
+    ];
+
+    let path = unique_db_path("crash-recovery-v2");
+    cleanup_db_files(&path);
+
+    let provider = ProviderId("provider-crash".to_owned());
+    let kyiv = item(&provider, "ua-kyiv", MediaKind::Movie, "Київ вечірній");
+    let solaris = item(&provider, "m-solaris", MediaKind::Movie, "Solaris 1972");
+    let ghost = item(&provider, "ch-ghost", MediaKind::LiveChannel, "Ghost Channel");
+
+    {
+        let db = SqliteDb::open(&path).expect("open db");
+        assert_eq!(db.run_migrations(&V1_AND_V2[..1]).expect("apply v1"), 1);
+
+        db.with_transaction(|tx| {
+            for (media, tombstoned) in [(&kyiv, 0_i64), (&solaris, 0_i64), (&ghost, 1_i64)] {
+                let payload = serde_json::to_string(media).expect("encode MediaItem");
+                tx.execute(
+                    "INSERT INTO catalog_items (
+                        provider, scope, item_id, title, payload_json, revision,
+                        tombstoned, fetched_at_epoch_sec, ttl_sec, etag
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, 1700000000, 300, 'v1');",
+                    &[
+                        SqlValue::Text(media.provider.0.clone()),
+                        SqlValue::Text("vod".to_owned()),
+                        SqlValue::Text(media.id.clone()),
+                        SqlValue::Text(media.title.clone()),
+                        SqlValue::Text(payload),
+                        SqlValue::Integer(tombstoned),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("insert v1 rows");
+
+        // Simulate crash right after v2 migration commits, before backfill_v2_fts runs.
+        assert_eq!(db.run_migrations(V1_AND_V2).expect("apply v2"), 1);
+        assert_eq!(
+            db.query_i64("SELECT COUNT(*) FROM catalog_items_fts;")
+                .expect("count fts before open"),
+            0
+        );
+        assert_eq!(
+            db.query_i64("SELECT COUNT(*) FROM catalog_items WHERE title_norm = '';")
+                .expect("count empty title_norm before open"),
+            3
+        );
+    }
+
+    // Subsequent open sees applied == 0 and must still repair title_norm and FTS rows.
+    let store = SqliteCatalogStore::open(&path).expect("open after simulated crash");
+
+    let kyiv_hits = store
+        .search("київ вечірній", 10)
+        .expect("search Ukrainian title after recovery");
+    assert_eq!(kyiv_hits.len(), 1);
+    assert_eq!(kyiv_hits[0].id, "ua-kyiv");
+    assert_eq!(kyiv_hits[0].title, "Київ вечірній");
+
+    let solaris_hits = store
+        .search("solaris", 10)
+        .expect("search ASCII title after recovery");
+    assert_eq!(solaris_hits.len(), 1);
+    assert_eq!(solaris_hits[0].id, "m-solaris");
+
+    assert!(
+        store
+            .search("ghost", 10)
+            .expect("search tombstoned title")
+            .is_empty(),
+        "tombstoned row must remain excluded from search"
+    );
+
+    drop(store);
+
+    // Reopening again stays idempotent and keeps search results intact.
+    let reopened = SqliteCatalogStore::open(&path).expect("reopen after recovery");
+    assert_eq!(reopened.search("київ", 10).expect("reopen search").len(), 1);
+    assert_eq!(
+        reopened.search("solaris", 10).expect("reopen search").len(),
+        1
+    );
+
+    drop(reopened);
+    cleanup_db_files(&path);
+}
