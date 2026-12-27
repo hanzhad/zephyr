@@ -258,7 +258,8 @@ impl LiveRuntime {
             vec![guard.state_json(key)]
         });
 
-        let server = WsServer::bind_with_handler(bind_addr, load_ui_remote_pwa_html(), on_message)
+        let pwa_html = load_ui_remote_pwa_html()?;
+        let server = WsServer::bind_with_handler(bind_addr, pwa_html, on_message)
             .map_err(|err| AppError::Backend {
                 target: "live",
                 reason: format!("failed to bind websocket server on {bind_addr}: {err}"),
@@ -293,79 +294,57 @@ impl LiveRuntime {
     }
 }
 
-fn load_ui_remote_pwa_html() -> String {
+/// Resolves and reads the canonical `ui-remote-pwa` `index.html` asset.
+///
+/// Resolution order (independent of current working directory):
+/// 1. Explicit `ZEPHYR_REMOTE_PWA_DIR` environment variable -> `<dir>/index.html`.
+/// 2. Compile-time anchored canonical paths under `CARGO_MANIFEST_DIR`:
+///    - `../../ui/packages/ui-remote-pwa/dist/index.html`
+///    - `../../ui/packages/ui-remote-pwa/index.html`
+///
+/// Returns an [`AppError::Backend`] when the asset cannot be found or is empty.
+pub fn load_ui_remote_pwa_html() -> Result<String, AppError> {
+    if let Some(dir) = std::env::var_os("ZEPHYR_REMOTE_PWA_DIR").filter(|v| !v.is_empty()) {
+        let path = Path::new(&dir).join("index.html");
+        let html = fs::read_to_string(&path).map_err(|err| AppError::Backend {
+            target: "live",
+            reason: format!(
+                "failed to load ui-remote-pwa from ZEPHYR_REMOTE_PWA_DIR ({}): {err}",
+                path.display()
+            ),
+        })?;
+        if html.trim().is_empty() {
+            return Err(AppError::Backend {
+                target: "live",
+                reason: format!("ui-remote-pwa asset is empty: {}", path.display()),
+            });
+        }
+        return Ok(html);
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
-        Path::new("ui/packages/ui-remote-pwa/dist/index.html"),
-        Path::new("v2/ui/packages/ui-remote-pwa/dist/index.html"),
+        manifest_dir.join("../../ui/packages/ui-remote-pwa/dist/index.html"),
+        manifest_dir.join("../../ui/packages/ui-remote-pwa/index.html"),
     ];
-    for path in candidates {
+    for path in &candidates {
         if let Ok(html) = fs::read_to_string(path) {
             if !html.trim().is_empty() {
-                return html;
+                return Ok(html);
             }
         }
     }
-    UI_REMOTE_PWA_SHELL.to_owned()
-}
 
-const UI_REMOTE_PWA_SHELL: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>Zephyr Remote (ui-remote-pwa)</title>
-<style>
-:root{color-scheme:dark;--bg:#0b0f17;--surface:#151c28;--border:#273248;--fg:#eef2f7;--accent:#38bdf8}
-*{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:18px;background:var(--bg);color:var(--fg);font:15px system-ui,-apple-system,sans-serif}
-.card{width:min(360px,100%);background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px}
-.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}
-button{padding:12px 10px;border:1px solid var(--border);border-radius:10px;background:#1c2536;color:var(--fg);font:600 14px system-ui,sans-serif}
-button:active{border-color:var(--accent)}
-.status{font-size:13px;color:#94a3b8}
-</style>
-</head>
-<body>
-<main class="card" data-app="ui-remote-pwa">
-  <div class="status" id="status">Connecting...</div>
-  <div class="grid">
-    <button data-key="Back">Back</button>
-    <button data-key="Up">Up</button>
-    <button data-key="Home">Home</button>
-    <button data-key="Left">Left</button>
-    <button data-key="Select">OK</button>
-    <button data-key="Right">Right</button>
-    <button data-key="VolDown">Vol -</button>
-    <button data-key="Down">Down</button>
-    <button data-key="VolUp">Vol +</button>
-    <button data-key="Play">Play</button>
-    <button data-key="Mute">Mute</button>
-    <button data-key="Stop">Stop</button>
-  </div>
-</main>
-<script>
-const statusEl = document.getElementById('status');
-const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-const ws = new WebSocket(`${proto}//${location.host}/ws`);
-ws.onopen = () => { statusEl.textContent = 'Connected'; };
-ws.onclose = () => { statusEl.textContent = 'Disconnected'; };
-ws.onmessage = (ev) => {
-  try {
-    const msg = JSON.parse(ev.data);
-    if (msg.screen) statusEl.textContent = `${msg.screen} · vol ${msg.volume ?? 0}%`;
-  } catch (_) {}
-};
-document.querySelectorAll('button[data-key]').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ key: btn.dataset.key }));
-    }
-  });
-});
-</script>
-</body>
-</html>
-"#;
+    let searched = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(AppError::Backend {
+        target: "live",
+        reason: format!("ui-remote-pwa index.html not found; searched: {searched}"),
+    })
+}
 
 fn screen_slug(screen: TvScreen) -> &'static str {
     match screen {

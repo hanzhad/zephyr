@@ -14,10 +14,12 @@ use bytes::Bytes;
 use catalog::{CatalogReadPort, MemCatalog};
 use compositor::Compositor;
 use contracts::common::{AssetId, AssetVariant, DeviceId, RectU32};
-use contracts::data::{AssetLookupPort, DataError};
+use contracts::data::{AssetLookupPort, CatalogIngestPort, DataError, FreshnessMeta};
 use contracts::display::{SurfaceError, ViewportSpec};
 use contracts::os::{AudioError, AudioOutputKind, AudioRoute};
-use contracts::provider::{EpgEntry, ProviderError, ProviderId, ResolvedStream};
+use contracts::provider::{
+    DrmScheme, EpgEntry, MediaKind, MediaProvider, ProviderError, ProviderId, ResolvedStream,
+};
 use data_bundle::DataBundle;
 use display::{CompositorMode, DisplayOutput, VideoInteropToken};
 use display_sim::SimDisplayOutput;
@@ -35,7 +37,7 @@ use kernel_eventbus::EventBus;
 use kernel_playback::PlaybackService;
 use kernel_ports::fake::FakeClock;
 use kernel_ports::{OsCommandPort, PlaySpec, PortError};
-use kernel_router::KernelRouter;
+use kernel_router::{KernelRouter, RouterCommand};
 use kernel_transport_inproc::InProcTransport;
 use os_runtime::OsRuntime;
 use player_mpv::{FakeMpvDriver, MpvPlayer};
@@ -50,8 +52,8 @@ use vault::MemVault;
 mod live;
 
 pub use live::{
-    run_audio_smoke_candidates, run_smoke, start_live_server, AppError, LiveRuntime, SmokeReport,
-    ALSA_HDMI_CANDIDATES,
+    load_ui_remote_pwa_html, run_audio_smoke_candidates, run_smoke, start_live_server, AppError,
+    LiveRuntime, SmokeReport, ALSA_HDMI_CANDIDATES,
 };
 
 /// Hardware smoke-test targets selectable via `--smoke <target>`.
@@ -309,35 +311,88 @@ impl HttpTransport for OfflineHttpTransport {
     }
 }
 
-/// No-op [`OsCommandPort`] used by [`EffectExecutor`] in offline simulator mode.
-#[derive(Debug, Default)]
-pub struct SimOsCommandPort;
+/// Playback command recorded by [`SimOsCommandPort`] in offline simulator mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedOsCommand {
+    Play(PlaySpec),
+    Stop { expected_gen: u64 },
+    Pause { expected_gen: u64 },
+    Resume { expected_gen: u64 },
+    Seek { expected_gen: u64, position_sec: u64 },
+}
+
+/// Recording [`OsCommandPort`] used by [`EffectExecutor`] in offline simulator mode.
+#[derive(Debug, Default, Clone)]
+pub struct SimOsCommandPort {
+    commands: Arc<Mutex<Vec<RecordedOsCommand>>>,
+}
+
+impl SimOsCommandPort {
+    /// Creates a [`SimOsCommandPort`] backed by a shared command log.
+    pub fn new(commands: Arc<Mutex<Vec<RecordedOsCommand>>>) -> Self {
+        Self { commands }
+    }
+
+    fn record(&self, cmd: RecordedOsCommand) {
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cmd);
+    }
+
+    /// Returns a snapshot of all recorded OS commands.
+    pub fn recorded(&self) -> Vec<RecordedOsCommand> {
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
 
 impl OsCommandPort for SimOsCommandPort {
-    fn play(&self, _spec: PlaySpec) -> Result<(), PortError> {
+    fn play(&self, spec: PlaySpec) -> Result<(), PortError> {
+        self.record(RecordedOsCommand::Play(spec));
         Ok(())
     }
 
-    fn stop(&self, _expected_gen: u64) -> Result<(), PortError> {
+    fn stop(&self, expected_gen: u64) -> Result<(), PortError> {
+        self.record(RecordedOsCommand::Stop { expected_gen });
         Ok(())
     }
 
-    fn pause(&self, _expected_gen: u64) -> Result<(), PortError> {
+    fn pause(&self, expected_gen: u64) -> Result<(), PortError> {
+        self.record(RecordedOsCommand::Pause { expected_gen });
         Ok(())
     }
 
-    fn resume(&self, _expected_gen: u64) -> Result<(), PortError> {
+    fn resume(&self, expected_gen: u64) -> Result<(), PortError> {
+        self.record(RecordedOsCommand::Resume { expected_gen });
         Ok(())
     }
 
-    fn seek(&self, _expected_gen: u64, _position_sec: u64) -> Result<(), PortError> {
+    fn seek(&self, expected_gen: u64, position_sec: u64) -> Result<(), PortError> {
+        self.record(RecordedOsCommand::Seek {
+            expected_gen,
+            position_sec,
+        });
         Ok(())
     }
 }
 
-/// Offline [`StreamResolver`] returning `NotFound` for unresolved media IDs.
-#[derive(Debug, Default)]
-pub struct SimStreamResolver;
+/// Offline [`StreamResolver`] backed by [`SimDataBundle`].
+///
+/// Resolves known DRM-free catalog items to deterministic simulated HLS URLs,
+/// returns `DrmUnsupported` for DRM-protected items, and `NotFound` otherwise.
+pub struct SimStreamResolver {
+    data: Arc<SimDataBundle>,
+}
+
+impl SimStreamResolver {
+    /// Creates a resolver backed by the shared [`SimDataBundle`].
+    pub fn new(data: Arc<SimDataBundle>) -> Self {
+        Self { data }
+    }
+}
 
 impl StreamResolver for SimStreamResolver {
     fn resolve(
@@ -345,17 +400,38 @@ impl StreamResolver for SimStreamResolver {
         media_id: &str,
         _cancel: &AtomicBool,
     ) -> Result<ResolvedStream, ProviderError> {
-        Err(ProviderError::NotFound {
-            resource: media_id.to_owned(),
+        let item = self
+            .data
+            .find_item_by_id(media_id)
+            .map_err(|err| ProviderError::Network {
+                message: format!("sim catalog lookup failed: {err:?}"),
+            })?
+            .ok_or_else(|| ProviderError::NotFound {
+                resource: media_id.to_owned(),
+            })?;
+        if item.drm_scheme != DrmScheme::None {
+            return Err(ProviderError::DrmUnsupported {
+                scheme: item.drm_scheme,
+            });
+        }
+        Ok(ResolvedStream {
+            media_id: item.id.clone(),
+            uri: format!("https://stream.mock.test/{}.m3u8", item.id),
+            drm_scheme: DrmScheme::None,
+            expires_at_epoch_sec: Some(1_767_312_000),
+            is_live: item.kind == MediaKind::LiveChannel,
         })
     }
 }
 
 /// Composed offline simulator application owning the kernel, playback effect
-/// executor, UI screen host, and shared headless RGBA8 display output.
+/// executor, router feedback receiver, OS command log, UI screen host, and
+/// shared headless RGBA8 display output.
 pub struct SimApp {
     kernel: SimKernel,
     effects: EffectExecutor<SimOsCommandPort, SimStreamResolver>,
+    router_rx: mpsc::Receiver<RouterCommand>,
+    os_commands: Arc<Mutex<Vec<RecordedOsCommand>>>,
     screens: TvScreenHost,
     display: Arc<SimDisplayOutput>,
 }
@@ -381,6 +457,29 @@ impl SimApp {
         &mut self.effects
     }
 
+    /// Returns a snapshot of OS commands recorded by [`SimOsCommandPort`].
+    pub fn recorded_os_commands(&self) -> Vec<RecordedOsCommand> {
+        self.os_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Drains pending [`RouterCommand`]s emitted by [`EffectExecutor`] into
+    /// [`KernelRouter`], executes them, and returns the number drained.
+    pub fn drain_effect_commands(&mut self) -> usize {
+        let mut drained = 0;
+        while let Ok(cmd) = self.router_rx.try_recv() {
+            if self.kernel.router_mut().submit(cmd).is_ok() {
+                drained += 1;
+            }
+        }
+        if drained > 0 {
+            let _ = self.kernel.drain_all();
+        }
+        drained
+    }
+
     /// Returns a reference to the [`TvScreenHost`].
     pub fn screens(&self) -> &TvScreenHost {
         &self.screens
@@ -391,8 +490,9 @@ impl SimApp {
         &self.display
     }
 
-    /// Idempotently shuts down the application kernel.
+    /// Drains pending effect commands and idempotently shuts down the kernel.
     pub fn shutdown(&mut self) {
+        self.drain_effect_commands();
         self.kernel.shutdown();
     }
 }
@@ -419,8 +519,22 @@ pub fn build_sim_app() -> SimApp {
         ["mock".to_owned(), "sweettv".to_owned(), "youtube".to_owned()],
     ));
 
+    let mock_provider = Arc::new(MockProvider::default_fixture());
+    if let Ok(items) = mock_provider.fetch_catalog("all") {
+        let _ = data.commit_catalog_batch(
+            mock_provider.provider_id(),
+            "all",
+            items,
+            FreshnessMeta {
+                fetched_at_epoch_sec: 0,
+                ttl_sec: 3600,
+                etag: Some("sim-mock-fixture".to_owned()),
+            },
+        );
+    }
+
     let mut providers = ProviderRegistry::new();
-    providers.register(Arc::new(MockProvider::default_fixture()));
+    providers.register(mock_provider);
     let sweettv_http = HostScopedHttp::new(
         OfflineHttpTransport,
         HostPolicy::from_allowed_hosts(["api.sweet.tv", "*.sweet.tv"]),
@@ -446,20 +560,24 @@ pub fn build_sim_app() -> SimApp {
         FakeClock::new(0, 0),
     );
     let router = KernelRouter::new(playback, device, catalog, eventbus);
+    let resolver_data = Arc::clone(&data);
     let kernel = KernelBuilder::new(router, os_runtime, data, providers)
         .with_transport(InProcTransport::new())
         .build();
 
-    let (router_tx, _router_rx) = mpsc::channel();
+    let (router_tx, router_rx) = mpsc::channel();
+    let os_commands = Arc::new(Mutex::new(Vec::new()));
     let effects = EffectExecutor::new(
-        Arc::new(SimOsCommandPort),
-        Arc::new(SimStreamResolver),
+        Arc::new(SimOsCommandPort::new(Arc::clone(&os_commands))),
+        Arc::new(SimStreamResolver::new(resolver_data)),
         router_tx,
     );
 
     SimApp {
         kernel,
         effects,
+        router_rx,
+        os_commands,
         screens,
         display,
     }
