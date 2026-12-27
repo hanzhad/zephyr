@@ -5,18 +5,21 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use catalog_sqlite::SqliteCatalogStore;
-use contracts::common::{DeviceId, KeyCode, RectU32};
+use contracts::common::{DeviceId, KeyCode, PlaybackGen, RectU32};
 use contracts::data::DataError;
 use contracts::display::{ColorRgba, DrawOp, UiFrame, ViewportSpec};
 use contracts::kernel::{AudioControlCmd, ClientCommand};
 use display_sim::SimDisplayOutput;
 use hal_alsa::{generate_sine_440hz_pcm, AlsaPcmPort, LinuxAlsaBackend};
-use hal_cec::LinuxCecInput;
+use hal_cec::{CecError, CecInputPort, LinuxCecInput};
 use hal_drm_egl::{DrmDisplayBackend, LinuxDrmBackend, LinuxFbScanout};
-use hal_input::LinuxEvdevInput;
+use hal_input::{EvdevInputPort, LinuxEvdevInput};
 use hal_wifi::{LinuxWifiStatus, WifiStatusPort};
 use kernel_transport_ws::{
     decode_command_frame, extract_raw_query_param, CatalogHttpPort, FrameError, HttpResponse,
@@ -27,6 +30,9 @@ use player_mpv::LinuxMpvDriver;
 use ui_screen_tv::{TvScreen, TvScreenHost};
 use userstate_sqlite::SqliteUserStateStore;
 
+use crate::live_media::{
+    open_default_cec_port, open_default_evdev_port, open_default_media_port, LiveMediaPort,
+};
 use crate::SmokeTarget;
 
 const DEFAULT_DRM_CARD: &str = "/dev/dri/card0";
@@ -43,6 +49,8 @@ const HEADLESS_WIDTH: u32 = 320;
 const HEADLESS_HEIGHT: u32 = 180;
 const MAX_FOCUS_INDEX: usize = 3;
 const INITIAL_VOLUME: u8 = 65;
+const DEFAULT_PLAY_URL: &str = "zephyr://live/default";
+const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 const LIVE_BG: ColorRgba = ColorRgba { r: 10, g: 14, b: 22, a: 255 };
 const LIVE_ACCENT: ColorRgba = ColorRgba { r: 86, g: 156, b: 255, a: 255 };
@@ -83,21 +91,36 @@ pub struct SmokeReport {
     pub detail: String,
 }
 
+enum MediaAction {
+    LoadUrl { url: String, gen: PlaybackGen },
+    SetPaused(bool),
+    StopNonblocking,
+    SetVolume(u8),
+    SetMuted(bool),
+}
+
 struct LiveState {
     screen: TvScreen,
     focus_index: usize,
     volume: u8,
     muted: bool,
     playback: &'static str,
+    playback_gen: PlaybackGen,
     frame_id: u64,
     presented_frames: u64,
     fb_scanout: Option<LinuxFbScanout>,
     display: SimDisplayOutput,
     screens: TvScreenHost,
+    media: Arc<dyn LiveMediaPort>,
+    on_present: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
 }
 
 impl LiveState {
-    fn new(fb_scanout: Option<LinuxFbScanout>) -> Self {
+    fn new(
+        fb_scanout: Option<LinuxFbScanout>,
+        media: Arc<dyn LiveMediaPort>,
+        on_present: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
+    ) -> Self {
         let (width, height) = fb_scanout
             .as_ref()
             .map(|fb| (fb.width(), fb.height()))
@@ -113,12 +136,20 @@ impl LiveState {
             volume: INITIAL_VOLUME,
             muted: false,
             playback: "stopped",
+            playback_gen: PlaybackGen(0),
             frame_id: 1,
             presented_frames: 0,
             fb_scanout,
             display: SimDisplayOutput::with_dimensions(width, height),
             screens: TvScreenHost::new(viewport),
+            media,
+            on_present,
         }
+    }
+
+    fn next_playback_gen(&mut self) -> PlaybackGen {
+        self.playback_gen = PlaybackGen(self.playback_gen.0.saturating_add(1));
+        self.playback_gen
     }
 
     fn render_and_present(&mut self) -> Result<(), String> {
@@ -140,15 +171,38 @@ impl LiveState {
             fb.present_rgba(fb.width(), fb.height(), &pixels)
                 .map_err(|err| format!("framebuffer present failed: {err}"))?;
         }
+        let presented_id = self.frame_id;
+        if let Some(ref hook) = self.on_present {
+            hook(screen_slug(self.screen), presented_id);
+        }
         self.frame_id = self.frame_id.saturating_add(1);
         self.presented_frames = self.presented_frames.saturating_add(1);
         Ok(())
     }
 
-    fn apply_key(&mut self, key: &str) -> bool {
-        match key {
-            "Up" | "Left" => self.focus_index = self.focus_index.saturating_sub(1),
-            "Down" | "Right" => self.focus_index = (self.focus_index + 1).min(MAX_FOCUS_INDEX),
+    fn dispatch_media_action(&self, action: Option<MediaAction>) {
+        let Some(action) = action else {
+            return;
+        };
+        let _ = match action {
+            MediaAction::LoadUrl { url, gen } => self.media.load_url(&url, gen),
+            MediaAction::SetPaused(paused) => self.media.set_paused(paused),
+            MediaAction::StopNonblocking => self.media.stop_nonblocking(),
+            MediaAction::SetVolume(vol) => self.media.set_volume(vol),
+            MediaAction::SetMuted(muted) => self.media.set_muted(muted),
+        };
+    }
+
+    fn apply_key(&mut self, key: &str) -> Option<Option<MediaAction>> {
+        let action = match key {
+            "Up" | "Left" => {
+                self.focus_index = self.focus_index.saturating_sub(1);
+                None
+            }
+            "Down" | "Right" => {
+                self.focus_index = (self.focus_index + 1).min(MAX_FOCUS_INDEX);
+                None
+            }
             "Select" => match self.screen {
                 TvScreen::Home => {
                     self.screen = match self.focus_index {
@@ -158,6 +212,7 @@ impl LiveState {
                         _ => TvScreen::Player,
                     };
                     self.focus_index = 0;
+                    None
                 }
                 TvScreen::Catalog
                 | TvScreen::Search
@@ -166,54 +221,83 @@ impl LiveState {
                 | TvScreen::Detail => {
                     self.screen = TvScreen::Player;
                     self.playback = "playing";
+                    let gen = self.next_playback_gen();
+                    Some(MediaAction::LoadUrl {
+                        url: DEFAULT_PLAY_URL.to_owned(),
+                        gen,
+                    })
                 }
-                TvScreen::Settings => {}
+                TvScreen::Settings => None,
                 TvScreen::Player | TvScreen::PlayerOsd => {
-                    self.playback = if self.playback == "playing" {
-                        "paused"
-                    } else {
-                        "playing"
-                    };
+                    let pause = self.playback == "playing";
+                    self.playback = if pause { "paused" } else { "playing" };
+                    Some(MediaAction::SetPaused(pause))
                 }
             },
             "Back" => {
+                let was_player = matches!(self.screen, TvScreen::Player | TvScreen::PlayerOsd);
                 if self.screen != TvScreen::Home {
                     self.screen = TvScreen::Home;
                 }
                 self.focus_index = 0;
+                if was_player {
+                    self.playback = "stopped";
+                    Some(MediaAction::StopNonblocking)
+                } else {
+                    None
+                }
             }
             "Home" | "home" => {
                 self.screen = TvScreen::Home;
                 self.focus_index = 0;
+                None
             }
             "Play" => {
                 self.playback = "playing";
                 self.screen = TvScreen::Player;
+                let gen = self.next_playback_gen();
+                Some(MediaAction::LoadUrl {
+                    url: DEFAULT_PLAY_URL.to_owned(),
+                    gen,
+                })
             }
-            "Pause" => self.playback = "paused",
+            "Pause" => {
+                self.playback = "paused";
+                Some(MediaAction::SetPaused(true))
+            }
             "PlayPause" => {
                 if self.playback == "playing" {
                     self.playback = "paused";
+                    Some(MediaAction::SetPaused(true))
                 } else {
                     self.playback = "playing";
                     self.screen = TvScreen::Player;
+                    Some(MediaAction::SetPaused(false))
                 }
             }
             "Stop" => {
                 self.playback = "stopped";
-                if self.screen == TvScreen::Player {
+                if matches!(self.screen, TvScreen::Player | TvScreen::PlayerOsd) {
                     self.screen = TvScreen::Home;
                 }
+                Some(MediaAction::StopNonblocking)
             }
             "VolUp" | "VolumeUp" => {
                 self.volume = self.volume.saturating_add(5).min(100);
                 self.muted = false;
+                Some(MediaAction::SetVolume(self.volume))
             }
-            "VolDown" | "VolumeDown" => self.volume = self.volume.saturating_sub(5),
-            "Mute" => self.muted = !self.muted,
-            _ => return false,
-        }
-        true
+            "VolDown" | "VolumeDown" => {
+                self.volume = self.volume.saturating_sub(5);
+                Some(MediaAction::SetVolume(self.volume))
+            }
+            "Mute" => {
+                self.muted = !self.muted;
+                Some(MediaAction::SetMuted(self.muted))
+            }
+            _ => return None,
+        };
+        Some(action)
     }
 
     fn state_json(&self, last_key: &str) -> String {
@@ -231,17 +315,42 @@ pub struct LiveRuntime {
     server: WsServer,
     state: Arc<Mutex<LiveState>>,
     fb_summary: String,
+    input_stop: Arc<AtomicBool>,
+    input_thread: Option<JoinHandle<()>>,
     _catalog: Arc<SqliteCatalogStore>,
     _userstate: SqliteUserStateStore,
 }
 
 impl LiveRuntime {
     /// Ensures `data_dir` exists, renders the initial `TvScreen::Home` frame,
-    /// and starts the HTTP/WebSocket remote server on `bind_addr`.
+    /// and starts the HTTP/WebSocket remote server on `bind_addr` with default
+    /// Linux media and hardware input backends (degrading gracefully if absent).
     pub fn start(
         bind_addr: &str,
         data_dir: &Path,
         fb_scanout: Option<LinuxFbScanout>,
+    ) -> Result<Self, AppError> {
+        Self::start_with_backends(
+            bind_addr,
+            data_dir,
+            fb_scanout,
+            open_default_media_port(),
+            open_default_cec_port(),
+            open_default_evdev_port(),
+            None,
+        )
+    }
+
+    /// Starts `LiveRuntime` with injected media playback, CEC/evdev input ports,
+    /// and an optional presentation hook invoked right after each frame is presented.
+    pub fn start_with_backends(
+        bind_addr: &str,
+        data_dir: &Path,
+        fb_scanout: Option<LinuxFbScanout>,
+        media: Arc<dyn LiveMediaPort>,
+        cec: Arc<dyn CecInputPort>,
+        evdev: Arc<dyn EvdevInputPort>,
+        on_present: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
     ) -> Result<Self, AppError> {
         fs::create_dir_all(data_dir).map_err(|err| AppError::Backend {
             target: "live",
@@ -253,7 +362,7 @@ impl LiveRuntime {
             .map(|fb| format!("fb={}x{}@{}bpp", fb.width(), fb.height(), fb.bpp()))
             .unwrap_or_else(|| "fb=absent".to_owned());
 
-        let mut initial_state = LiveState::new(fb_scanout);
+        let mut initial_state = LiveState::new(fb_scanout, media, on_present);
         initial_state
             .render_and_present()
             .map_err(|reason| AppError::Backend {
@@ -269,21 +378,24 @@ impl LiveRuntime {
                 Err(msg) => return vec![error_json(msg)],
             };
             let mut guard = handler_state.lock().unwrap_or_else(|e| e.into_inner());
-            let last_key = match cmd {
+            let (last_key, action) = match cmd {
                 WsCommand::Key(key) => {
-                    if !guard.apply_key(key) {
+                    let Some(action) = guard.apply_key(key) else {
                         return vec![r#"{"type":"error","message":"unknown key command"}"#.to_owned()];
-                    }
-                    key
+                    };
+                    (key, action)
                 }
                 WsCommand::SetVolume(level) => {
                     guard.volume = level;
-                    "SetVolume"
+                    ("SetVolume", Some(MediaAction::SetVolume(level)))
                 }
             };
+            // HA-01: present the updated screen frame strictly BEFORE dispatching
+            // media side effects (notably `stop_nonblocking()`).
             if let Err(err) = guard.render_and_present() {
                 return vec![error_json(&err)];
             }
+            guard.dispatch_media_action(action);
             vec![guard.state_json(last_key)]
         });
 
@@ -321,10 +433,25 @@ impl LiveRuntime {
             reason: format!("failed to bind websocket server on {bind_addr}: {err}"),
         })?;
 
+        let input_stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&input_stop);
+        let thread_state = Arc::clone(&state);
+        let input_thread = std::thread::Builder::new()
+            .name("zephyr-hw-input".to_owned())
+            .spawn(move || {
+                run_input_poll_loop(thread_stop, thread_state, cec, evdev);
+            })
+            .map_err(|err| AppError::Backend {
+                target: "live",
+                reason: format!("failed to spawn hardware input poller: {err}"),
+            })?;
+
         Ok(Self {
             server,
             state,
             fb_summary,
+            input_stop,
+            input_thread: Some(input_thread),
             _catalog: catalog,
             _userstate: userstate,
         })
@@ -346,9 +473,51 @@ impl LiveRuntime {
         &self.fb_summary
     }
 
-    /// Stops the HTTP/WebSocket server cleanly.
-    pub fn shutdown(self) {
+    /// Stops the hardware input poller thread and HTTP/WebSocket server cleanly.
+    pub fn shutdown(mut self) {
+        self.input_stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.input_thread.take() {
+            let _ = handle.join();
+        }
         self.server.shutdown();
+    }
+}
+
+fn dispatch_hardware_key(state: &Arc<Mutex<LiveState>>, key: KeyCode) {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let name = key_code_name(key);
+    if let Some(action) = guard.apply_key(name) {
+        if guard.render_and_present().is_ok() {
+            guard.dispatch_media_action(action);
+        }
+    }
+}
+
+fn run_input_poll_loop(
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<LiveState>>,
+    cec: Arc<dyn CecInputPort>,
+    evdev: Arc<dyn EvdevInputPort>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        let mut got_key = false;
+
+        match cec.poll_key() {
+            Ok(Some(key)) => {
+                got_key = true;
+                dispatch_hardware_key(&state, key);
+            }
+            Ok(None) | Err(CecError::Unavailable { .. }) | Err(CecError::Io { .. }) => {}
+        }
+
+        if let Some(key) = evdev.next_key() {
+            got_key = true;
+            dispatch_hardware_key(&state, key);
+        }
+
+        if !got_key && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(INPUT_POLL_INTERVAL);
+        }
     }
 }
 
