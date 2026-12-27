@@ -228,8 +228,15 @@ impl LiveState {
     /// media side effects (notably `stop_nonblocking()`). Media dispatch still
     /// runs if presentation fails so playback state never drifts from mpv.
     fn present_and_dispatch(&mut self, action: Option<MediaAction>) -> Result<(), String> {
+        let rolls_back_on_err = matches!(
+            action,
+            Some(MediaAction::LoadUrl { .. } | MediaAction::SetPaused { .. })
+        );
         let render_res = self.render_and_present();
         let media_res = self.dispatch_media_action(action);
+        if media_res.is_err() && rolls_back_on_err {
+            let _ = self.render_and_present();
+        }
         match (render_res, media_res) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(r), Ok(())) => Err(r),

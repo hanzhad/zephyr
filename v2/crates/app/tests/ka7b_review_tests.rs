@@ -442,3 +442,49 @@ fn failed_load_url_returns_ws_error_and_rolls_back_playback_to_stopped() {
 
     runtime.shutdown();
 }
+
+#[test]
+fn failed_load_url_repaints_home_frame_after_rollback() {
+    let tmp = TempDir::new("failed_load_url_repaint");
+    let media: Arc<dyn LiveMediaPort> = Arc::new(FailingLoadMediaPort);
+    let cec: Arc<dyn CecInputPort> = Arc::new(FakeCecInput::unavailable("test"));
+    let evdev: Arc<dyn EvdevInputPort> = Arc::new(IdleEvdevInput);
+    let presented = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hook_presented = Arc::clone(&presented);
+    let on_present: Arc<dyn Fn(&str, u64) + Send + Sync> = Arc::new(move |screen, _frame_id| {
+        hook_presented
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(screen.to_owned());
+    });
+    let runtime = LiveRuntime::start_with_backends(
+        "127.0.0.1:0",
+        tmp.path(),
+        None,
+        media,
+        cec,
+        evdev,
+        Some(on_present),
+    )
+    .expect("start_with_backends");
+    let mut ws = ws_connect(runtime.local_addr().expect("local_addr"));
+
+    let err_reply = send_cmd(&mut ws, r#"{"key":"Play"}"#, 1);
+    assert!(
+        err_reply.contains(r#""type":"error""#),
+        "expected error reply, got: {err_reply}"
+    );
+    assert!(
+        err_reply.contains("bad url"),
+        "expected error reason in reply, got: {err_reply}"
+    );
+
+    let frames = presented.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        frames.last().map(String::as_str),
+        Some("home"),
+        "expected last presented frame to be rolled back to home, got: {frames:?}"
+    );
+
+    runtime.shutdown();
+}
