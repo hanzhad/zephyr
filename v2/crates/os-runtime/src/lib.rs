@@ -18,7 +18,7 @@ use hal_cec::CecInputPort;
 use hal_input::EvdevInputPort;
 use hal_wifi::{NetworkStatus, WifiStatusPort};
 use kernel_ports::{OsCommandPort, PlaySpec, PortError};
-use player_mpv::{DrmScheme, MpvDriver, MpvError, MpvPlayer, StreamSpec};
+use player_mpv::{DrmScheme, MpvDriver, MpvError, MpvPlayer, PlaybackState, StreamSpec};
 
 /// Maximum number of commands retained in the [`OsCommandPort`] queue.
 pub const MAX_QUEUED_COMMANDS: usize = 256;
@@ -280,31 +280,59 @@ where
     pub fn drain_commands(&mut self) -> Result<usize, MpvError> {
         let mut applied = 0usize;
         loop {
-            let next = {
+            let (next, active_gen) = {
                 let mut state = self
                     .commands
                     .lock()
                     .unwrap_or_else(|err| err.into_inner());
-                state.queue.pop_front()
+                (state.queue.pop_front(), state.active_gen)
             };
             let Some(cmd) = next else {
                 return Ok(applied);
+            };
+            let current_player_gen = match self.player.state() {
+                PlaybackState::Idle => None,
+                PlaybackState::Loading { generation }
+                | PlaybackState::Playing { generation }
+                | PlaybackState::Paused { generation } => Some(generation),
             };
             match cmd {
                 QueuedOsCommand::Play(spec) => {
                     let stream = StreamSpec::new(spec.url, DrmScheme::None);
                     self.player.load_stream(&stream, spec.gen)?;
+                    if let Some(sec) = spec.start_position_sec.filter(|&s| s > 0) {
+                        self.player
+                            .driver_mut()
+                            .seek_ms(sec.saturating_mul(1000))?;
+                    }
                 }
-                QueuedOsCommand::Stop { .. } => {
+                QueuedOsCommand::Stop { expected_gen } => {
+                    let gen_matches = active_gen == Some(expected_gen)
+                        || (active_gen.is_none() && current_player_gen == Some(expected_gen));
+                    if !gen_matches {
+                        continue;
+                    }
                     self.stop_playback(true)?;
                 }
-                QueuedOsCommand::Pause { .. } => {
+                QueuedOsCommand::Pause { expected_gen } => {
+                    if active_gen != Some(expected_gen) {
+                        continue;
+                    }
                     self.player.pause()?;
                 }
-                QueuedOsCommand::Resume { .. } => {
+                QueuedOsCommand::Resume { expected_gen } => {
+                    if active_gen != Some(expected_gen) {
+                        continue;
+                    }
                     self.player.resume()?;
                 }
-                QueuedOsCommand::Seek { position_sec, .. } => {
+                QueuedOsCommand::Seek {
+                    expected_gen,
+                    position_sec,
+                } => {
+                    if active_gen != Some(expected_gen) {
+                        continue;
+                    }
                     self.player.seek_ms(position_sec.saturating_mul(1000))?;
                 }
             }
@@ -344,6 +372,11 @@ where
         if spec.url.trim().is_empty() {
             return Err(PortError::Rejected {
                 reason: "empty stream url".to_string(),
+            });
+        }
+        if !spec.headers.is_empty() {
+            return Err(PortError::Rejected {
+                reason: "custom HTTP headers are not supported by mpv driver".to_string(),
             });
         }
         let mut state = self

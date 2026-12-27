@@ -27,6 +27,8 @@ enum RecordedCall {
         has_interop: bool,
     },
     LoadFile(String),
+    SetPaused(bool),
+    SeekMs(u64),
     StopNonblocking,
     Stop,
     ReleaseVideoHandle,
@@ -87,11 +89,19 @@ impl MpvDriver for RecordingMpvDriver {
         Ok(())
     }
 
-    fn set_paused(&mut self, _paused: bool) -> Result<(), MpvError> {
+    fn set_paused(&mut self, paused: bool) -> Result<(), MpvError> {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push(RecordedCall::SetPaused(paused));
         Ok(())
     }
 
-    fn seek_ms(&mut self, _position_ms: u64) -> Result<(), MpvError> {
+    fn seek_ms(&mut self, position_ms: u64) -> Result<(), MpvError> {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push(RecordedCall::SeekMs(position_ms));
         Ok(())
     }
 
@@ -258,4 +268,166 @@ fn command_queue_rejects_enqueue_past_max_queued_commands() {
         .stop(MAX_QUEUED_COMMANDS as u64)
         .expect("previous active_gen should remain intact after rejected overflow");
     assert_eq!(runtime.drain_commands().expect("drain stop"), 1);
+}
+
+#[test]
+fn play_with_start_position_sec_applies_seek_on_drain() {
+    let (mut runtime, calls) = build_runtime(false);
+    let url = "https://example.invalid/resume-stream.m3u8".to_string();
+
+    runtime
+        .play(PlaySpec {
+            gen: 1,
+            url: url.clone(),
+            start_position_sec: Some(30),
+            headers: Vec::new(),
+        })
+        .expect("play with start_position_sec should enqueue");
+    assert_eq!(runtime.drain_commands().expect("drain play"), 1);
+
+    let recorded = calls.lock().expect("calls lock").clone();
+    let load_idx = recorded
+        .iter()
+        .position(|c| matches!(c, RecordedCall::LoadFile(u) if u == &url))
+        .expect("expected LoadFile call");
+    let seek_idx = recorded
+        .iter()
+        .position(|c| matches!(c, RecordedCall::SeekMs(30_000)))
+        .expect("expected SeekMs(30_000) call");
+    assert!(
+        load_idx < seek_idx,
+        "expected LoadFile before SeekMs; calls = {recorded:?}"
+    );
+}
+
+#[test]
+fn play_with_non_empty_headers_is_rejected_at_enqueue() {
+    let (mut runtime, calls) = build_runtime(false);
+
+    let err = runtime
+        .play(PlaySpec {
+            gen: 2,
+            url: "https://example.invalid/authed.m3u8".to_string(),
+            start_position_sec: None,
+            headers: vec![("Authorization".to_string(), "Bearer secret".to_string())],
+        })
+        .expect_err("custom headers must be rejected when unsupported by mpv driver");
+    assert!(
+        matches!(err, PortError::Rejected { .. }),
+        "unexpected error: {err:?}"
+    );
+
+    assert_eq!(runtime.drain_commands().expect("drain empty queue"), 0);
+    assert!(calls.lock().expect("calls lock").is_empty());
+}
+
+#[test]
+fn stale_commands_are_dropped_at_drain_without_calling_driver() {
+    let (mut runtime, calls) = build_runtime(false);
+
+    // Gen 10: pause and seek queued, then superseded by play(11) before drain.
+    runtime
+        .play(PlaySpec {
+            gen: 10,
+            url: "https://example.invalid/s10.m3u8".to_string(),
+            start_position_sec: None,
+            headers: Vec::new(),
+        })
+        .expect("play 10");
+    assert_eq!(runtime.drain_commands().expect("drain play 10"), 1);
+    runtime
+        .player_mut()
+        .on_stream_ready(10, 100)
+        .expect("ready 10");
+
+    runtime.pause(10).expect("pause 10");
+    runtime.seek(10, 45).expect("seek 10");
+    runtime
+        .play(PlaySpec {
+            gen: 11,
+            url: "https://example.invalid/s11.m3u8".to_string(),
+            start_position_sec: None,
+            headers: Vec::new(),
+        })
+        .expect("play 11");
+
+    calls.lock().expect("calls lock").clear();
+    let applied = runtime
+        .drain_commands()
+        .expect("drain superseded pause/seek");
+    assert_eq!(applied, 1, "only play 11 should apply");
+
+    let recorded = calls.lock().expect("calls lock").clone();
+    assert!(
+        !recorded
+            .iter()
+            .any(|c| matches!(c, RecordedCall::SetPaused(_))),
+        "stale pause called driver: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|c| matches!(c, RecordedCall::SeekMs(_))),
+        "stale seek called driver: {recorded:?}"
+    );
+    assert!(recorded
+        .iter()
+        .any(|c| matches!(c, RecordedCall::LoadFile(u) if u.ends_with("s11.m3u8"))));
+
+    // Gen 11: resume queued, then superseded by play(12) before drain.
+    runtime
+        .player_mut()
+        .on_stream_ready(11, 101)
+        .expect("ready 11");
+    runtime.player_mut().pause().expect("pause player 11");
+    runtime.resume(11).expect("resume 11");
+    runtime
+        .play(PlaySpec {
+            gen: 12,
+            url: "https://example.invalid/s12.m3u8".to_string(),
+            start_position_sec: None,
+            headers: Vec::new(),
+        })
+        .expect("play 12");
+
+    calls.lock().expect("calls lock").clear();
+    let applied = runtime.drain_commands().expect("drain superseded resume");
+    assert_eq!(applied, 1, "only play 12 should apply");
+
+    let recorded = calls.lock().expect("calls lock").clone();
+    assert!(
+        !recorded
+            .iter()
+            .any(|c| matches!(c, RecordedCall::SetPaused(false))),
+        "stale resume called driver: {recorded:?}"
+    );
+    assert!(recorded
+        .iter()
+        .any(|c| matches!(c, RecordedCall::LoadFile(u) if u.ends_with("s12.m3u8"))));
+
+    // Gen 12: stop queued, then superseded by play(13) before drain.
+    runtime.stop(12).expect("stop 12");
+    runtime
+        .play(PlaySpec {
+            gen: 13,
+            url: "https://example.invalid/s13.m3u8".to_string(),
+            start_position_sec: None,
+            headers: Vec::new(),
+        })
+        .expect("play 13");
+
+    calls.lock().expect("calls lock").clear();
+    let applied = runtime.drain_commands().expect("drain superseded stop");
+    assert_eq!(applied, 1, "only play 13 should apply");
+
+    let recorded = calls.lock().expect("calls lock").clone();
+    assert!(
+        !recorded
+            .iter()
+            .any(|c| matches!(c, RecordedCall::StopNonblocking | RecordedCall::Stop)),
+        "stale stop called driver: {recorded:?}"
+    );
+    assert!(recorded
+        .iter()
+        .any(|c| matches!(c, RecordedCall::LoadFile(u) if u.ends_with("s13.m3u8"))));
 }
