@@ -48,22 +48,48 @@ pub enum TvScreen {
     Player,
 }
 
+/// Card item rendered in a TV screen content grid.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TvCardItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+}
+
+/// Dynamic content bound to [`TvScreenHost`] for live list-screen rendering.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TvScreenContent {
+    pub section_title: String,
+    pub items: Vec<TvCardItem>,
+    pub focused_index: usize,
+    pub volume: u8,
+    pub muted: bool,
+    pub playback_status: String,
+    pub now_playing: Option<String>,
+}
+
 /// Rust host building deterministic `ui-scene-ir` trees and canonical
 /// `contracts::display::UiFrame`s for each TV screen.
 pub struct TvScreenHost {
     viewport: ViewportSpec,
     font_atlas: Option<FontAtlas>,
+    content: TvScreenContent,
 }
 
 impl TvScreenHost {
     /// Creates a new TV screen host bound to `viewport`.
     pub fn new(viewport: ViewportSpec) -> Self {
-        Self { viewport, font_atlas: None }
+        Self { viewport, font_atlas: None, content: TvScreenContent::default() }
     }
 
     /// Creates a new TV screen host with a `DejaVuSans` `Alpha8` [`FontAtlas`].
     pub fn with_font_atlas(viewport: ViewportSpec, atlas: FontAtlas) -> Self {
-        Self { viewport, font_atlas: Some(atlas) }
+        Self { viewport, font_atlas: Some(atlas), content: TvScreenContent::default() }
+    }
+
+    /// Replaces the dynamic content rendered on list screens.
+    pub fn set_content(&mut self, content: TvScreenContent) {
+        self.content = content;
     }
 
     /// Returns the host viewport specification.
@@ -77,6 +103,17 @@ impl TvScreenHost {
             return SceneNode::Group { children: Vec::new() };
         }
         let (w, h) = (self.viewport.width, self.viewport.height);
+        if !self.content.items.is_empty() {
+            if let Some((title, prefix)) = match screen {
+                TvScreen::Home => Some(("Home", "home")),
+                TvScreen::Channels => Some(("Channels", "ch")),
+                TvScreen::Movies => Some(("Movies", "movie")),
+                TvScreen::Catalog => Some(("Catalog", "catalog")),
+                _ => None,
+            } {
+                return build_content_scene(w, h, title, prefix, &self.content);
+            }
+        }
         match screen {
             TvScreen::Home => build_grid_scene(w, h, "Home", "home", 4, 1, 4),
             TvScreen::Channels => build_channels_scene(w, h),
@@ -263,6 +300,95 @@ fn asset_quad(id: &str, variant: AssetVariant, dst: RectU32) -> SceneNode {
         dst,
         tint: WHITE,
     }
+}
+
+fn build_content_scene(w: u32, h: u32, active_label: &str, prefix: &str, content: &TvScreenContent) -> SceneNode {
+    let rail_w = (w / 6).max(1).min(w.saturating_sub(2));
+    let rail_pad = (rail_w / 10).max(1);
+    let rail_row_h = (h / 12).max(1);
+    let mut rail_children = vec![solid(rect(0, 0, rail_w, h), BG_RAIL, 0.0)];
+    for (idx, label) in ["Home", "Channels", "Movies", "Search", "Settings"].iter().enumerate() {
+        let ry = rail_pad + (idx as u32) * (rail_row_h + h / 48);
+        if ry >= h {
+            break;
+        }
+        let row = clamped_rect(rail_pad, ry, rail_w.saturating_sub(rail_pad * 2), rail_row_h, rail_w, h);
+        let active = *label == active_label;
+        rail_children.push(solid(row, if active { BG_ELEVATED } else { BG_RAIL }, 8.0));
+        rail_children.push(text_node(label, row.x + 16, row.y + row.height / 2 + 6, 20.0, if active { WHITE } else { TEXT_MUTED }));
+    }
+
+    let pad_x = (w / 48).max(1);
+    let pad_y = (h / 36).max(1);
+    let main_x = (rail_w + pad_x).min(w.saturating_sub(2));
+    let main_w = w.saturating_sub(main_x + pad_x).max(1);
+    let hero_h = (h * 35 / 100).max(1);
+    let hero = clamped_rect(main_x, pad_y, main_w, hero_h, w, h);
+    let header = if content.section_title.is_empty() { active_label } else { &content.section_title };
+    let focused = content.items.get(content.focused_index);
+    let hero_key = focused
+        .filter(|item| !item.id.is_empty())
+        .map(|item| format!("{prefix}-hero-{}", item.id))
+        .unwrap_or_else(|| format!("{prefix}-hero"));
+    let mut children = vec![
+        gradient(rect(0, 0, w, h), BG_DARK, BG_ELEVATED),
+        SceneNode::Clip { rect: rect(0, 0, rail_w, h), children: rail_children },
+        shadow(hero, 8.0, 12.0),
+        asset_quad(&hero_key, AssetVariant::Backdrop, hero),
+        gradient(hero, SCRIM_CLEAR, SCRIM_DARK),
+        text_node(header, hero.x + 28, hero.y + 44, 24.0, TEXT_MUTED),
+    ];
+    if let Some(item) = focused {
+        children.push(text_node(&item.title, hero.x + 28, hero.y + hero.height / 2, 36.0, WHITE));
+        children.push(text_node(&item.subtitle, hero.x + 28, hero.y + hero.height / 2 + 40, 22.0, TEXT_MUTED));
+    }
+    let vol_label = if content.muted {
+        "Muted".to_string()
+    } else {
+        format!("Vol {}%", content.volume)
+    };
+    let mut status_parts = Vec::new();
+    if let Some(title) = content.now_playing.as_deref().filter(|t| !t.is_empty()) {
+        status_parts.push(title.to_string());
+    }
+    if !content.playback_status.is_empty() {
+        status_parts.push(content.playback_status.clone());
+    }
+    status_parts.push(vol_label);
+    let status_line = status_parts.join(" \u{2022} ");
+    children.push(text_node(&status_line, hero.x + 28, hero.y + hero.height.saturating_sub(24), 18.0, TEXT_MUTED));
+
+    let shelf_y = (hero.y + hero.height + pad_y).min(h.saturating_sub(2));
+    let shelf_h = h.saturating_sub(shelf_y + pad_y).max(1);
+    let shelf_rect = clamped_rect(main_x, shelf_y, main_w, shelf_h, w, h);
+    let gap = (w / 64).max(1);
+    let cols = content.items.len().clamp(1, 4) as u32;
+    let rows = ((content.items.len() as u32) + cols - 1) / cols;
+    let cw = (shelf_rect.width.saturating_sub(gap * (cols - 1)) / cols).max(1);
+    let ch = (shelf_rect.height.saturating_sub(gap * rows.saturating_sub(1)) / rows).max(1);
+    let b = 4u32;
+    let mut shelf = Vec::new();
+    for (idx, item) in content.items.iter().enumerate() {
+        let r = idx as u32 / cols;
+        let c = idx as u32 % cols;
+        let card = clamped_rect(shelf_rect.x + c * (cw + gap), shelf_rect.y + r * (ch + gap), cw, ch, w, h);
+        if idx == content.focused_index {
+            shelf.push(solid(clamped_rect(card.x, card.y, card.width, b, w, h), ACCENT, 0.0));
+            shelf.push(solid(clamped_rect(card.x, card.y + card.height.saturating_sub(b), card.width, b, w, h), ACCENT, 0.0));
+            shelf.push(solid(clamped_rect(card.x, card.y, b, card.height, w, h), ACCENT, 0.0));
+            shelf.push(solid(clamped_rect(card.x + card.width.saturating_sub(b), card.y, b, card.height, w, h), ACCENT, 0.0));
+        }
+        let inner = clamped_rect(card.x + b, card.y + b, card.width.saturating_sub(b * 2), card.height.saturating_sub(b * 2), w, h);
+        let poster_h = (inner.height * 65 / 100).max(1);
+        let poster = clamped_rect(inner.x + 4, inner.y + 4, inner.width.saturating_sub(8), poster_h, w, h);
+        shelf.push(solid(inner, BG_CARD, 8.0));
+        let poster_key = if item.id.is_empty() { format!("{prefix}-{idx}") } else { format!("{prefix}-{}", item.id) };
+        shelf.push(asset_quad(&poster_key, AssetVariant::Poster, poster));
+        shelf.push(text_node(&item.title, inner.x + 12, inner.y + inner.height.saturating_sub(34), 20.0, WHITE));
+        shelf.push(text_node(&item.subtitle, inner.x + 12, inner.y + inner.height.saturating_sub(12), 16.0, TEXT_MUTED));
+    }
+    children.push(SceneNode::Clip { rect: shelf_rect, children: shelf });
+    SceneNode::Group { children }
 }
 
 fn build_grid_scene(w: u32, h: u32, title: &str, prefix: &str, cols: u32, rows: u32, hero_num: u32) -> SceneNode {
