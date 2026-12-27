@@ -57,8 +57,10 @@ mod smoke;
 pub use live_media::LibMpvLiveMediaPort;
 pub use live_media::{LiveMediaPort, NoopLiveMediaPort};
 pub use live::{
-    load_ui_remote_pwa_html, run_audio_smoke_candidates, run_audio_smoke_candidates_with,
-    run_smoke, start_live_server, AppError, LiveRuntime, SmokeReport, ALSA_HDMI_CANDIDATES,
+    build_screen_content, load_tv_screen_host, load_ui_remote_pwa_html,
+    run_audio_smoke_candidates, run_audio_smoke_candidates_with, run_smoke, start_live_server,
+    AppError, LiveRuntime, LiveState, LiveStreamResolver, SmokeReport, ALSA_HDMI_CANDIDATES,
+    DEFAULT_FONT_PATH,
 };
 pub use smoke::{
     run_smoke_all_with_probes, run_smoke_cli_with_probes, run_smoke_with_probes, RealSmokeProbes,

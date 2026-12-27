@@ -10,11 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use catalog::CatalogReadPort;
 use catalog_sqlite::SqliteCatalogStore;
-use contracts::common::{DeviceId, KeyCode, PlaybackGen, RectU32};
-use contracts::data::DataError;
-use contracts::display::{ColorRgba, DrawOp, UiFrame, ViewportSpec};
+use contracts::common::{AssetId, AssetVariant, DeviceId, KeyCode, PlaybackGen};
+use contracts::data::{AssetPixelReadPort, DataError, DecodedRgba};
+use contracts::display::{ColorRgba, DisplaySurfacePort, UiFrame, ViewportSpec};
 use contracts::kernel::{AudioControlCmd, ClientCommand};
+use contracts::provider::{MediaItem, ProviderId};
 use display_sim::SimDisplayOutput;
 use hal_alsa::{generate_sine_440hz_pcm, AlsaPcmPort, LinuxAlsaBackend};
 use hal_cec::{CecError, CecInputPort, LinuxCecInput};
@@ -27,7 +29,8 @@ use kernel_transport_ws::{
 };
 #[cfg(target_os = "linux")]
 use player_mpv::LinuxMpvDriver;
-use ui_screen_tv::{TvScreen, TvScreenHost};
+use ui_scene_ir::FontAtlas;
+use ui_screen_tv::{TvCardItem, TvScreen, TvScreenContent, TvScreenHost};
 use userstate_sqlite::SqliteUserStateStore;
 
 use crate::live_media::{
@@ -50,12 +53,11 @@ const HEADLESS_HEIGHT: u32 = 180;
 const MAX_FOCUS_INDEX: usize = 3;
 const INITIAL_VOLUME: u8 = 65;
 const DEFAULT_LIVE_URL: &str = "zephyr://live";
+const DEFAULT_CATALOG_PROVIDER: &str = "sweettv";
+/// Default system TrueType font path loaded into [`TvScreenHost`].
+pub const DEFAULT_FONT_PATH: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 
 const LIVE_BG: ColorRgba = ColorRgba { r: 10, g: 14, b: 22, a: 255 };
-const LIVE_ACCENT: ColorRgba = ColorRgba { r: 86, g: 156, b: 255, a: 255 };
-const LIVE_FOCUS: ColorRgba = ColorRgba { r: 124, g: 184, b: 255, a: 255 };
-const LIVE_MUTED: ColorRgba = ColorRgba { r: 120, g: 132, b: 152, a: 255 };
-const LIVE_TRACK: ColorRgba = ColorRgba { r: 30, g: 38, b: 54, a: 255 };
 
 /// Errors returned by live mode startup and hardware smoke dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,179 +92,174 @@ pub struct SmokeReport {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MediaAction { None, Load(PlaybackGen), SetPaused(bool), Stop, SetVolume(u8, bool), SetMuted(bool) }
-
-struct LiveState {
-    screen: TvScreen,
-    focus_index: usize,
-    volume: u8,
-    muted: bool,
-    playback: &'static str,
-    playback_gen: u64,
-    frame_id: u64,
-    presented_frames: u64,
-    fb_scanout: Option<LinuxFbScanout>,
-    media: Arc<dyn LiveMediaPort>,
-    on_present: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
-    display: SimDisplayOutput,
-    screens: TvScreenHost,
+/// Port resolving a focused catalog [`MediaItem`] into a playable stream URL.
+pub trait LiveStreamResolver: Send + Sync {
+    fn resolve_item(&self, item: &MediaItem) -> Result<String, String>;
 }
-
-impl LiveState {
-    fn new(fb_scanout: Option<LinuxFbScanout>, media: Arc<dyn LiveMediaPort>) -> Self {
-        let (width, height) = fb_scanout
-            .as_ref()
-            .map(|fb| (fb.width(), fb.height()))
-            .unwrap_or((HEADLESS_WIDTH, HEADLESS_HEIGHT));
-        let viewport = ViewportSpec {
-            width,
-            height,
-            surface_epoch: 0,
-        };
-        Self {
-            screen: TvScreen::Home,
-            focus_index: 0,
-            volume: INITIAL_VOLUME,
-            muted: false,
-            playback: "stopped",
-            playback_gen: 0,
-            frame_id: 1,
-            presented_frames: 0,
-            fb_scanout,
-            media,
-            on_present: None,
-            display: SimDisplayOutput::with_dimensions(width, height),
-            screens: TvScreenHost::new(viewport),
-        }
+struct DefaultLiveStreamResolver;
+impl LiveStreamResolver for DefaultLiveStreamResolver {
+    fn resolve_item(&self, item: &MediaItem) -> Result<String, String> { Err(format!("no stream resolver configured for item '{}'", item.id)) }
+}
+struct EmptyAssetPixels;
+impl AssetPixelReadPort for EmptyAssetPixels {
+    fn read_decoded_rgba(&self, _id: &AssetId, _variant: AssetVariant) -> Result<Option<DecodedRgba>, DataError> { Ok(None) }
+}
+/// Loads a TTF font from `font_path` into a [`FontAtlas`] and constructs a [`TvScreenHost`], falling back to [`TvScreenHost::new`].
+pub fn load_tv_screen_host(viewport: ViewportSpec, font_path: &Path) -> TvScreenHost {
+    if let Ok(bytes) = fs::read(font_path) {
+        if let Ok(atlas) = FontAtlas::from_ttf_bytes(&bytes) { return TvScreenHost::with_font_atlas(viewport, atlas); }
     }
+    TvScreenHost::new(viewport)
+}
+fn load_screen_items(catalog: &SqliteCatalogStore, screen: TvScreen) -> Vec<MediaItem> {
+    let scope = match screen { TvScreen::Home | TvScreen::Channels => "live", TvScreen::Movies | TvScreen::Catalog => "vod", _ => return Vec::new() };
+    catalog.list_items(&ProviderId(DEFAULT_CATALOG_PROVIDER.to_owned()), scope).unwrap_or_default()
+}
+fn items_to_content(screen: TvScreen, items: &[MediaItem], focused_index: usize, volume: u8, muted: bool, playback_status: &str, now_playing: Option<&str>) -> TvScreenContent {
+    let cards = items.iter().map(|i| TvCardItem { id: i.id.clone(), title: i.title.clone(), subtitle: i.category.clone().unwrap_or_default() }).collect();
+    TvScreenContent { section_title: screen_slug(screen).to_owned(), items: cards, focused_index, volume, muted, playback_status: playback_status.to_owned(), now_playing: now_playing.map(str::to_owned) }
+}
+/// Builds dynamic [`TvScreenContent`] for `screen` from `catalog`.
+pub fn build_screen_content(catalog: &SqliteCatalogStore, screen: TvScreen, focused_index: usize, volume: u8, muted: bool, playback_status: &str) -> TvScreenContent {
+    let items = load_screen_items(catalog, screen);
+    items_to_content(screen, &items, focused_index, volume, muted, playback_status, None)
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MediaAction { None, Load(String, PlaybackGen), SetPaused(bool), Stop, SetVolume(u8, bool), SetMuted(bool) }
+type StateSnap = (TvScreen, usize, u8, bool, &'static str, u64, Option<String>, Vec<MediaItem>);
 
-    fn render_and_present(&mut self) -> Result<(), String> {
+/// Live UI and playback state machine backed by cached catalog items and [`TvScreenHost`].
+pub struct LiveState {
+    screen: TvScreen, focus_index: usize, volume: u8, muted: bool, playback: &'static str,
+    playback_gen: u64, now_playing: Option<String>, frame_id: u64, presented_frames: u64,
+    cached_items: Vec<MediaItem>, catalog: Arc<SqliteCatalogStore>, resolver: Arc<dyn LiveStreamResolver>,
+    fb_scanout: Option<LinuxFbScanout>, media: Arc<dyn LiveMediaPort>,
+    on_present: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>, display: SimDisplayOutput, screens: TvScreenHost,
+}
+impl LiveState {
+    fn new(fb_scanout: Option<LinuxFbScanout>, catalog: Arc<SqliteCatalogStore>, media: Arc<dyn LiveMediaPort>, resolver: Arc<dyn LiveStreamResolver>) -> Self {
+        let (width, height) = fb_scanout.as_ref().map(|fb| (fb.width(), fb.height())).unwrap_or((HEADLESS_WIDTH, HEADLESS_HEIGHT));
+        let cached_items = load_screen_items(&catalog, TvScreen::Home);
+        let mut screens = load_tv_screen_host(ViewportSpec { width, height, surface_epoch: 0 }, Path::new(DEFAULT_FONT_PATH));
+        screens.set_content(items_to_content(TvScreen::Home, &cached_items, 0, INITIAL_VOLUME, false, "stopped", None));
+        Self { screen: TvScreen::Home, focus_index: 0, volume: INITIAL_VOLUME, muted: false, playback: "stopped", playback_gen: 0, now_playing: None, frame_id: 1, presented_frames: 0, cached_items, catalog, resolver, fb_scanout, media, on_present: None, display: SimDisplayOutput::with_dimensions(width, height), screens }
+    }
+    pub fn new_headless(catalog: Arc<SqliteCatalogStore>, media: Arc<dyn LiveMediaPort>) -> Self { Self::new(None, catalog, media, Arc::new(DefaultLiveStreamResolver)) }
+    pub fn new_headless_with_resolver(catalog: Arc<SqliteCatalogStore>, media: Arc<dyn LiveMediaPort>, resolver: Arc<dyn LiveStreamResolver>) -> Self { Self::new(None, catalog, media, resolver) }
+    pub fn screen(&self) -> TvScreen { self.screen }
+    pub fn focus_index(&self) -> usize { self.focus_index }
+    pub fn playback(&self) -> &'static str { self.playback }
+    pub fn now_playing(&self) -> Option<&str> { self.now_playing.as_deref() }
+    pub fn presented_frames(&self) -> u64 { self.presented_frames }
+    /// Switches to `screen`, resets `focus_index = 0`, and refreshes cached items from SQLite.
+    pub fn set_screen(&mut self, screen: TvScreen) { self.screen = screen; self.focus_index = 0; self.cached_items = load_screen_items(&self.catalog, screen); self.sync_screen_content(); }
+    fn max_focus_index(&self) -> usize { if self.cached_items.is_empty() { MAX_FOCUS_INDEX } else { self.cached_items.len() - 1 } }
+    fn sync_screen_content(&mut self) {
+        if !self.cached_items.is_empty() { self.focus_index = self.focus_index.min(self.cached_items.len() - 1); }
+        self.screens.set_content(items_to_content(self.screen, &self.cached_items, self.focus_index, self.volume, self.muted, self.playback, self.now_playing.as_deref()));
+    }
+    pub fn render_to_surface(&mut self, surface: &dyn DisplaySurfacePort) -> Result<UiFrame, String> {
+        self.sync_screen_content();
+        let frame = self.screens.render_screen(self.screen, self.frame_id, &EmptyAssetPixels, surface).map_err(|e| format!("render frame failed: {e:?}"))?;
+        self.frame_id = self.frame_id.saturating_add(1); self.presented_frames = self.presented_frames.saturating_add(1);
+        Ok(frame)
+    }
+    pub fn render_and_present(&mut self) -> Result<(), String> {
         self.display.clear(LIVE_BG);
-        let mut frame = self.screens.build_frame(self.screen, self.frame_id);
-        append_live_overlay(
-            &mut frame,
-            self.focus_index,
-            self.volume,
-            self.muted,
-            self.display.width(),
-            self.display.height(),
-        );
-        self.display
-            .render_frame(&frame)
-            .map_err(|err| format!("render frame failed: {err:?}"))?;
+        self.sync_screen_content();
+        self.screens.render_screen(self.screen, self.frame_id, &EmptyAssetPixels, &self.display).map_err(|e| format!("render frame failed: {e:?}"))?;
         if let Some(ref mut fb) = self.fb_scanout {
             let pixels = self.display.pixels();
-            fb.present_rgba(fb.width(), fb.height(), &pixels)
-                .map_err(|err| format!("framebuffer present failed: {err}"))?;
+            fb.present_rgba(fb.width(), fb.height(), &pixels).map_err(|e| format!("framebuffer present failed: {e}"))?;
         }
-        self.frame_id = self.frame_id.saturating_add(1);
-        self.presented_frames = self.presented_frames.saturating_add(1);
-        if let Some(ref cb) = self.on_present {
-            cb(screen_slug(self.screen), self.presented_frames);
-        }
+        self.frame_id = self.frame_id.saturating_add(1); self.presented_frames = self.presented_frames.saturating_add(1);
+        if let Some(ref cb) = self.on_present { cb(screen_slug(self.screen), self.presented_frames); }
         Ok(())
     }
-
-    fn snapshot(&self) -> (TvScreen, &'static str, u8, bool) { (self.screen, self.playback, self.volume, self.muted) }
-
-    fn start_playback(&mut self) -> MediaAction {
+    pub fn handle_key(&mut self, key: &str) -> Result<(), String> {
+        let snap = self.snapshot();
+        let action = self.apply_key(key)?.ok_or_else(|| "unknown key command".to_owned())?;
+        self.present_and_dispatch(snap, action)
+    }
+    fn snapshot(&self) -> StateSnap { (self.screen, self.focus_index, self.volume, self.muted, self.playback, self.playback_gen, self.now_playing.clone(), self.cached_items.clone()) }
+    fn restore(&mut self, s: StateSnap) { (self.screen, self.focus_index, self.volume, self.muted, self.playback, self.playback_gen, self.now_playing, self.cached_items) = s; }
+    fn start_playback_url(&mut self, url: String) -> MediaAction {
         match self.playback {
-            "stopped" => {
-                self.playback_gen = self.playback_gen.saturating_add(1);
-                self.playback = "playing";
-                MediaAction::Load(PlaybackGen(self.playback_gen))
-            }
+            "stopped" => { self.playback_gen = self.playback_gen.saturating_add(1); self.playback = "playing"; MediaAction::Load(url, PlaybackGen(self.playback_gen)) }
             "paused" => { self.playback = "playing"; MediaAction::SetPaused(false) }
             _ => MediaAction::None,
         }
     }
-
-    fn toggle_play_pause(&mut self) -> MediaAction {
-        if self.playback == "playing" { self.playback = "paused"; MediaAction::SetPaused(true) } else { self.start_playback() }
+    fn start_playback(&mut self) -> MediaAction { self.start_playback_url(DEFAULT_LIVE_URL.to_owned()) }
+    fn toggle_play_pause(&mut self) -> MediaAction { if self.playback == "playing" { self.playback = "paused"; MediaAction::SetPaused(true) } else { self.start_playback() } }
+    fn switch_screen_key(&mut self, target: TvScreen) -> MediaAction {
+        let was_active = matches!(self.screen, TvScreen::Player | TvScreen::PlayerOsd) && self.playback != "stopped";
+        self.set_screen(target);
+        if was_active { self.playback = "stopped"; self.now_playing = None; MediaAction::Stop } else { MediaAction::None }
     }
-
     fn exit_to_home(&mut self) -> MediaAction {
         let was_active = self.playback != "stopped";
-        self.screen = TvScreen::Home;
-        self.playback = "stopped";
+        self.set_screen(TvScreen::Home); self.playback = "stopped"; self.now_playing = None;
         if was_active { MediaAction::Stop } else { MediaAction::None }
     }
-
-    fn apply_set_volume(&mut self, level: u8) -> MediaAction {
-        let unmute = self.muted;
-        self.volume = level;
-        self.muted = false;
-        MediaAction::SetVolume(level, unmute)
-    }
-
-    fn dispatch_media(&self, action: MediaAction) -> Result<(), String> {
+    fn apply_set_volume(&mut self, level: u8) -> MediaAction { let unmute = self.muted; self.volume = level; self.muted = false; MediaAction::SetVolume(level, unmute) }
+    fn dispatch_media(&self, action: &MediaAction) -> Result<(), String> {
         match action {
             MediaAction::None => Ok(()),
-            MediaAction::Load(gen) => self.media.load_url(DEFAULT_LIVE_URL, gen),
-            MediaAction::SetPaused(paused) => self.media.set_paused(paused),
+            MediaAction::Load(url, gen) => self.media.load_url(url, *gen),
+            MediaAction::SetPaused(paused) => self.media.set_paused(*paused),
             MediaAction::Stop => self.media.stop_nonblocking(),
-            MediaAction::SetVolume(v, unmute) => {
-                self.media.set_volume(v)?;
-                if unmute { self.media.set_muted(false)?; }
-                Ok(())
-            }
-            MediaAction::SetMuted(muted) => self.media.set_muted(muted),
+            MediaAction::SetVolume(v, unmute) => { self.media.set_volume(*v)?; if *unmute { self.media.set_muted(false)?; } Ok(()) }
+            MediaAction::SetMuted(muted) => self.media.set_muted(*muted),
         }
     }
-
-    fn present_and_dispatch(&mut self, snap: (TvScreen, &'static str, u8, bool), action: MediaAction) -> Result<(), String> {
+    fn present_and_dispatch(&mut self, snap: StateSnap, action: MediaAction) -> Result<(), String> {
         let render_res = self.render_and_present();
-        if let Err(media_err) = self.dispatch_media(action) {
-            if !matches!(action, MediaAction::Stop) {
-                (self.screen, self.playback, self.volume, self.muted) = snap;
-                let _ = self.render_and_present();
-            }
+        if let Err(media_err) = self.dispatch_media(&action) {
+            if !matches!(action, MediaAction::Stop) { self.restore(snap); let _ = self.render_and_present(); }
             return Err(media_err);
         }
         render_res
     }
-
-    fn apply_key(&mut self, key: &str) -> Option<MediaAction> {
-        Some(match key {
+    fn select_cached_item(&mut self) -> Result<MediaAction, String> {
+        let Some(item) = self.cached_items.get(self.focus_index).cloned() else { return Ok(MediaAction::None); };
+        let url = self.resolver.resolve_item(&item)?;
+        self.screen = TvScreen::Player; self.now_playing = Some(item.title);
+        Ok(self.start_playback_url(url))
+    }
+    fn apply_key(&mut self, key: &str) -> Result<Option<MediaAction>, String> {
+        Ok(Some(match key {
             "Up" | "Left" => { self.focus_index = self.focus_index.saturating_sub(1); MediaAction::None }
-            "Down" | "Right" => { self.focus_index = (self.focus_index + 1).min(MAX_FOCUS_INDEX); MediaAction::None }
+            "Down" | "Right" => { self.focus_index = (self.focus_index + 1).min(self.max_focus_index()); MediaAction::None }
+            "Channels" | "channels" => self.switch_screen_key(TvScreen::Channels),
+            "Movies" | "movies" => self.switch_screen_key(TvScreen::Movies),
+            "Catalog" | "catalog" => self.switch_screen_key(TvScreen::Catalog),
+            "Search" | "search" => self.switch_screen_key(TvScreen::Search),
+            "Settings" | "settings" => self.switch_screen_key(TvScreen::Settings),
             "Select" => match self.screen {
-                TvScreen::Home => {
-                    self.screen = match self.focus_index { 0 => TvScreen::Catalog, 1 => TvScreen::Search, 2 => TvScreen::Settings, _ => TvScreen::Player };
-                    self.focus_index = 0;
+                TvScreen::Home => if !self.cached_items.is_empty() { self.select_cached_item()? } else {
+                    self.set_screen(match self.focus_index { 0 => TvScreen::Catalog, 1 => TvScreen::Search, 2 => TvScreen::Settings, _ => TvScreen::Player });
                     MediaAction::None
-                }
+                },
                 TvScreen::Catalog | TvScreen::Search | TvScreen::Channels | TvScreen::Movies | TvScreen::Detail => {
-                    self.screen = TvScreen::Player;
-                    self.start_playback()
+                    if !self.cached_items.is_empty() { self.select_cached_item()? } else { self.screen = TvScreen::Player; self.start_playback() }
                 }
                 TvScreen::Settings => MediaAction::None,
                 TvScreen::Player | TvScreen::PlayerOsd => self.toggle_play_pause(),
             },
-            "Back" => {
-                let in_player = matches!(self.screen, TvScreen::Player | TvScreen::PlayerOsd);
-                self.focus_index = 0;
-                if in_player { self.exit_to_home() } else { self.screen = TvScreen::Home; MediaAction::None }
-            }
-            "Home" | "home" => { self.focus_index = 0; self.exit_to_home() }
+            "Back" => if matches!(self.screen, TvScreen::Player | TvScreen::PlayerOsd) { self.exit_to_home() } else { self.set_screen(TvScreen::Home); MediaAction::None },
+            "Home" | "home" | "Stop" => self.exit_to_home(),
             "Play" => { self.screen = TvScreen::Player; self.start_playback() }
             "Pause" => if self.playback == "playing" { self.playback = "paused"; MediaAction::SetPaused(true) } else { MediaAction::None },
             "PlayPause" => { if self.playback == "stopped" { self.screen = TvScreen::Player; } self.toggle_play_pause() }
-            "Stop" => self.exit_to_home(),
             "VolUp" | "VolumeUp" => self.apply_set_volume(self.volume.saturating_add(5).min(100)),
             "VolDown" | "VolumeDown" => { self.volume = self.volume.saturating_sub(5); MediaAction::SetVolume(self.volume, false) }
             "Mute" => { self.muted = !self.muted; MediaAction::SetMuted(self.muted) }
-            _ => return None,
-        })
+            _ => return Ok(None),
+        }))
     }
-
     fn state_json(&self, last_key: &str) -> String {
-        let screen = screen_slug(self.screen);
-        format!(
-            r#"{{"type":"state","screen":"{screen}","focus":{},"volume":{},"muted":{},"playback":"{}","frames":{},"lastKey":"{last_key}"}}"#,
-            self.focus_index, self.volume, self.muted, self.playback, self.presented_frames
-        )
+        format!(r#"{{"type":"state","screen":"{}","focus":{},"volume":{},"muted":{},"playback":"{}","frames":{},"lastKey":"{last_key}"}}"#, screen_slug(self.screen), self.focus_index, self.volume, self.muted, self.playback, self.presented_frames)
     }
 }
 
@@ -317,55 +314,29 @@ impl LiveRuntime {
             .map(|fb| format!("fb={}x{}@{}bpp", fb.width(), fb.height(), fb.bpp()))
             .unwrap_or_else(|| "fb=absent".to_owned());
 
-        let mut initial_state = LiveState::new(fb_scanout, media);
-        initial_state
-            .render_and_present()
-            .map_err(|reason| AppError::Backend {
-                target: "live",
-                reason,
-            })?;
+        let catalog = Arc::new(SqliteCatalogStore::open(&data_dir.join("catalog.db")).map_err(|err| AppError::Backend { target: "live", reason: format!("failed to open catalog.db: {err:?}") })?);
+        let userstate = SqliteUserStateStore::open(&data_dir.join("userstate.db")).map_err(|err| AppError::Backend { target: "live", reason: format!("failed to open userstate.db: {err:?}") })?;
+        import_v1_if_present(&catalog, &userstate)?;
+        let mut initial_state = LiveState::new(fb_scanout, Arc::clone(&catalog), media, Arc::new(DefaultLiveStreamResolver));
+        initial_state.render_and_present().map_err(|reason| AppError::Backend { target: "live", reason })?;
         initial_state.on_present = on_present;
-
         let state = Arc::new(Mutex::new(initial_state));
         let handler_state = Arc::clone(&state);
         let on_message: Arc<dyn Fn(&str) -> Vec<String> + Send + Sync> = Arc::new(move |raw| {
-            let cmd = match extract_ws_command(raw) {
-                Ok(cmd) => cmd,
-                Err(msg) => return vec![error_json(msg)],
-            };
+            let cmd = match extract_ws_command(raw) { Ok(cmd) => cmd, Err(msg) => return vec![error_json(msg)] };
             let mut guard = handler_state.lock().unwrap_or_else(|e| e.into_inner());
             let snap = guard.snapshot();
             let (last_key, action) = match cmd {
-                WsCommand::Key(key) => {
-                    let Some(action) = guard.apply_key(key) else {
-                        return vec![r#"{"type":"error","message":"unknown key command"}"#.to_owned()];
-                    };
-                    (key, action)
-                }
+                WsCommand::Key(key) => match guard.apply_key(key) {
+                    Ok(Some(action)) => (key, action),
+                    Ok(None) => return vec![r#"{"type":"error","message":"unknown key command"}"#.to_owned()],
+                    Err(err) => return vec![error_json(&err)],
+                },
                 WsCommand::SetVolume(level) => ("SetVolume", guard.apply_set_volume(level)),
             };
-            if let Err(err) = guard.present_and_dispatch(snap, action) {
-                return vec![error_json(&err)];
-            }
+            if let Err(err) = guard.present_and_dispatch(snap, action) { return vec![error_json(&err)]; }
             vec![guard.state_json(last_key)]
         });
-
-        let catalog = Arc::new(
-            SqliteCatalogStore::open(&data_dir.join("catalog.db")).map_err(|err| {
-                AppError::Backend {
-                    target: "live",
-                    reason: format!("failed to open catalog.db: {err:?}"),
-                }
-            })?,
-        );
-        let userstate =
-            SqliteUserStateStore::open(&data_dir.join("userstate.db")).map_err(|err| {
-                AppError::Backend {
-                    target: "live",
-                    reason: format!("failed to open userstate.db: {err:?}"),
-                }
-            })?;
-        import_v1_if_present(&catalog, &userstate)?;
 
         let pwa_html = load_ui_remote_pwa_html()?;
         let server = WsServer::bind_with_config(
@@ -461,7 +432,7 @@ fn spawn_hw_input_thread(
 fn dispatch_hw_key(state: &Mutex<LiveState>, key: KeyCode) {
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     let snap = guard.snapshot();
-    let Some(action) = guard.apply_key(key_code_name(key)) else { return; };
+    let action = match guard.apply_key(key_code_name(key)) { Ok(Some(a)) => a, Ok(None) => return, Err(e) => { eprintln!("zephyr hw input error ({key:?}): {e}"); return; } };
     if let Err(err) = guard.present_and_dispatch(snap, action) {
         eprintln!("zephyr hw input error ({key:?}): {err}");
     }
@@ -612,74 +583,6 @@ fn screen_slug(screen: TvScreen) -> &'static str {
         TvScreen::Settings => "settings",
         TvScreen::Player | TvScreen::PlayerOsd => "player",
     }
-}
-
-fn append_live_overlay(
-    frame: &mut UiFrame,
-    focus_index: usize,
-    volume: u8,
-    muted: bool,
-    w: u32,
-    h: u32,
-) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    let bar_h = (h / 40).max(2).min(h);
-    frame.ops.push(DrawOp::Rect {
-        dst: RectU32 {
-            x: 0,
-            y: 0,
-            width: w,
-            height: bar_h,
-        },
-        color: LIVE_ACCENT,
-        radius: 0.0,
-    });
-
-    let pad_x = w / 24;
-    let span_w = w.saturating_sub(pad_x * 2).max(1);
-    let slot_w = (span_w / 4).max(1);
-    let focus_x = (pad_x + (focus_index.min(MAX_FOCUS_INDEX) as u32) * slot_w).min(w - 1);
-    let focus_y = (h * 4 / 5).min(h - 1);
-    let focus_w = slot_w.saturating_sub((w / 80).max(1)).max(1).min(w - focus_x);
-    let focus_h = (h / 36).max(2).min(h - focus_y);
-    frame.ops.push(DrawOp::Rect {
-        dst: RectU32 {
-            x: focus_x,
-            y: focus_y,
-            width: focus_w,
-            height: focus_h,
-        },
-        color: LIVE_FOCUS,
-        radius: 0.0,
-    });
-
-    let vol_w = (w / 5).max(4).min(w);
-    let vol_h = (h / 60).max(2).min(h);
-    let vol_x = w.saturating_sub(pad_x + vol_w);
-    let vol_y = h.saturating_sub(vol_h + (h / 48).max(1));
-    frame.ops.push(DrawOp::Rect {
-        dst: RectU32 {
-            x: vol_x,
-            y: vol_y,
-            width: vol_w,
-            height: vol_h,
-        },
-        color: LIVE_TRACK,
-        radius: 0.0,
-    });
-    let fill_w = (vol_w * u32::from(volume) / 100).max(1).min(vol_w);
-    frame.ops.push(DrawOp::Rect {
-        dst: RectU32 {
-            x: vol_x,
-            y: vol_y,
-            width: fill_w,
-            height: vol_h,
-        },
-        color: if muted { LIVE_MUTED } else { LIVE_ACCENT },
-        radius: 0.0,
-    });
 }
 
 fn escape_json_string(input: &str) -> String {

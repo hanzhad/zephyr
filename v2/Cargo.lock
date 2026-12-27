@@ -62,6 +62,7 @@ dependencies = [
  "provider-sweettv",
  "provider-youtube",
  "search",
+ "ui-scene-ir",
  "ui-screen-tv",
  "userstate",
  "userstate-sqlite",
