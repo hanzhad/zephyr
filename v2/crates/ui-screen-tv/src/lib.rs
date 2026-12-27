@@ -362,30 +362,37 @@ fn build_content_scene(w: u32, h: u32, active_label: &str, prefix: &str, content
     let shelf_h = h.saturating_sub(shelf_y + pad_y).max(1);
     let shelf_rect = clamped_rect(main_x, shelf_y, main_w, shelf_h, w, h);
     let gap = (w / 64).max(1);
-    let cols = content.items.len().clamp(1, 4) as u32;
-    let rows = ((content.items.len() as u32) + cols - 1) / cols;
+    let page_size = 8usize;
+    let safe_focus = content.focused_index.min(content.items.len().saturating_sub(1));
+    let page_start = (safe_focus / page_size) * page_size;
+    let page_items = &content.items[page_start..(page_start + page_size).min(content.items.len())];
+    let cols = page_items.len().clamp(1, 4) as u32;
+    let rows: u32 = if page_items.len() > 4 { 2 } else { 1 };
     let cw = (shelf_rect.width.saturating_sub(gap * (cols - 1)) / cols).max(1);
     let ch = (shelf_rect.height.saturating_sub(gap * rows.saturating_sub(1)) / rows).max(1);
     let b = 4u32;
     let mut shelf = Vec::new();
-    for (idx, item) in content.items.iter().enumerate() {
-        let r = idx as u32 / cols;
-        let c = idx as u32 % cols;
+    for (local_idx, item) in page_items.iter().enumerate() {
+        let abs_idx = page_start + local_idx;
+        let r = local_idx as u32 / cols;
+        let c = local_idx as u32 % cols;
         let card = clamped_rect(shelf_rect.x + c * (cw + gap), shelf_rect.y + r * (ch + gap), cw, ch, w, h);
-        if idx == content.focused_index {
-            shelf.push(solid(clamped_rect(card.x, card.y, card.width, b, w, h), ACCENT, 0.0));
-            shelf.push(solid(clamped_rect(card.x, card.y + card.height.saturating_sub(b), card.width, b, w, h), ACCENT, 0.0));
-            shelf.push(solid(clamped_rect(card.x, card.y, b, card.height, w, h), ACCENT, 0.0));
-            shelf.push(solid(clamped_rect(card.x + card.width.saturating_sub(b), card.y, b, card.height, w, h), ACCENT, 0.0));
+        let mut card_children = Vec::new();
+        if abs_idx == content.focused_index {
+            card_children.push(solid(clamped_rect(card.x, card.y, card.width, b, w, h), ACCENT, 0.0));
+            card_children.push(solid(clamped_rect(card.x, card.y + card.height.saturating_sub(b), card.width, b, w, h), ACCENT, 0.0));
+            card_children.push(solid(clamped_rect(card.x, card.y, b, card.height, w, h), ACCENT, 0.0));
+            card_children.push(solid(clamped_rect(card.x + card.width.saturating_sub(b), card.y, b, card.height, w, h), ACCENT, 0.0));
         }
         let inner = clamped_rect(card.x + b, card.y + b, card.width.saturating_sub(b * 2), card.height.saturating_sub(b * 2), w, h);
         let poster_h = (inner.height * 65 / 100).max(1);
         let poster = clamped_rect(inner.x + 4, inner.y + 4, inner.width.saturating_sub(8), poster_h, w, h);
-        shelf.push(solid(inner, BG_CARD, 8.0));
-        let poster_key = if item.id.is_empty() { format!("{prefix}-{idx}") } else { format!("{prefix}-{}", item.id) };
-        shelf.push(asset_quad(&poster_key, AssetVariant::Poster, poster));
-        shelf.push(text_node(&item.title, inner.x + 12, inner.y + inner.height.saturating_sub(34), 20.0, WHITE));
-        shelf.push(text_node(&item.subtitle, inner.x + 12, inner.y + inner.height.saturating_sub(12), 16.0, TEXT_MUTED));
+        card_children.push(solid(inner, BG_CARD, 8.0));
+        let poster_key = if item.id.is_empty() { format!("{prefix}-{abs_idx}") } else { format!("{prefix}-{}", item.id) };
+        card_children.push(asset_quad(&poster_key, AssetVariant::Poster, poster));
+        card_children.push(text_node(&item.title, inner.x + 12, inner.y + inner.height.saturating_sub(34), 20.0, WHITE));
+        card_children.push(text_node(&item.subtitle, inner.x + 12, inner.y + inner.height.saturating_sub(12), 16.0, TEXT_MUTED));
+        shelf.push(SceneNode::Clip { rect: card, children: card_children });
     }
     children.push(SceneNode::Clip { rect: shelf_rect, children: shelf });
     SceneNode::Group { children }
