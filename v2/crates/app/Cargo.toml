@@ -36,6 +36,7 @@ provider-registry = { path = "../provider-registry" }
 provider-sweettv = { path = "../provider-sweettv" }
 provider-youtube = { path = "../provider-youtube" }
 search = { path = "../search" }
+ui-scene-ir = { path = "../ui-scene-ir" }
 ui-screen-tv = { path = "../ui-screen-tv" }
 userstate = { path = "../userstate" }
 userstate-sqlite = { path = "../userstate-sqlite" }

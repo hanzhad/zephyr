@@ -10,10 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use catalog::CatalogReadPort;
 use catalog_sqlite::SqliteCatalogStore;
-use contracts::common::{DeviceId, KeyCode, PlaybackGen, RectU32};
-use contracts::data::DataError;
-use contracts::display::{ColorRgba, DrawOp, UiFrame, ViewportSpec};
+use contracts::common::{AssetId, AssetVariant, DeviceId, KeyCode, PlaybackGen};
+use contracts::data::{AssetPixelReadPort, DataError, DecodedRgba};
+use contracts::display::{ColorRgba, DisplaySurfacePort, UiFrame, ViewportSpec};
+use contracts::provider::ProviderId;
 use contracts::kernel::{AudioControlCmd, ClientCommand};
 use display_sim::SimDisplayOutput;
 use hal_alsa::{generate_sine_440hz_pcm, AlsaPcmPort, LinuxAlsaBackend};
@@ -27,7 +29,8 @@ use kernel_transport_ws::{
 };
 #[cfg(target_os = "linux")]
 use player_mpv::LinuxMpvDriver;
-use ui_screen_tv::{TvScreen, TvScreenHost};
+use ui_scene_ir::FontAtlas;
+use ui_screen_tv::{TvCardItem, TvScreen, TvScreenContent, TvScreenHost};
 use userstate_sqlite::SqliteUserStateStore;
 
 use crate::live_media::{
@@ -50,12 +53,87 @@ const HEADLESS_HEIGHT: u32 = 180;
 const MAX_FOCUS_INDEX: usize = 3;
 const INITIAL_VOLUME: u8 = 65;
 const DEFAULT_LIVE_URL: &str = "zephyr://live";
+/// Default system font path loaded into [`FontAtlas`] when `ZEPHYR_FONT_PATH` is unset.
+pub const DEFAULT_FONT_PATH: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 
 const LIVE_BG: ColorRgba = ColorRgba { r: 10, g: 14, b: 22, a: 255 };
-const LIVE_ACCENT: ColorRgba = ColorRgba { r: 86, g: 156, b: 255, a: 255 };
-const LIVE_FOCUS: ColorRgba = ColorRgba { r: 124, g: 184, b: 255, a: 255 };
-const LIVE_MUTED: ColorRgba = ColorRgba { r: 120, g: 132, b: 152, a: 255 };
-const LIVE_TRACK: ColorRgba = ColorRgba { r: 30, g: 38, b: 54, a: 255 };
+
+struct NoopAssets;
+
+impl AssetPixelReadPort for NoopAssets {
+    fn read_decoded_rgba(
+        &self,
+        _id: &AssetId,
+        _variant: AssetVariant,
+    ) -> Result<Option<DecodedRgba>, DataError> {
+        Ok(None)
+    }
+}
+
+fn resolve_font_path() -> PathBuf {
+    std::env::var_os("ZEPHYR_FONT_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_FONT_PATH))
+}
+
+/// Loads a [`TvScreenHost`] backed by a `FontAtlas` parsed from `font_path`,
+/// falling back gracefully to [`TvScreenHost::new`] when missing or unreadable.
+pub fn load_tv_screen_host(viewport: ViewportSpec, font_path: Option<&Path>) -> TvScreenHost {
+    if let Some(path) = font_path {
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(atlas) = FontAtlas::from_ttf_bytes(&bytes) {
+                return TvScreenHost::with_font_atlas(viewport, atlas);
+            }
+        }
+    }
+    TvScreenHost::new(viewport)
+}
+
+/// Populates [`TvScreenContent`] from `catalog` (`sweettv` live/vod scopes) for `screen`.
+pub fn build_screen_content(
+    catalog: &SqliteCatalogStore,
+    screen: TvScreen,
+    focused_index: usize,
+    volume: u8,
+    muted: bool,
+    playback_status: &str,
+) -> TvScreenContent {
+    let (section_title, scope) = match screen {
+        TvScreen::Home => ("Home", Some("live")),
+        TvScreen::Channels => ("Channels", Some("live")),
+        TvScreen::Movies => ("Movies", Some("vod")),
+        TvScreen::Catalog => ("Catalog", Some("vod")),
+        TvScreen::Detail => ("Detail", None),
+        TvScreen::Search => ("Search", None),
+        TvScreen::Settings => ("Settings", None),
+        TvScreen::Player | TvScreen::PlayerOsd => ("Player", None),
+    };
+    let items: Vec<TvCardItem> = scope
+        .and_then(|s| catalog.list_items(&ProviderId("sweettv".to_owned()), s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| TvCardItem {
+            id: item.id,
+            title: item.title,
+            subtitle: item.category.unwrap_or_default(),
+        })
+        .collect();
+    let clamped_focus = if items.is_empty() {
+        0
+    } else {
+        focused_index.min(items.len() - 1)
+    };
+    TvScreenContent {
+        section_title: section_title.to_owned(),
+        items,
+        focused_index: clamped_focus,
+        volume,
+        muted,
+        playback_status: playback_status.to_owned(),
+        now_playing: None,
+    }
+}
 
 /// Errors returned by live mode startup and hardware smoke dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +171,8 @@ pub struct SmokeReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MediaAction { None, Load(PlaybackGen), SetPaused(bool), Stop, SetVolume(u8, bool), SetMuted(bool) }
 
-struct LiveState {
+/// Mutable TV screen, catalog binding, and presentation state for live mode.
+pub struct LiveState {
     screen: TvScreen,
     focus_index: usize,
     volume: u8,
@@ -103,6 +182,7 @@ struct LiveState {
     frame_id: u64,
     presented_frames: u64,
     fb_scanout: Option<LinuxFbScanout>,
+    catalog: Arc<SqliteCatalogStore>,
     media: Arc<dyn LiveMediaPort>,
     on_present: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
     display: SimDisplayOutput,
@@ -110,11 +190,48 @@ struct LiveState {
 }
 
 impl LiveState {
-    fn new(fb_scanout: Option<LinuxFbScanout>, media: Arc<dyn LiveMediaPort>) -> Self {
+    fn new(
+        fb_scanout: Option<LinuxFbScanout>,
+        catalog: Arc<SqliteCatalogStore>,
+        media: Arc<dyn LiveMediaPort>,
+    ) -> Self {
         let (width, height) = fb_scanout
             .as_ref()
             .map(|fb| (fb.width(), fb.height()))
             .unwrap_or((HEADLESS_WIDTH, HEADLESS_HEIGHT));
+        let viewport = ViewportSpec {
+            width,
+            height,
+            surface_epoch: 0,
+        };
+        let font_path = resolve_font_path();
+        let screens = load_tv_screen_host(viewport, Some(&font_path));
+        Self {
+            screen: TvScreen::Home,
+            focus_index: 0,
+            volume: INITIAL_VOLUME,
+            muted: false,
+            playback: "stopped",
+            playback_gen: 0,
+            frame_id: 1,
+            presented_frames: 0,
+            fb_scanout,
+            catalog,
+            media,
+            on_present: None,
+            display: SimDisplayOutput::with_dimensions(width, height),
+            screens,
+        }
+    }
+
+    /// Creates a headless [`LiveState`] with an explicit viewport, catalog store, and font path.
+    pub fn new_headless(
+        width: u32,
+        height: u32,
+        catalog: Arc<SqliteCatalogStore>,
+        font_path: Option<&Path>,
+        media: Arc<dyn LiveMediaPort>,
+    ) -> Self {
         let viewport = ViewportSpec {
             width,
             height,
@@ -129,27 +246,45 @@ impl LiveState {
             playback_gen: 0,
             frame_id: 1,
             presented_frames: 0,
-            fb_scanout,
+            fb_scanout: None,
+            catalog,
             media,
             on_present: None,
             display: SimDisplayOutput::with_dimensions(width, height),
-            screens: TvScreenHost::new(viewport),
+            screens: load_tv_screen_host(viewport, font_path),
         }
     }
 
-    fn render_and_present(&mut self) -> Result<(), String> {
-        self.display.clear(LIVE_BG);
-        let mut frame = self.screens.build_frame(self.screen, self.frame_id);
-        append_live_overlay(
-            &mut frame,
+    fn current_content(&self) -> TvScreenContent {
+        build_screen_content(
+            &self.catalog,
+            self.screen,
             self.focus_index,
             self.volume,
             self.muted,
-            self.display.width(),
-            self.display.height(),
-        );
-        self.display
-            .render_frame(&frame)
+            self.playback,
+        )
+    }
+
+    /// Renders the current screen with catalog content and font atlas onto `surface`.
+    pub fn render_to_surface(
+        &mut self,
+        surface: &dyn DisplaySurfacePort,
+    ) -> Result<UiFrame, String> {
+        let content = self.current_content();
+        self.screens.set_content(content);
+        self.screens
+            .render_screen(self.screen, self.frame_id, &NoopAssets, surface)
+            .map_err(|err| format!("render frame failed: {err:?}"))
+    }
+
+    /// Renders the current screen via [`TvScreenHost::render_screen`] and presents it.
+    pub fn render_and_present(&mut self) -> Result<(), String> {
+        self.display.clear(LIVE_BG);
+        let content = self.current_content();
+        self.screens.set_content(content);
+        self.screens
+            .render_screen(self.screen, self.frame_id, &NoopAssets, &self.display)
             .map_err(|err| format!("render frame failed: {err:?}"))?;
         if let Some(ref mut fb) = self.fb_scanout {
             let pixels = self.display.pixels();
@@ -162,6 +297,26 @@ impl LiveState {
             cb(screen_slug(self.screen), self.presented_frames);
         }
         Ok(())
+    }
+
+    /// Handles a remote/hardware key name, returning `true` when recognized.
+    pub fn handle_key(&mut self, key: &str) -> bool {
+        self.apply_key(key).is_some()
+    }
+
+    /// Returns the currently focused item index.
+    pub fn focus_index(&self) -> usize {
+        self.focus_index
+    }
+
+    /// Switches the active [`TvScreen`].
+    pub fn set_screen(&mut self, screen: TvScreen) {
+        self.screen = screen;
+    }
+
+    /// Returns the number of frames presented so far.
+    pub fn presented_frames(&self) -> u64 {
+        self.presented_frames
     }
 
     fn snapshot(&self) -> (TvScreen, &'static str, u8, bool) { (self.screen, self.playback, self.volume, self.muted) }
@@ -317,7 +472,24 @@ impl LiveRuntime {
             .map(|fb| format!("fb={}x{}@{}bpp", fb.width(), fb.height(), fb.bpp()))
             .unwrap_or_else(|| "fb=absent".to_owned());
 
-        let mut initial_state = LiveState::new(fb_scanout, media);
+        let catalog = Arc::new(
+            SqliteCatalogStore::open(&data_dir.join("catalog.db")).map_err(|err| {
+                AppError::Backend {
+                    target: "live",
+                    reason: format!("failed to open catalog.db: {err:?}"),
+                }
+            })?,
+        );
+        let userstate =
+            SqliteUserStateStore::open(&data_dir.join("userstate.db")).map_err(|err| {
+                AppError::Backend {
+                    target: "live",
+                    reason: format!("failed to open userstate.db: {err:?}"),
+                }
+            })?;
+        import_v1_if_present(&catalog, &userstate)?;
+
+        let mut initial_state = LiveState::new(fb_scanout, Arc::clone(&catalog), media);
         initial_state
             .render_and_present()
             .map_err(|reason| AppError::Backend {
@@ -349,23 +521,6 @@ impl LiveRuntime {
             }
             vec![guard.state_json(last_key)]
         });
-
-        let catalog = Arc::new(
-            SqliteCatalogStore::open(&data_dir.join("catalog.db")).map_err(|err| {
-                AppError::Backend {
-                    target: "live",
-                    reason: format!("failed to open catalog.db: {err:?}"),
-                }
-            })?,
-        );
-        let userstate =
-            SqliteUserStateStore::open(&data_dir.join("userstate.db")).map_err(|err| {
-                AppError::Backend {
-                    target: "live",
-                    reason: format!("failed to open userstate.db: {err:?}"),
-                }
-            })?;
-        import_v1_if_present(&catalog, &userstate)?;
 
         let pwa_html = load_ui_remote_pwa_html()?;
         let server = WsServer::bind_with_config(
@@ -612,74 +767,6 @@ fn screen_slug(screen: TvScreen) -> &'static str {
         TvScreen::Settings => "settings",
         TvScreen::Player | TvScreen::PlayerOsd => "player",
     }
-}
-
-fn append_live_overlay(
-    frame: &mut UiFrame,
-    focus_index: usize,
-    volume: u8,
-    muted: bool,
-    w: u32,
-    h: u32,
-) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    let bar_h = (h / 40).max(2).min(h);
-    frame.ops.push(DrawOp::Rect {
-        dst: RectU32 {
-            x: 0,
-            y: 0,
-            width: w,
-            height: bar_h,
-        },
-        color: LIVE_ACCENT,
-        radius: 0.0,
-    });
-
-    let pad_x = w / 24;
-    let span_w = w.saturating_sub(pad_x * 2).max(1);
-    let slot_w = (span_w / 4).max(1);
-    let focus_x = (pad_x + (focus_index.min(MAX_FOCUS_INDEX) as u32) * slot_w).min(w - 1);
-    let focus_y = (h * 4 / 5).min(h - 1);
-    let focus_w = slot_w.saturating_sub((w / 80).max(1)).max(1).min(w - focus_x);
-    let focus_h = (h / 36).max(2).min(h - focus_y);
-    frame.ops.push(DrawOp::Rect {
-        dst: RectU32 {
-            x: focus_x,
-            y: focus_y,
-            width: focus_w,
-            height: focus_h,
-        },
-        color: LIVE_FOCUS,
-        radius: 0.0,
-    });
-
-    let vol_w = (w / 5).max(4).min(w);
-    let vol_h = (h / 60).max(2).min(h);
-    let vol_x = w.saturating_sub(pad_x + vol_w);
-    let vol_y = h.saturating_sub(vol_h + (h / 48).max(1));
-    frame.ops.push(DrawOp::Rect {
-        dst: RectU32 {
-            x: vol_x,
-            y: vol_y,
-            width: vol_w,
-            height: vol_h,
-        },
-        color: LIVE_TRACK,
-        radius: 0.0,
-    });
-    let fill_w = (vol_w * u32::from(volume) / 100).max(1).min(vol_w);
-    frame.ops.push(DrawOp::Rect {
-        dst: RectU32 {
-            x: vol_x,
-            y: vol_y,
-            width: fill_w,
-            height: vol_h,
-        },
-        color: if muted { LIVE_MUTED } else { LIVE_ACCENT },
-        radius: 0.0,
-    });
 }
 
 fn escape_json_string(input: &str) -> String {
