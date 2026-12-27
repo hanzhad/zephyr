@@ -273,3 +273,82 @@ fn ws_accepts_canonical_v1_hardware_key_envelope_from_ui_remote_pwa() {
     runtime.shutdown();
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn ws_handles_audio_control_set_volume_and_all_pwa_commands() {
+    let data_dir =
+        std::env::temp_dir().join(format!("zephyr_ka5_ws_volume_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&data_dir);
+
+    let runtime =
+        LiveRuntime::start("127.0.0.1:0", &data_dir, None).expect("start LiveRuntime");
+    let addr = runtime.local_addr().expect("runtime local_addr");
+    let mut ws = ws_connect(addr);
+
+    let volume_cases = [
+        (
+            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":42}}}}"#,
+            [0x12, 0x23, 0x34, 0x45],
+            r#""volume":42"#,
+        ),
+        (
+            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":150}}}}"#,
+            [0x23, 0x34, 0x45, 0x56],
+            r#""volume":100"#,
+        ),
+        (
+            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":-5}}}}"#,
+            [0x34, 0x45, 0x56, 0x67],
+            r#""volume":0"#,
+        ),
+        (
+            r#"{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":80}}}}"#,
+            [0x45, 0x56, 0x67, 0x78],
+            r#""volume":80"#,
+        ),
+    ];
+
+    for (cmd, mask, expected_volume) in volume_cases {
+        ws_send_masked_text(&mut ws, cmd, mask);
+        let reply = ws_read_text(&mut ws);
+        assert!(
+            reply.contains(r#""type":"state""#),
+            "expected state reply for {cmd}, got: {reply}"
+        );
+        assert!(
+            reply.contains(expected_volume),
+            "expected {expected_volume} for {cmd}, got: {reply}"
+        );
+    }
+
+    // Verify every HardwareKey emitted by v2/ui/packages/ui-remote-pwa/index.html succeeds.
+    for (idx, key) in [
+        "PlayPause",
+        "Up",
+        "Left",
+        "Select",
+        "Right",
+        "Down",
+        "Back",
+        "Home",
+        "VolumeDown",
+        "VolumeUp",
+        "Mute",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cmd = format!(r#"{{"protocol":{{"version":1}},"payload":{{"HardwareKey":"{key}"}}}}"#);
+        let m = (idx as u8).wrapping_add(1);
+        ws_send_masked_text(&mut ws, &cmd, [m, m ^ 0x55, m ^ 0xaa, m.wrapping_mul(3)]);
+        let reply = ws_read_text(&mut ws);
+        assert!(
+            reply.contains(r#""type":"state""#),
+            "expected state reply for HardwareKey {key}, got: {reply}"
+        );
+    }
+
+    drop(ws);
+    runtime.shutdown();
+    let _ = fs::remove_dir_all(&data_dir);
+}

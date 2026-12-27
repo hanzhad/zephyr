@@ -253,17 +253,26 @@ impl LiveRuntime {
         let state = Arc::new(Mutex::new(initial_state));
         let handler_state = Arc::clone(&state);
         let on_message: Arc<dyn Fn(&str) -> Vec<String> + Send + Sync> = Arc::new(move |raw| {
-            let Some(key) = extract_json_key(raw) else {
+            let Some(cmd) = extract_ws_command(raw) else {
                 return vec![r#"{"type":"error","message":"missing key command"}"#.to_owned()];
             };
             let mut guard = handler_state.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.apply_key(key) {
-                return vec![r#"{"type":"error","message":"unknown key command"}"#.to_owned()];
-            }
+            let last_key = match cmd {
+                WsCommand::Key(key) => {
+                    if !guard.apply_key(key) {
+                        return vec![r#"{"type":"error","message":"unknown key command"}"#.to_owned()];
+                    }
+                    key
+                }
+                WsCommand::SetVolume(level) => {
+                    guard.volume = level.min(100);
+                    "SetVolume"
+                }
+            };
             if let Err(err) = guard.render_and_present() {
                 return vec![error_json(&err)];
             }
-            vec![guard.state_json(key)]
+            vec![guard.state_json(last_key)]
         });
 
         let pwa_html = load_ui_remote_pwa_html()?;
@@ -556,11 +565,21 @@ fn parse_protocol_version<'a>(
     }
 }
 
-fn parse_payload_hardware_key<'a>(
-    bytes: &[u8],
-    raw: &'a str,
-    i: usize,
-) -> Option<(Option<&'a str>, usize)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsCommand<'a> {
+    Key(&'a str),
+    SetVolume(u8),
+}
+
+fn parse_clamped_volume(tok: &str) -> Option<u8> {
+    if tok.starts_with('+') {
+        return None;
+    }
+    let val = tok.parse::<f64>().ok()?;
+    val.is_finite().then_some(val.round().clamp(0.0, 100.0) as u8)
+}
+
+fn parse_set_volume_level(bytes: &[u8], raw: &str, i: usize) -> Option<(Option<u8>, usize)> {
     if bytes.get(i) != Some(&b'{') {
         return None;
     }
@@ -568,7 +587,7 @@ fn parse_payload_hardware_key<'a>(
     if bytes.get(j) == Some(&b'}') {
         return Some((None, j + 1));
     }
-    let mut hw_key = None;
+    let mut level = None;
     loop {
         let (field, next) = parse_json_string(bytes, raw, j)?;
         j = skip_ws(bytes, next);
@@ -576,25 +595,106 @@ fn parse_payload_hardware_key<'a>(
             return None;
         }
         j = skip_ws(bytes, j + 1);
-        if field == "HardwareKey" {
-            let (val, next) = parse_json_string(bytes, raw, j)?;
-            hw_key = Some(val);
+        if field == "level_pct" {
+            if bytes.get(j) == Some(&b'"') {
+                return None;
+            }
+            let start = j;
+            let end = skip_json_primitive(bytes, raw, j)?;
+            level = Some(parse_clamped_volume(&raw[start..end])?);
+            j = skip_ws(bytes, end);
+        } else {
+            j = skip_ws(bytes, skip_json_value(bytes, raw, j)?);
+        }
+        match bytes.get(j) {
+            Some(b',') => j = skip_ws(bytes, j + 1),
+            Some(b'}') => return Some((level, j + 1)),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_audio_control(bytes: &[u8], raw: &str, i: usize) -> Option<(Option<u8>, usize)> {
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    let mut j = skip_ws(bytes, i + 1);
+    if bytes.get(j) == Some(&b'}') {
+        return Some((None, j + 1));
+    }
+    let mut level = None;
+    loop {
+        let (field, next) = parse_json_string(bytes, raw, j)?;
+        j = skip_ws(bytes, next);
+        if bytes.get(j) != Some(&b':') {
+            return None;
+        }
+        j = skip_ws(bytes, j + 1);
+        if field == "SetVolume" {
+            let (parsed, next) = parse_set_volume_level(bytes, raw, j)?;
+            level = parsed;
             j = skip_ws(bytes, next);
         } else {
             j = skip_ws(bytes, skip_json_value(bytes, raw, j)?);
         }
         match bytes.get(j) {
             Some(b',') => j = skip_ws(bytes, j + 1),
-            Some(b'}') => return Some((hw_key, j + 1)),
+            Some(b'}') => return Some((level, j + 1)),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_payload_command<'a>(
+    bytes: &[u8],
+    raw: &'a str,
+    i: usize,
+) -> Option<(Option<WsCommand<'a>>, usize)> {
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    let mut j = skip_ws(bytes, i + 1);
+    if bytes.get(j) == Some(&b'}') {
+        return Some((None, j + 1));
+    }
+    let mut cmd = None;
+    loop {
+        let (field, next) = parse_json_string(bytes, raw, j)?;
+        j = skip_ws(bytes, next);
+        if bytes.get(j) != Some(&b':') {
+            return None;
+        }
+        j = skip_ws(bytes, j + 1);
+        match field {
+            "HardwareKey" => {
+                let (val, next) = parse_json_string(bytes, raw, j)?;
+                cmd = Some(WsCommand::Key(val));
+                j = skip_ws(bytes, next);
+            }
+            "AudioControl" => {
+                let (level, next) = parse_audio_control(bytes, raw, j)?;
+                if let Some(level) = level {
+                    cmd = Some(WsCommand::SetVolume(level));
+                }
+                j = skip_ws(bytes, next);
+            }
+            _ => {
+                j = skip_ws(bytes, skip_json_value(bytes, raw, j)?);
+            }
+        }
+        match bytes.get(j) {
+            Some(b',') => j = skip_ws(bytes, j + 1),
+            Some(b'}') => return Some((cmd, j + 1)),
             _ => return None,
         }
     }
 }
 
 /// Strictly parses either the canonical v1 envelope
-/// `{"protocol":{"version":1},"payload":{"HardwareKey":"..."}}`
+/// (`{"protocol":{"version":1},"payload":{"HardwareKey":"..."}}` or
+/// `{"protocol":{"version":1},"payload":{"AudioControl":{"SetVolume":{"level_pct":...}}}}`)
 /// or the legacy flat command `{"key":"..."}`.
-fn extract_json_key(raw: &str) -> Option<&str> {
+fn extract_ws_command(raw: &str) -> Option<WsCommand<'_>> {
     let bytes = raw.as_bytes();
     let mut i = skip_ws(bytes, 0);
     if bytes.get(i) != Some(&b'{') {
@@ -605,7 +705,7 @@ fn extract_json_key(raw: &str) -> Option<&str> {
         return None;
     }
     let mut legacy_key = None;
-    let mut payload_hw_key = None;
+    let mut payload_cmd = None;
     let mut protocol_version = None;
     loop {
         let (field, next) = parse_json_string(bytes, raw, i)?;
@@ -626,8 +726,8 @@ fn extract_json_key(raw: &str) -> Option<&str> {
                 i = skip_ws(bytes, next);
             }
             "payload" => {
-                let (hw_key, next) = parse_payload_hardware_key(bytes, raw, i)?;
-                payload_hw_key = hw_key;
+                let (cmd, next) = parse_payload_command(bytes, raw, i)?;
+                payload_cmd = cmd;
                 i = skip_ws(bytes, next);
             }
             _ => {
@@ -640,15 +740,23 @@ fn extract_json_key(raw: &str) -> Option<&str> {
                 if skip_ws(bytes, i + 1) != bytes.len() {
                     return None;
                 }
-                if payload_hw_key.is_some() {
+                if payload_cmd.is_some() {
                     return (protocol_version == Some("1"))
-                        .then_some(payload_hw_key)
+                        .then_some(payload_cmd)
                         .flatten();
                 }
-                return legacy_key;
+                return legacy_key.map(WsCommand::Key);
             }
             _ => return None,
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn extract_json_key(raw: &str) -> Option<&str> {
+    match extract_ws_command(raw) {
+        Some(WsCommand::Key(key)) => Some(key),
+        _ => None,
     }
 }
 
