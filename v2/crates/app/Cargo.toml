@@ -18,6 +18,7 @@ hal-cec = { path = "../hal-cec" }
 hal-drm-egl = { path = "../hal-drm-egl" }
 hal-input = { path = "../hal-input" }
 hal-wifi = { path = "../hal-wifi" }
+http-port = { path = "../http-port" }
 kernel = { path = "../kernel" }
 kernel-catalog = { path = "../kernel-catalog" }
 kernel-device = { path = "../kernel-device" }
@@ -31,6 +32,8 @@ os-runtime = { path = "../os-runtime" }
 player-mpv = { path = "../player-mpv" }
 provider-mock = { path = "../provider-mock" }
 provider-registry = { path = "../provider-registry" }
+provider-sweettv = { path = "../provider-sweettv" }
+provider-youtube = { path = "../provider-youtube" }
 search = { path = "../search" }
 ui-screen-tv = { path = "../ui-screen-tv" }
 userstate = { path = "../userstate" }
