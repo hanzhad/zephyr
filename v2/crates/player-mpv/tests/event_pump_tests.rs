@@ -746,12 +746,6 @@ fn events_after_end_file_or_without_start_file_are_dropped() {
         error: 0,
     });
 
-    driver
-        .load_file_for_gen("https://media.example.invalid/two.m3u8", PlaybackGen(2))
-        .expect("load gen 2");
-    push_event(QueuedEvent::StartFile { reply_userdata: 0 });
-    push_event(QueuedEvent::FileLoaded { reply_userdata: 0 });
-
     assert_eq!(
         rx.recv().expect("FileLoaded gen 1"),
         MediaEvent::FileLoaded {
@@ -766,6 +760,12 @@ fn events_after_end_file_or_without_start_file_are_dropped() {
             error: 0
         }
     );
+
+    driver
+        .load_file_for_gen("https://media.example.invalid/two.m3u8", PlaybackGen(2))
+        .expect("load gen 2");
+    push_event(QueuedEvent::StartFile { reply_userdata: 0 });
+    push_event(QueuedEvent::FileLoaded { reply_userdata: 0 });
     assert_eq!(
         rx.recv().expect("FileLoaded gen 2"),
         MediaEvent::FileLoaded {
