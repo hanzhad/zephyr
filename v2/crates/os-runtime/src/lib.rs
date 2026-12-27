@@ -4,6 +4,7 @@
 //! `display-sim`, etc.) must be wired by the composition root, never depended
 //! on by this crate.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
 
@@ -17,7 +18,10 @@ use hal_cec::CecInputPort;
 use hal_input::EvdevInputPort;
 use hal_wifi::{NetworkStatus, WifiStatusPort};
 use kernel_ports::{OsCommandPort, PlaySpec, PortError};
-use player_mpv::{MpvDriver, MpvError, MpvPlayer};
+use player_mpv::{DrmScheme, MpvDriver, MpvError, MpvPlayer, StreamSpec};
+
+/// Maximum number of commands retained in the [`OsCommandPort`] queue.
+pub const MAX_QUEUED_COMMANDS: usize = 256;
 
 /// Errors produced by coordinated [`OsRuntime`] operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +104,7 @@ pub enum QueuedOsCommand {
 #[derive(Debug, Default)]
 struct CommandQueueState {
     active_gen: Option<u64>,
-    queue: Vec<QueuedOsCommand>,
+    queue: VecDeque<QueuedOsCommand>,
 }
 
 impl CommandQueueState {
@@ -114,6 +118,14 @@ impl CommandQueueState {
                 reason: format!("no active playback for generation {expected_gen}"),
             }),
         }
+    }
+
+    fn push_bounded(&mut self, cmd: QueuedOsCommand) -> Result<(), PortError> {
+        if self.queue.len() >= MAX_QUEUED_COMMANDS {
+            return Err(PortError::Full);
+        }
+        self.queue.push_back(cmd);
+        Ok(())
     }
 }
 
@@ -249,12 +261,54 @@ where
     /// Stops playback. When `immediate_ui_only` is `true`, transitions the compositor
     /// to [`CompositorMode::UiOnly`] and presents a frame with no video interop token
     /// strictly before calling [`MpvPlayer::stop_nonblocking`] (HA-01).
+    ///
+    /// Propagates compositor `exit_to_ui_only` errors without calling
+    /// [`MpvPlayer::stop_nonblocking`].
     pub fn stop_playback(&mut self, immediate_ui_only: bool) -> Result<(), MpvError> {
         if immediate_ui_only {
-            let _ = self.compositor.exit_to_ui_only(&[]);
+            self.compositor
+                .exit_to_ui_only(&[])
+                .map_err(|err| MpvError::Driver(format!("exit_to_ui_only failed: {err:?}")))?;
             self.player.stop_nonblocking()
         } else {
             self.stop()
+        }
+    }
+
+    /// Drains all queued [`OsCommandPort`] commands in FIFO order and applies
+    /// them to the player and compositor, returning the number of commands applied.
+    pub fn drain_commands(&mut self) -> Result<usize, MpvError> {
+        let mut applied = 0usize;
+        loop {
+            let next = {
+                let mut state = self
+                    .commands
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                state.queue.pop_front()
+            };
+            let Some(cmd) = next else {
+                return Ok(applied);
+            };
+            match cmd {
+                QueuedOsCommand::Play(spec) => {
+                    let stream = StreamSpec::new(spec.url, DrmScheme::None);
+                    self.player.load_stream(&stream, spec.gen)?;
+                }
+                QueuedOsCommand::Stop { .. } => {
+                    self.stop_playback(true)?;
+                }
+                QueuedOsCommand::Pause { .. } => {
+                    self.player.pause()?;
+                }
+                QueuedOsCommand::Resume { .. } => {
+                    self.player.resume()?;
+                }
+                QueuedOsCommand::Seek { position_sec, .. } => {
+                    self.player.seek_ms(position_sec.saturating_mul(1000))?;
+                }
+            }
+            applied += 1;
         }
     }
 
@@ -296,8 +350,9 @@ where
             .commands
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        state.active_gen = Some(spec.gen);
-        state.queue.push(QueuedOsCommand::Play(spec));
+        let gen = spec.gen;
+        state.push_bounded(QueuedOsCommand::Play(spec))?;
+        state.active_gen = Some(gen);
         Ok(())
     }
 
@@ -307,8 +362,8 @@ where
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         state.check_gen(expected_gen)?;
+        state.push_bounded(QueuedOsCommand::Stop { expected_gen })?;
         state.active_gen = None;
-        state.queue.push(QueuedOsCommand::Stop { expected_gen });
         Ok(())
     }
 
@@ -318,8 +373,7 @@ where
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         state.check_gen(expected_gen)?;
-        state.queue.push(QueuedOsCommand::Pause { expected_gen });
-        Ok(())
+        state.push_bounded(QueuedOsCommand::Pause { expected_gen })
     }
 
     fn resume(&self, expected_gen: u64) -> Result<(), PortError> {
@@ -328,8 +382,7 @@ where
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         state.check_gen(expected_gen)?;
-        state.queue.push(QueuedOsCommand::Resume { expected_gen });
-        Ok(())
+        state.push_bounded(QueuedOsCommand::Resume { expected_gen })
     }
 
     fn seek(&self, expected_gen: u64, position_sec: u64) -> Result<(), PortError> {
@@ -338,10 +391,9 @@ where
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         state.check_gen(expected_gen)?;
-        state.queue.push(QueuedOsCommand::Seek {
+        state.push_bounded(QueuedOsCommand::Seek {
             expected_gen,
             position_sec,
-        });
-        Ok(())
+        })
     }
 }
