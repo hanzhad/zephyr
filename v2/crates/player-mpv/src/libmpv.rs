@@ -232,7 +232,8 @@ pub struct LibMpvDriver {
     ctx: *mut MpvHandle,
     #[cfg(unix)]
     _lib: Option<DynamicLib>,
-    redacted_logs: Vec<String>,
+    redacted_logs: Arc<Mutex<Vec<String>>>,
+    time_pos_observed: bool,
     pump_state: Arc<Mutex<PumpState>>,
     pump_stop: Arc<AtomicBool>,
     pump_thread: Option<JoinHandle<()>>,
@@ -243,9 +244,14 @@ unsafe impl Send for LibMpvDriver {}
 
 impl std::fmt::Debug for LibMpvDriver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_log_count = self
+            .redacted_logs
+            .lock()
+            .map(|logs| logs.len())
+            .unwrap_or(0);
         f.debug_struct("LibMpvDriver")
             .field("initialized", &(!self.ctx.is_null()))
-            .field("redacted_log_count", &self.redacted_logs.len())
+            .field("redacted_log_count", &redacted_log_count)
             .finish()
     }
 }
@@ -310,7 +316,8 @@ impl LibMpvDriver {
             ctx,
             #[cfg(unix)]
             _lib: None,
-            redacted_logs: Vec::new(),
+            redacted_logs: Arc::new(Mutex::new(Vec::new())),
+            time_pos_observed: false,
             pump_state: Arc::new(Mutex::new(PumpState::default())),
             pump_stop: Arc::new(AtomicBool::new(false)),
             pump_thread: None,
@@ -359,25 +366,13 @@ impl LibMpvDriver {
             if event.event_id == MPV_EVENT_NONE {
                 return None;
             }
-            if event.event_id != MPV_EVENT_LOG_MESSAGE || event.data.is_null() {
+            if event.event_id != MPV_EVENT_LOG_MESSAGE {
                 continue;
             }
 
-            // SAFETY: When `event_id == MPV_EVENT_LOG_MESSAGE`, `data` points to `MpvEventLogMessage`.
-            let msg = unsafe { &*(event.data.cast::<MpvEventLogMessage>()) };
-            if msg.text.is_null() {
-                continue;
+            if let Some(redacted) = record_log_event(&event, &self.redacted_logs) {
+                return Some(redacted);
             }
-
-            // SAFETY: `msg.text` is a NUL-terminated C string valid for the duration of this event.
-            let raw_text = unsafe { CStr::from_ptr(msg.text) }.to_string_lossy();
-            let redacted = redact_mpv_log_line(&raw_text);
-            if self.redacted_logs.len() >= MAX_REDACTED_LOGS {
-                let overflow = self.redacted_logs.len() + 1 - MAX_REDACTED_LOGS;
-                self.redacted_logs.drain(..overflow);
-            }
-            self.redacted_logs.push(redacted.clone());
-            return Some(redacted);
         }
     }
 
@@ -389,13 +384,18 @@ impl LibMpvDriver {
         let pump_api = self
             .pump_api
             .ok_or_else(|| MpvError::Driver("pump API not available".to_string()))?;
-        let prop = to_cstring("time-pos", "property name")?;
-        // SAFETY: `self.ctx` is live and `prop` is NUL-terminated.
-        let rc = unsafe { (pump_api.observe_property)(self.ctx, 0, prop.as_ptr(), MPV_FORMAT_DOUBLE) };
-        if rc < 0 {
-            return Err(MpvError::Driver(format!(
-                "mpv_observe_property(time-pos) failed with code {rc}"
-            )));
+        if !self.time_pos_observed {
+            let prop = to_cstring("time-pos", "property name")?;
+            // SAFETY: `self.ctx` is live and `prop` is NUL-terminated.
+            let rc = unsafe {
+                (pump_api.observe_property)(self.ctx, 0, prop.as_ptr(), MPV_FORMAT_DOUBLE)
+            };
+            if rc < 0 {
+                return Err(MpvError::Driver(format!(
+                    "mpv_observe_property(time-pos) failed with code {rc}"
+                )));
+            }
+            self.time_pos_observed = true;
         }
 
         self.pump_stop.store(false, Ordering::SeqCst);
@@ -404,6 +404,7 @@ impl LibMpvDriver {
         let ctx_addr = self.ctx as usize;
         let state = Arc::clone(&self.pump_state);
         let stop = Arc::clone(&self.pump_stop);
+        let logs = Arc::clone(&self.redacted_logs);
 
         let handle = thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
@@ -419,6 +420,9 @@ impl LibMpvDriver {
                     MPV_EVENT_SHUTDOWN => {
                         let _ = tx.send(MediaEvent::Shutdown);
                         break;
+                    }
+                    MPV_EVENT_LOG_MESSAGE => {
+                        let _ = record_log_event(&event, &logs);
                     }
                     MPV_EVENT_START_FILE => {
                         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -535,9 +539,12 @@ impl LibMpvDriver {
         self.set_property_string("audio-device", device)
     }
 
-    /// Returns all redacted log lines observed via [`Self::poll_event`].
-    pub fn redacted_logs(&self) -> &[String] {
-        &self.redacted_logs
+    /// Returns all redacted log lines observed via [`Self::poll_event`] or the background event pump.
+    pub fn redacted_logs(&self) -> Vec<String> {
+        self.redacted_logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn set_option_string(&self, name: &str, value: &str) -> Result<(), MpvError> {
@@ -634,6 +641,27 @@ impl MpvDriver for LibMpvDriver {
 fn to_cstring(value: &str, label: &str) -> Result<CString, MpvError> {
     CString::new(value)
         .map_err(|_| MpvError::Driver(format!("{label} contains interior NUL byte")))
+}
+
+fn record_log_event(event: &MpvEvent, logs: &Mutex<Vec<String>>) -> Option<String> {
+    if event.data.is_null() {
+        return None;
+    }
+    // SAFETY: When `event_id == MPV_EVENT_LOG_MESSAGE`, `data` points to `MpvEventLogMessage`.
+    let msg = unsafe { &*(event.data.cast::<MpvEventLogMessage>()) };
+    if msg.text.is_null() {
+        return None;
+    }
+    // SAFETY: `msg.text` is a NUL-terminated C string valid for the duration of this event.
+    let raw_text = unsafe { CStr::from_ptr(msg.text) }.to_string_lossy();
+    let redacted = redact_mpv_log_line(&raw_text);
+    let mut guard = logs.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_REDACTED_LOGS {
+        let overflow = guard.len() + 1 - MAX_REDACTED_LOGS;
+        guard.drain(..overflow);
+    }
+    guard.push(redacted.clone());
+    Some(redacted)
 }
 
 fn active_match(cur: Option<PlaybackGen>, active: Option<PlaybackGen>) -> Option<PlaybackGen> {
