@@ -69,6 +69,13 @@ impl<D: DisplayOutput> Compositor<D> {
             .present_frame(self.surface_epoch, self.mode, dirty_rects, interop)
     }
 
+    /// Atomically transitions to [`CompositorMode::UiOnly`], clears any attached
+    /// video interop token, and presents `dirty_rects` with no video surface.
+    pub fn exit_to_ui_only(&mut self, dirty_rects: &[RectU32]) -> Result<(), SurfaceError> {
+        self.set_mode(CompositorMode::UiOnly);
+        self.present(dirty_rects)
+    }
+
     /// Handles a display context reset by updating the surface epoch and clearing
     /// any stale video interop token bound to the previous epoch.
     pub fn handle_context_reset(&mut self, new_epoch: u64) -> ViewportSpec {

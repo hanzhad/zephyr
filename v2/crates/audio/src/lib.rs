@@ -31,6 +31,7 @@ pub struct AudioRouter {
     outputs: Vec<Box<dyn AudioOutput>>,
     active_index: Option<usize>,
     active_route: Option<AudioRoute>,
+    lost_indices: Vec<usize>,
     volume: u8,
     muted: bool,
     has_cached_volume: bool,
@@ -44,6 +45,7 @@ impl AudioRouter {
             outputs,
             active_index: None,
             active_route: None,
+            lost_indices: Vec::new(),
             volume: 100,
             muted: false,
             has_cached_volume: false,
@@ -73,6 +75,7 @@ impl AudioRouter {
 
     /// Selects and opens the highest-priority available audio output.
     pub fn select_best(&mut self) -> Result<Vec<OsEvent>, AudioError> {
+        self.lost_indices.clear();
         if let Some((idx, route, is_fallback)) = self.open_best(None) {
             self.active_index = Some(idx);
             self.active_route = Some(route.clone());
@@ -109,6 +112,11 @@ impl AudioRouter {
             reason,
         };
 
+        if let Some(idx) = lost_idx {
+            if !self.lost_indices.contains(&idx) {
+                self.lost_indices.push(idx);
+            }
+        }
         let excluded = lost_idx.map(|idx| (idx, lost_id.clone()));
         if let Some((idx, route, _)) = self.open_best(excluded.as_ref()) {
             self.active_index = Some(idx);
@@ -157,6 +165,9 @@ impl AudioRouter {
     ) -> Option<(usize, AudioRoute, bool)> {
         for &kind in Self::fallback_chain() {
             for idx in 0..self.outputs.len() {
+                if self.lost_indices.contains(&idx) {
+                    continue;
+                }
                 if let Some((ex_idx, ex_id)) = excluded {
                     if idx == *ex_idx {
                         continue;

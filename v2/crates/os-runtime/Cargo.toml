@@ -12,4 +12,5 @@ display = { path = "../display" }
 hal-cec = { path = "../hal-cec" }
 hal-input = { path = "../hal-input" }
 hal-wifi = { path = "../hal-wifi" }
+kernel-ports = { path = "../kernel-ports" }
 player-mpv = { path = "../player-mpv" }

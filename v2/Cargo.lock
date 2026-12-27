@@ -342,6 +342,7 @@ dependencies = [
 name = "display-hdmi"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "contracts",
  "display",
  "hal-drm-egl",
@@ -1084,6 +1085,7 @@ dependencies = [
  "hal-cec",
  "hal-input",
  "hal-wifi",
+ "kernel-ports",
  "player-mpv",
 ]
 
@@ -1110,6 +1112,7 @@ name = "player-mpv"
 version = "0.1.0"
 dependencies = [
  "contracts",
+ "display",
  "libc",
 ]
 

@@ -1,20 +1,22 @@
-﻿//! Constructor-injected OS runtime facade over port traits only.
+//! Constructor-injected OS runtime facade over port traits only.
 //!
 //! Concrete hardware backends (`audio-hdmi`, `audio-jack`, `display-hdmi`,
 //! `display-sim`, etc.) must be wired by the composition root, never depended
 //! on by this crate.
 
 use std::fmt;
+use std::sync::Mutex;
 
 use audio::AudioRouter;
 use compositor::{Compositor, CompositorMode};
 use contracts::common::{KeyCode, RectU32};
 use contracts::display::SurfaceError;
-use contracts::os::AudioError;
+use contracts::os::{AudioError, OsEvent};
 use display::DisplayOutput;
 use hal_cec::CecInputPort;
 use hal_input::EvdevInputPort;
 use hal_wifi::{NetworkStatus, WifiStatusPort};
+use kernel_ports::{OsCommandPort, PlaySpec, PortError};
 use player_mpv::{MpvDriver, MpvError, MpvPlayer};
 
 /// Errors produced by coordinated [`OsRuntime`] operations.
@@ -49,6 +51,72 @@ impl fmt::Display for OsRuntimeError {
 
 impl std::error::Error for OsRuntimeError {}
 
+/// Snapshot of system resource and thermal telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TelemetrySnapshot {
+    /// Available system memory in bytes.
+    pub mem_available_bytes: u64,
+    /// CPU temperature in millidegrees Celsius.
+    pub cpu_temp_millic: i32,
+    /// Hardware throttling bitmask (`0` when unthrottled).
+    pub throttled_flags: u32,
+}
+
+/// Port providing host/device telemetry without coupling callers to OS files.
+pub trait SystemTelemetryPort: Send + Sync {
+    /// Captures a point-in-time telemetry snapshot.
+    fn snapshot(&self) -> TelemetrySnapshot;
+}
+
+/// Deterministic stub implementation of [`SystemTelemetryPort`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StubSystemTelemetry;
+
+impl SystemTelemetryPort for StubSystemTelemetry {
+    fn snapshot(&self) -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            mem_available_bytes: 512 * 1024 * 1024,
+            cpu_temp_millic: 45_000,
+            throttled_flags: 0,
+        }
+    }
+}
+
+/// Playback command queued through [`OsCommandPort`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueuedOsCommand {
+    /// Start playback with the given fenced specification.
+    Play(PlaySpec),
+    /// Stop playback matching `expected_gen`.
+    Stop { expected_gen: u64 },
+    /// Pause playback matching `expected_gen`.
+    Pause { expected_gen: u64 },
+    /// Resume playback matching `expected_gen`.
+    Resume { expected_gen: u64 },
+    /// Seek playback matching `expected_gen` to `position_sec`.
+    Seek { expected_gen: u64, position_sec: u64 },
+}
+
+#[derive(Debug, Default)]
+struct CommandQueueState {
+    active_gen: Option<u64>,
+    queue: Vec<QueuedOsCommand>,
+}
+
+impl CommandQueueState {
+    fn check_gen(&self, expected_gen: u64) -> Result<(), PortError> {
+        match self.active_gen {
+            Some(active) if active == expected_gen => Ok(()),
+            Some(active) => Err(PortError::Rejected {
+                reason: format!("stale generation {expected_gen}, active is {active}"),
+            }),
+            None => Err(PortError::Rejected {
+                reason: format!("no active playback for generation {expected_gen}"),
+            }),
+        }
+    }
+}
+
 /// Facade coordinating display composition, audio routing, media playback,
 /// unified remote/keyboard input, and network status over OS port traits.
 pub struct OsRuntime<D, P, C, I, W>
@@ -65,6 +133,7 @@ where
     cec: C,
     input: I,
     wifi: W,
+    commands: Mutex<CommandQueueState>,
 }
 
 impl<D, P, C, I, W> OsRuntime<D, P, C, I, W>
@@ -91,6 +160,7 @@ where
             cec,
             input,
             wifi,
+            commands: Mutex::new(CommandQueueState::default()),
         }
     }
 
@@ -176,8 +246,102 @@ where
         result
     }
 
+    /// Stops playback. When `immediate_ui_only` is `true`, transitions the compositor
+    /// to [`CompositorMode::UiOnly`] and presents a frame with no video interop token
+    /// strictly before calling [`MpvPlayer::stop_nonblocking`] (HA-01).
+    pub fn stop_playback(&mut self, immediate_ui_only: bool) -> Result<(), MpvError> {
+        if immediate_ui_only {
+            let _ = self.compositor.exit_to_ui_only(&[]);
+            self.player.stop_nonblocking()
+        } else {
+            self.stop()
+        }
+    }
+
+    /// Handles loss of the active audio route by falling back to the next
+    /// available route and hot-switching the player's audio device without
+    /// stopping playback.
+    pub fn handle_audio_route_lost(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> Result<Vec<OsEvent>, OsRuntimeError> {
+        let events = self.audio.handle_route_lost(reason)?;
+        if let Some(route) = self.audio.active_route() {
+            self.player.set_audio_device(&route.device_id.0)?;
+        }
+        Ok(events)
+    }
+
     /// Returns the current network status snapshot from the Wi-Fi port.
     pub fn network_status(&self) -> NetworkStatus {
         self.wifi.status()
+    }
+}
+
+impl<D, P, C, I, W> OsCommandPort for OsRuntime<D, P, C, I, W>
+where
+    D: DisplayOutput,
+    P: MpvDriver + Send + Sync,
+    C: CecInputPort,
+    I: EvdevInputPort,
+    W: WifiStatusPort,
+{
+    fn play(&self, spec: PlaySpec) -> Result<(), PortError> {
+        if spec.url.trim().is_empty() {
+            return Err(PortError::Rejected {
+                reason: "empty stream url".to_string(),
+            });
+        }
+        let mut state = self
+            .commands
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.active_gen = Some(spec.gen);
+        state.queue.push(QueuedOsCommand::Play(spec));
+        Ok(())
+    }
+
+    fn stop(&self, expected_gen: u64) -> Result<(), PortError> {
+        let mut state = self
+            .commands
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.check_gen(expected_gen)?;
+        state.active_gen = None;
+        state.queue.push(QueuedOsCommand::Stop { expected_gen });
+        Ok(())
+    }
+
+    fn pause(&self, expected_gen: u64) -> Result<(), PortError> {
+        let mut state = self
+            .commands
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.check_gen(expected_gen)?;
+        state.queue.push(QueuedOsCommand::Pause { expected_gen });
+        Ok(())
+    }
+
+    fn resume(&self, expected_gen: u64) -> Result<(), PortError> {
+        let mut state = self
+            .commands
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.check_gen(expected_gen)?;
+        state.queue.push(QueuedOsCommand::Resume { expected_gen });
+        Ok(())
+    }
+
+    fn seek(&self, expected_gen: u64, position_sec: u64) -> Result<(), PortError> {
+        let mut state = self
+            .commands
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.check_gen(expected_gen)?;
+        state.queue.push(QueuedOsCommand::Seek {
+            expected_gen,
+            position_sec,
+        });
+        Ok(())
     }
 }
