@@ -24,6 +24,8 @@ pub enum OsRuntimeError {
     Audio(AudioError),
     /// Error from the mpv playback facade or underlying driver.
     Player(MpvError),
+    /// Error from the display surface or compositor presentation path.
+    Surface(SurfaceError),
 }
 
 impl From<AudioError> for OsRuntimeError {
@@ -38,11 +40,18 @@ impl From<MpvError> for OsRuntimeError {
     }
 }
 
+impl From<SurfaceError> for OsRuntimeError {
+    fn from(err: SurfaceError) -> Self {
+        Self::Surface(err)
+    }
+}
+
 impl fmt::Display for OsRuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Audio(err) => write!(f, "audio error: {err:?}"),
             Self::Player(err) => write!(f, "player error: {err:?}"),
+            Self::Surface(err) => write!(f, "surface error: {err:?}"),
         }
     }
 }
@@ -213,14 +222,14 @@ where
     /// Stops playback. When `immediate_ui_only` is `true`, atomically exits the
     /// compositor to [`CompositorMode::UiOnly`] before calling `stop_nonblocking`,
     /// propagating any [`SurfaceError`] without stopping the player.
-    pub fn stop_playback(&mut self, immediate_ui_only: bool) -> Result<(), MpvError> {
+    pub fn stop_playback(&mut self, immediate_ui_only: bool) -> Result<(), OsRuntimeError> {
         if immediate_ui_only {
-            self.compositor
-                .exit_to_ui_only(&[])
-                .map_err(|err| MpvError::Driver(format!("surface error: {err:?}")))?;
-            self.player.stop_nonblocking()
+            self.compositor.exit_to_ui_only(&[])?;
+            self.player.stop_nonblocking()?;
+            Ok(())
         } else {
-            self.stop()
+            self.stop()?;
+            Ok(())
         }
     }
 

@@ -490,7 +490,7 @@ impl<D: MpvDriver> MpvPlayer<D> {
         self.driver.stop_nonblocking()?;
         self.video_handle = None;
         self.state = PlaybackState::Idle;
-        Ok(())
+        self.driver.release_video_handle()
     }
 
     /// Hot-switches the live audio output device without stopping playback.
