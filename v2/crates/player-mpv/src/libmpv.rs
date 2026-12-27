@@ -3,8 +3,14 @@
 //! No link-time `-lmpv` dependency is used: [`LibMpvDriver::open_default`] resolves
 //! `mpv_*` symbols at runtime via `dlopen("libmpv.so.2")` and `dlsym`.
 
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use contracts::common::PlaybackGen;
 
 use crate::{redact_mpv_log_line, MpvDriver, MpvError, DEFAULT_VOLUME};
 
@@ -14,8 +20,33 @@ pub const LIBMPV_SONAME: &str = "libmpv.so.2";
 /// `mpv_event_id` value indicating no event is pending.
 pub const MPV_EVENT_NONE: c_int = 0;
 
+/// `mpv_event_id` value requesting clean shutdown.
+pub const MPV_EVENT_SHUTDOWN: c_int = 1;
+
 /// `mpv_event_id` value for a formatted log message (`mpv_event_log_message`).
 pub const MPV_EVENT_LOG_MESSAGE: c_int = 2;
+
+/// `mpv_event_id` emitted when loading a file begins.
+pub const MPV_EVENT_START_FILE: c_int = 6;
+
+/// `mpv_event_id` emitted when a file ends or fails to load.
+pub const MPV_EVENT_END_FILE: c_int = 7;
+
+/// `mpv_event_id` emitted once a file is loaded and ready for playback.
+pub const MPV_EVENT_FILE_LOADED: c_int = 8;
+
+/// `mpv_event_id` emitted when an observed property changes.
+pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
+
+/// `mpv_format` value for an `f64` double property payload.
+pub const MPV_FORMAT_DOUBLE: c_int = 5;
+
+/// `mpv_end_file_reason` values matching `libmpv/client.h`.
+pub const MPV_END_FILE_REASON_EOF: c_int = 0;
+pub const MPV_END_FILE_REASON_STOP: c_int = 2;
+pub const MPV_END_FILE_REASON_QUIT: c_int = 3;
+pub const MPV_END_FILE_REASON_ERROR: c_int = 4;
+pub const MPV_END_FILE_REASON_REDIRECT: c_int = 5;
 
 /// Minimum log level requested from `libmpv` so stream/auth lines are observed and redacted.
 pub const MPV_LOG_LEVEL_INFO: &str = "info";
@@ -59,6 +90,59 @@ pub struct MpvEventLogMessage {
     pub level: *const c_char,
     pub text: *const c_char,
     pub log_level: c_int,
+}
+
+/// C-ABI mirror of `struct mpv_event_property` from `libmpv/client.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MpvEventProperty {
+    pub name: *const c_char,
+    pub format: c_int,
+    pub data: *mut c_void,
+}
+
+/// C-ABI mirror of `struct mpv_event_end_file` from `libmpv/client.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MpvEventEndFile {
+    pub reason: c_int,
+    pub error: c_int,
+    pub playlist_entry_id: i64,
+    pub playlist_insert_id: i64,
+    pub playlist_insert_num_entries: c_int,
+}
+
+/// Extended `libmpv` function-pointer table used by the async event pump.
+#[derive(Clone, Copy)]
+pub struct MpvPumpApi {
+    pub observe_property: unsafe extern "C" fn(
+        ctx: *mut MpvHandle,
+        reply_userdata: u64,
+        name: *const c_char,
+        format: c_int,
+    ) -> c_int,
+    pub command_async: unsafe extern "C" fn(
+        ctx: *mut MpvHandle,
+        reply_userdata: u64,
+        args: *const *const c_char,
+    ) -> c_int,
+    pub wakeup: unsafe extern "C" fn(ctx: *mut MpvHandle),
+}
+
+/// Fenced playback event emitted by the background `libmpv` event pump.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaEvent {
+    FileLoaded { gen: PlaybackGen },
+    PositionChanged { gen: PlaybackGen, position_sec: f64 },
+    EndOfFile { gen: PlaybackGen, reason: c_int, error: c_int },
+    Shutdown,
+}
+
+#[derive(Default)]
+struct PumpState {
+    active_gen: Option<PlaybackGen>,
+    current_file_gen: Option<PlaybackGen>,
+    pending_starts: VecDeque<PlaybackGen>,
 }
 
 /// Injectable function-pointer table covering the `libmpv` C API subset used here.
@@ -144,10 +228,15 @@ unsafe fn last_dlerror() -> Option<String> {
 /// Playback driver backed by an injectable [`MpvApi`] table or runtime-loaded `libmpv.so.2`.
 pub struct LibMpvDriver {
     api: MpvApi,
+    pump_api: Option<MpvPumpApi>,
     ctx: *mut MpvHandle,
     #[cfg(unix)]
     _lib: Option<DynamicLib>,
-    redacted_logs: Vec<String>,
+    redacted_logs: Arc<Mutex<Vec<String>>>,
+    time_pos_observed: bool,
+    pump_state: Arc<Mutex<PumpState>>,
+    pump_stop: Arc<AtomicBool>,
+    pump_thread: Option<JoinHandle<()>>,
 }
 
 // SAFETY: `MpvHandle` is only accessed through `&mut self` methods on `LibMpvDriver`.
@@ -155,9 +244,14 @@ unsafe impl Send for LibMpvDriver {}
 
 impl std::fmt::Debug for LibMpvDriver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_log_count = self
+            .redacted_logs
+            .lock()
+            .map(|logs| logs.len())
+            .unwrap_or(0);
         f.debug_struct("LibMpvDriver")
             .field("initialized", &(!self.ctx.is_null()))
-            .field("redacted_log_count", &self.redacted_logs.len())
+            .field("redacted_log_count", &redacted_log_count)
             .finish()
     }
 }
@@ -186,13 +280,30 @@ impl LibMpvDriver {
                 wait_event: lib.load_symbol("mpv_wait_event")?,
             }
         };
-        let mut driver = Self::from_api(api)?;
+        // SAFETY: Pump symbol signatures match `libmpv/client.h` for `libmpv.so.2`.
+        let pump_api = unsafe {
+            MpvPumpApi {
+                observe_property: lib.load_symbol("mpv_observe_property")?,
+                command_async: lib.load_symbol("mpv_command_async")?,
+                wakeup: lib.load_symbol("mpv_wakeup")?,
+            }
+        };
+        let mut driver = Self::from_api_with_pump(api, pump_api)?;
         driver._lib = Some(lib);
         Ok(driver)
     }
 
     /// Constructs a driver from an injected [`MpvApi`] vtable and applies [`PI_INIT_OPTIONS`].
     pub fn from_api(api: MpvApi) -> Result<Self, MpvError> {
+        Self::from_api_inner(api, None)
+    }
+
+    /// Constructs a driver with an injected [`MpvApi`] and [`MpvPumpApi`] vtable.
+    pub fn from_api_with_pump(api: MpvApi, pump_api: MpvPumpApi) -> Result<Self, MpvError> {
+        Self::from_api_inner(api, Some(pump_api))
+    }
+
+    fn from_api_inner(api: MpvApi, pump_api: Option<MpvPumpApi>) -> Result<Self, MpvError> {
         // SAFETY: `api.create` returns an owned `mpv_handle` or null on failure.
         let ctx = unsafe { (api.create)() };
         if ctx.is_null() {
@@ -201,10 +312,15 @@ impl LibMpvDriver {
 
         let driver = Self {
             api,
+            pump_api,
             ctx,
             #[cfg(unix)]
             _lib: None,
-            redacted_logs: Vec::new(),
+            redacted_logs: Arc::new(Mutex::new(Vec::new())),
+            time_pos_observed: false,
+            pump_state: Arc::new(Mutex::new(PumpState::default())),
+            pump_stop: Arc::new(AtomicBool::new(false)),
+            pump_thread: None,
         };
 
         for &(name, value) in PI_INIT_OPTIONS {
@@ -234,6 +350,9 @@ impl LibMpvDriver {
     /// Polls events from `libmpv`, draining non-log events until a `MPV_EVENT_LOG_MESSAGE`
     /// is found or the queue is empty (`null` pointer or `MPV_EVENT_NONE`).
     pub fn poll_event(&mut self, timeout_sec: f64) -> Option<String> {
+        if self.pump_thread.is_some() {
+            return None;
+        }
         let mut next_timeout = timeout_sec;
         loop {
             // SAFETY: `self.ctx` is a live handle owned by `self`.
@@ -247,31 +366,185 @@ impl LibMpvDriver {
             if event.event_id == MPV_EVENT_NONE {
                 return None;
             }
-            if event.event_id != MPV_EVENT_LOG_MESSAGE || event.data.is_null() {
+            if event.event_id != MPV_EVENT_LOG_MESSAGE {
                 continue;
             }
 
-            // SAFETY: When `event_id == MPV_EVENT_LOG_MESSAGE`, `data` points to `MpvEventLogMessage`.
-            let msg = unsafe { &*(event.data.cast::<MpvEventLogMessage>()) };
-            if msg.text.is_null() {
-                continue;
+            if let Some(redacted) = record_log_event(&event, &self.redacted_logs) {
+                return Some(redacted);
             }
-
-            // SAFETY: `msg.text` is a NUL-terminated C string valid for the duration of this event.
-            let raw_text = unsafe { CStr::from_ptr(msg.text) }.to_string_lossy();
-            let redacted = redact_mpv_log_line(&raw_text);
-            if self.redacted_logs.len() >= MAX_REDACTED_LOGS {
-                let overflow = self.redacted_logs.len() + 1 - MAX_REDACTED_LOGS;
-                self.redacted_logs.drain(..overflow);
-            }
-            self.redacted_logs.push(redacted.clone());
-            return Some(redacted);
         }
     }
 
-    /// Returns all redacted log lines observed via [`Self::poll_event`].
-    pub fn redacted_logs(&self) -> &[String] {
-        &self.redacted_logs
+    /// Starts the background `libmpv` event pump and observes `time-pos`.
+    pub fn start_event_pump(&mut self) -> Result<mpsc::Receiver<MediaEvent>, MpvError> {
+        if self.pump_thread.is_some() {
+            return Err(MpvError::Driver("event pump already running".to_string()));
+        }
+        let pump_api = self
+            .pump_api
+            .ok_or_else(|| MpvError::Driver("pump API not available".to_string()))?;
+        if !self.time_pos_observed {
+            let prop = to_cstring("time-pos", "property name")?;
+            // SAFETY: `self.ctx` is live and `prop` is NUL-terminated.
+            let rc = unsafe {
+                (pump_api.observe_property)(self.ctx, 0, prop.as_ptr(), MPV_FORMAT_DOUBLE)
+            };
+            if rc < 0 {
+                return Err(MpvError::Driver(format!(
+                    "mpv_observe_property(time-pos) failed with code {rc}"
+                )));
+            }
+            self.time_pos_observed = true;
+        }
+
+        self.pump_stop.store(false, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let wait_event = self.api.wait_event;
+        let ctx_addr = self.ctx as usize;
+        let state = Arc::clone(&self.pump_state);
+        let stop = Arc::clone(&self.pump_stop);
+        let logs = Arc::clone(&self.redacted_logs);
+
+        let handle = thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                // SAFETY: `ctx_addr` remains valid until `stop_event_pump` joins this thread.
+                let ev_ptr = unsafe { wait_event(ctx_addr as *mut MpvHandle, 1.0) };
+                if ev_ptr.is_null() {
+                    continue;
+                }
+                // SAFETY: `ev_ptr` is owned by libmpv until the next `wait_event` call.
+                let event = unsafe { *ev_ptr };
+                match event.event_id {
+                    MPV_EVENT_NONE => continue,
+                    MPV_EVENT_SHUTDOWN => {
+                        let _ = tx.send(MediaEvent::Shutdown);
+                        break;
+                    }
+                    MPV_EVENT_LOG_MESSAGE => {
+                        let _ = record_log_event(&event, &logs);
+                    }
+                    MPV_EVENT_START_FILE => {
+                        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                        s.current_file_gen = s.pending_starts.pop_front();
+                    }
+                    MPV_EVENT_FILE_LOADED => {
+                        let gen_opt = {
+                            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+                            active_match(s.current_file_gen, s.active_gen)
+                        };
+                        if let Some(gen) = gen_opt {
+                            let _ = tx.send(MediaEvent::FileLoaded { gen });
+                        }
+                    }
+                    MPV_EVENT_PROPERTY_CHANGE if !event.data.is_null() => {
+                        // SAFETY: `data` points to `MpvEventProperty` for `PROPERTY_CHANGE`.
+                        let p = unsafe { &*(event.data.cast::<MpvEventProperty>()) };
+                        if p.name.is_null() || p.format != MPV_FORMAT_DOUBLE || p.data.is_null() {
+                            continue;
+                        }
+                        if unsafe { CStr::from_ptr(p.name) }.to_bytes() != b"time-pos" {
+                            continue;
+                        }
+                        // SAFETY: `format == MPV_FORMAT_DOUBLE` guarantees `data` points to `f64`.
+                        let position_sec = unsafe { *(p.data.cast::<f64>()) };
+                        let gen_opt = {
+                            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+                            active_match(s.current_file_gen, s.active_gen)
+                        };
+                        if let Some(gen) = gen_opt {
+                            let _ = tx.send(MediaEvent::PositionChanged { gen, position_sec });
+                        }
+                    }
+                    MPV_EVENT_END_FILE => {
+                        let (reason, error) = if !event.data.is_null() {
+                            // SAFETY: `data` points to `MpvEventEndFile` for `END_FILE`.
+                            let end = unsafe { &*(event.data.cast::<MpvEventEndFile>()) };
+                            (end.reason, end.error)
+                        } else {
+                            (0, event.error)
+                        };
+                        let gen_opt = {
+                            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                            let cur = s.current_file_gen.take();
+                            active_match(cur, s.active_gen)
+                        };
+                        if let Some(gen) = gen_opt {
+                            let _ = tx.send(MediaEvent::EndOfFile { gen, reason, error });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        self.pump_thread = Some(handle);
+        Ok(rx)
+    }
+
+    /// Signals the background event pump to stop, calls `mpv_wakeup`, and joins it.
+    pub fn stop_event_pump(&mut self) {
+        self.pump_stop.store(true, Ordering::SeqCst);
+        if let Some(pump_api) = self.pump_api {
+            if !self.ctx.is_null() {
+                // SAFETY: `self.ctx` is live until joined and destroyed in `Drop`.
+                unsafe { (pump_api.wakeup)(self.ctx) };
+            }
+        }
+        if let Some(handle) = self.pump_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Queues `gen` before calling `loadfile` and rolls it back if `loadfile` fails.
+    pub fn load_file_for_gen(&mut self, url: &str, gen: PlaybackGen) -> Result<(), MpvError> {
+        let prev_active = {
+            let mut s = self.pump_state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = s.active_gen;
+            s.pending_starts.push_back(gen);
+            s.active_gen = Some(gen);
+            prev
+        };
+        let res = self.send_command(&["loadfile", url, "replace"]);
+        if res.is_err() {
+            let mut s = self.pump_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = s.pending_starts.iter().rposition(|g| *g == gen) {
+                s.pending_starts.remove(pos);
+            }
+            if s.active_gen == Some(gen) {
+                s.active_gen = prev_active;
+            }
+        }
+        res
+    }
+
+    /// Stops playback asynchronously via `mpv_command_async(["stop"])`.
+    pub fn stop_nonblocking(&mut self) -> Result<(), MpvError> {
+        let pump_api = self
+            .pump_api
+            .ok_or_else(|| MpvError::Driver("pump API not available".to_string()))?;
+        let cmd = to_cstring("stop", "command arg")?;
+        let ptrs: [*const c_char; 2] = [cmd.as_ptr(), ptr::null()];
+        // SAFETY: `self.ctx` is live and `ptrs` is NULL-terminated.
+        let rc = unsafe { (pump_api.command_async)(self.ctx, 0, ptrs.as_ptr()) };
+        if rc < 0 {
+            return Err(MpvError::Driver(format!(
+                "mpv_command_async(stop) failed with code {rc}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Updates the live `audio-device` property.
+    pub fn set_audio_device(&mut self, device: &str) -> Result<(), MpvError> {
+        self.set_property_string("audio-device", device)
+    }
+
+    /// Returns all redacted log lines observed via [`Self::poll_event`] or the background event pump.
+    pub fn redacted_logs(&self) -> Vec<String> {
+        self.redacted_logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn set_option_string(&self, name: &str, value: &str) -> Result<(), MpvError> {
@@ -322,6 +595,7 @@ impl LibMpvDriver {
 
 impl Drop for LibMpvDriver {
     fn drop(&mut self) {
+        self.stop_event_pump();
         if !self.ctx.is_null() {
             // SAFETY: `self.ctx` is owned by `self` and destroyed exactly once before `_lib` drops.
             unsafe {
@@ -367,4 +641,32 @@ impl MpvDriver for LibMpvDriver {
 fn to_cstring(value: &str, label: &str) -> Result<CString, MpvError> {
     CString::new(value)
         .map_err(|_| MpvError::Driver(format!("{label} contains interior NUL byte")))
+}
+
+fn record_log_event(event: &MpvEvent, logs: &Mutex<Vec<String>>) -> Option<String> {
+    if event.data.is_null() {
+        return None;
+    }
+    // SAFETY: When `event_id == MPV_EVENT_LOG_MESSAGE`, `data` points to `MpvEventLogMessage`.
+    let msg = unsafe { &*(event.data.cast::<MpvEventLogMessage>()) };
+    if msg.text.is_null() {
+        return None;
+    }
+    // SAFETY: `msg.text` is a NUL-terminated C string valid for the duration of this event.
+    let raw_text = unsafe { CStr::from_ptr(msg.text) }.to_string_lossy();
+    let redacted = redact_mpv_log_line(&raw_text);
+    let mut guard = logs.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_REDACTED_LOGS {
+        let overflow = guard.len() + 1 - MAX_REDACTED_LOGS;
+        guard.drain(..overflow);
+    }
+    guard.push(redacted.clone());
+    Some(redacted)
+}
+
+fn active_match(cur: Option<PlaybackGen>, active: Option<PlaybackGen>) -> Option<PlaybackGen> {
+    match (cur, active) {
+        (Some(c), Some(a)) if c == a => Some(c),
+        _ => None,
+    }
 }
