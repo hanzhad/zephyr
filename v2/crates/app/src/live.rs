@@ -739,12 +739,8 @@ fn run_compositor_smoke(target: SmokeTarget) -> Result<SmokeReport, AppError> {
 }
 
 fn run_cec_smoke(target: SmokeTarget) -> Result<SmokeReport, AppError> {
-    let Some(device_path) = std::env::var_os("ZEPHYR_CEC_DEVICE") else {
-        return Err(AppError::Unavailable {
-            target: target.as_str(),
-            reason: "CEC device path not configured (set ZEPHYR_CEC_DEVICE)".to_owned(),
-        });
-    };
+    let device_path = std::env::var_os("ZEPHYR_CEC_DEVICE")
+        .unwrap_or_else(|| std::ffi::OsString::from(hal_cec::DEFAULT_CEC_DEVICE));
     let cec = LinuxCecInput::probe(device_path).map_err(|err| AppError::Unavailable {
         target: target.as_str(),
         reason: err.to_string(),

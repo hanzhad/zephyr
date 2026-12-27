@@ -12,7 +12,8 @@ mod linux;
 pub use linux::LinuxCecFdApi;
 pub use linux::{
     parse_cec_frame, CecFdApi, CecMsg, CecReceiveError, LinuxCecInput, CEC_IOCTL_RECEIVE,
-    CEC_IOCTL_S_MODE, CEC_MODE_FOLLOWER, CEC_OPEN_FLAGS_RDWR_NONBLOCK,
+    CEC_IOCTL_S_MODE, CEC_MODE_FOLLOWER, CEC_MODE_INITIATOR, CEC_MODE_INITIATOR_FOLLOWER,
+    CEC_OPEN_FLAGS_RDWR_NONBLOCK, DEFAULT_CEC_DEVICE,
 };
 
 /// Maps an HDMI-CEC User Control Code byte to a canonical [`KeyCode`].
