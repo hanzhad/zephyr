@@ -4,10 +4,12 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use catalog_sqlite::SqliteCatalogStore;
 use contracts::common::{DeviceId, KeyCode, RectU32};
+use contracts::data::DataError;
 use contracts::display::{ColorRgba, DrawOp, UiFrame, ViewportSpec};
 use contracts::kernel::{AudioControlCmd, ClientCommand};
 use display_sim::SimDisplayOutput;
@@ -16,10 +18,13 @@ use hal_cec::LinuxCecInput;
 use hal_drm_egl::{DrmDisplayBackend, LinuxDrmBackend, LinuxFbScanout};
 use hal_input::LinuxEvdevInput;
 use hal_wifi::{LinuxWifiStatus, WifiStatusPort};
-use kernel_transport_ws::{decode_command_frame, FrameError, WsServer};
+use kernel_transport_ws::{
+    decode_command_frame, CatalogHttpPort, FrameError, HttpResponse, WsServer, WsServerConfig,
+};
 #[cfg(target_os = "linux")]
 use player_mpv::LinuxMpvDriver;
 use ui_screen_tv::{TvScreen, TvScreenHost};
+use userstate_sqlite::SqliteUserStateStore;
 
 use crate::SmokeTarget;
 
@@ -31,6 +36,8 @@ pub const ALSA_HDMI_CANDIDATES: &[&str] = &["plughw:vc4hdmi", "plughw:vc4hdmi0"]
 const DEFAULT_ALSA_JACK: &str = "hw:Headphones";
 #[cfg(target_os = "linux")]
 const DEFAULT_MPV_IPC: &str = "/tmp/zephyr-mpv.sock";
+const DEFAULT_V1_DATA_DIR: &str = "/var/lib/zephyr";
+const DEFAULT_SEARCH_LIMIT: usize = 50;
 const HEADLESS_WIDTH: u32 = 320;
 const HEADLESS_HEIGHT: u32 = 180;
 const MAX_FOCUS_INDEX: usize = 3;
@@ -223,6 +230,8 @@ pub struct LiveRuntime {
     server: WsServer,
     state: Arc<Mutex<LiveState>>,
     fb_summary: String,
+    _catalog: Arc<SqliteCatalogStore>,
+    _userstate: SqliteUserStateStore,
 }
 
 impl LiveRuntime {
@@ -277,17 +286,46 @@ impl LiveRuntime {
             vec![guard.state_json(last_key)]
         });
 
-        let pwa_html = load_ui_remote_pwa_html()?;
-        let server = WsServer::bind_with_handler(bind_addr, pwa_html, on_message)
-            .map_err(|err| AppError::Backend {
-                target: "live",
-                reason: format!("failed to bind websocket server on {bind_addr}: {err}"),
+        let catalog = Arc::new(
+            SqliteCatalogStore::open(&data_dir.join("catalog.db")).map_err(|err| {
+                AppError::Backend {
+                    target: "live",
+                    reason: format!("failed to open catalog.db: {err:?}"),
+                }
+            })?,
+        );
+        let userstate =
+            SqliteUserStateStore::open(&data_dir.join("userstate.db")).map_err(|err| {
+                AppError::Backend {
+                    target: "live",
+                    reason: format!("failed to open userstate.db: {err:?}"),
+                }
             })?;
+        import_v1_if_present(&catalog, &userstate)?;
+
+        let pwa_html = load_ui_remote_pwa_html()?;
+        let server = WsServer::bind_with_config(
+            bind_addr,
+            WsServerConfig {
+                remote_html: Some(pwa_html),
+                on_message: Some(on_message),
+                catalog: Some(Arc::new(LiveCatalogHttpPort {
+                    store: Arc::clone(&catalog),
+                })),
+                assets: None,
+            },
+        )
+        .map_err(|err| AppError::Backend {
+            target: "live",
+            reason: format!("failed to bind websocket server on {bind_addr}: {err}"),
+        })?;
 
         Ok(Self {
             server,
             state,
             fb_summary,
+            _catalog: catalog,
+            _userstate: userstate,
         })
     }
 
@@ -311,6 +349,93 @@ impl LiveRuntime {
     pub fn shutdown(self) {
         self.server.shutdown();
     }
+}
+
+
+struct LiveCatalogHttpPort {
+    store: Arc<SqliteCatalogStore>,
+}
+
+impl CatalogHttpPort for LiveCatalogHttpPort {
+    fn handle_catalog_get(&self, path: &str, query: &str) -> HttpResponse {
+        if path != "/api/v1/catalog/search" {
+            return HttpResponse::new(404, "application/json", br#"{"error":"not found"}"#.to_vec());
+        }
+        let q = extract_query_param(query, "q").unwrap_or("");
+        match self.store.search(q, DEFAULT_SEARCH_LIMIT) {
+            Ok(hits) => {
+                let mut json = String::from("[");
+                for (i, hit) in hits.iter().enumerate() {
+                    if i > 0 {
+                        json.push(',');
+                    }
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        json,
+                        r#"{{"id":"{}","title":"{}","score":{}}}"#,
+                        escape_json_string(&hit.id),
+                        escape_json_string(&hit.title),
+                        hit.score
+                    );
+                }
+                json.push(']');
+                HttpResponse::ok_json(json.into_bytes())
+            }
+            Err(err) => HttpResponse::new(
+                500,
+                "application/json",
+                error_json(&format!("{err:?}")).into_bytes(),
+            ),
+        }
+    }
+}
+
+fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+fn resolve_v1_data_dir() -> Option<PathBuf> {
+    if let Some(val) = std::env::var_os("ZEPHYR_V1_DATA_DIR").filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(val);
+        return dir.is_dir().then_some(dir);
+    }
+    let fallback = Path::new(DEFAULT_V1_DATA_DIR);
+    fallback.is_dir().then(|| fallback.to_path_buf())
+}
+
+fn ignore_not_found<T>(res: Result<T, DataError>, db_name: &str) -> Result<(), AppError> {
+    match res {
+        Ok(_) | Err(DataError::NotFound { .. }) => Ok(()),
+        Err(err) => Err(AppError::Backend {
+            target: "live",
+            reason: format!("failed to import V1 {db_name}: {err:?}"),
+        }),
+    }
+}
+
+fn import_v1_if_present(
+    catalog: &SqliteCatalogStore,
+    userstate: &SqliteUserStateStore,
+) -> Result<(), AppError> {
+    let Some(v1_dir) = resolve_v1_data_dir() else {
+        return Ok(());
+    };
+    let sweettv_db = v1_dir.join("sweettv.db");
+    if sweettv_db.is_file() {
+        ignore_not_found(catalog.import_v1_sweettv(&sweettv_db), "sweettv.db")?;
+    }
+    let state_db = v1_dir.join("state.db");
+    if state_db.is_file() {
+        ignore_not_found(userstate.import_v1_state(&state_db), "state.db")?;
+    }
+    let qr_db = v1_dir.join("quick_resume.db");
+    if qr_db.is_file() {
+        ignore_not_found(userstate.import_v1_quick_resume(&qr_db), "quick_resume.db")?;
+    }
+    Ok(())
 }
 
 const EMBEDDED_UI_REMOTE_PWA_HTML: &str =
