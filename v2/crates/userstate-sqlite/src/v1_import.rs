@@ -71,7 +71,7 @@ impl SqliteUserStateStore {
             for (k, v) in &prefs {
                 report.prefs_imported += tx.execute(
                     "INSERT INTO settings (key, value) VALUES (?1, ?2) \
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                     ON CONFLICT(key) DO NOTHING;",
                     &[SqlValue::Text(k.clone()), SqlValue::Text(v.clone())],
                 )?;
             }
