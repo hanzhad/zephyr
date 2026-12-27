@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use catalog_sqlite::SqliteCatalogStore;
-use contracts::common::{DeviceId, KeyCode, RectU32};
+use contracts::common::{DeviceId, KeyCode, PlaybackGen, RectU32};
 use contracts::data::DataError;
 use contracts::display::{ColorRgba, DrawOp, UiFrame, ViewportSpec};
 use contracts::kernel::{AudioControlCmd, ClientCommand};
@@ -49,6 +49,7 @@ const HEADLESS_WIDTH: u32 = 320;
 const HEADLESS_HEIGHT: u32 = 180;
 const MAX_FOCUS_INDEX: usize = 3;
 const INITIAL_VOLUME: u8 = 65;
+const DEFAULT_LIVE_URL: &str = "zephyr://live";
 
 const LIVE_BG: ColorRgba = ColorRgba { r: 10, g: 14, b: 22, a: 255 };
 const LIVE_ACCENT: ColorRgba = ColorRgba { r: 86, g: 156, b: 255, a: 255 };
@@ -89,16 +90,21 @@ pub struct SmokeReport {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaAction { None, Load(PlaybackGen), SetPaused(bool), Stop, SetVolume(u8, bool), SetMuted(bool) }
+
 struct LiveState {
     screen: TvScreen,
     focus_index: usize,
     volume: u8,
     muted: bool,
     playback: &'static str,
+    playback_gen: u64,
     frame_id: u64,
     presented_frames: u64,
     fb_scanout: Option<LinuxFbScanout>,
-    _media: Arc<dyn LiveMediaPort>,
+    media: Arc<dyn LiveMediaPort>,
+    on_present: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
     display: SimDisplayOutput,
     screens: TvScreenHost,
 }
@@ -120,10 +126,12 @@ impl LiveState {
             volume: INITIAL_VOLUME,
             muted: false,
             playback: "stopped",
+            playback_gen: 0,
             frame_id: 1,
             presented_frames: 0,
             fb_scanout,
-            _media: media,
+            media,
+            on_present: None,
             display: SimDisplayOutput::with_dimensions(width, height),
             screens: TvScreenHost::new(viewport),
         }
@@ -150,78 +158,103 @@ impl LiveState {
         }
         self.frame_id = self.frame_id.saturating_add(1);
         self.presented_frames = self.presented_frames.saturating_add(1);
+        if let Some(ref cb) = self.on_present {
+            cb(screen_slug(self.screen), self.presented_frames);
+        }
         Ok(())
     }
 
-    fn apply_key(&mut self, key: &str) -> bool {
-        match key {
-            "Up" | "Left" => self.focus_index = self.focus_index.saturating_sub(1),
-            "Down" | "Right" => self.focus_index = (self.focus_index + 1).min(MAX_FOCUS_INDEX),
+    fn snapshot(&self) -> (TvScreen, &'static str, u8, bool) { (self.screen, self.playback, self.volume, self.muted) }
+
+    fn start_playback(&mut self) -> MediaAction {
+        match self.playback {
+            "stopped" => {
+                self.playback_gen = self.playback_gen.saturating_add(1);
+                self.playback = "playing";
+                MediaAction::Load(PlaybackGen(self.playback_gen))
+            }
+            "paused" => { self.playback = "playing"; MediaAction::SetPaused(false) }
+            _ => MediaAction::None,
+        }
+    }
+
+    fn toggle_play_pause(&mut self) -> MediaAction {
+        if self.playback == "playing" { self.playback = "paused"; MediaAction::SetPaused(true) } else { self.start_playback() }
+    }
+
+    fn exit_to_home(&mut self) -> MediaAction {
+        let was_active = self.playback != "stopped";
+        self.screen = TvScreen::Home;
+        self.playback = "stopped";
+        if was_active { MediaAction::Stop } else { MediaAction::None }
+    }
+
+    fn apply_set_volume(&mut self, level: u8) -> MediaAction {
+        let unmute = self.muted;
+        self.volume = level;
+        self.muted = false;
+        MediaAction::SetVolume(level, unmute)
+    }
+
+    fn dispatch_media(&self, action: MediaAction) -> Result<(), String> {
+        match action {
+            MediaAction::None => Ok(()),
+            MediaAction::Load(gen) => self.media.load_url(DEFAULT_LIVE_URL, gen),
+            MediaAction::SetPaused(paused) => self.media.set_paused(paused),
+            MediaAction::Stop => self.media.stop_nonblocking(),
+            MediaAction::SetVolume(v, unmute) => {
+                self.media.set_volume(v)?;
+                if unmute { self.media.set_muted(false)?; }
+                Ok(())
+            }
+            MediaAction::SetMuted(muted) => self.media.set_muted(muted),
+        }
+    }
+
+    fn present_and_dispatch(&mut self, snap: (TvScreen, &'static str, u8, bool), action: MediaAction) -> Result<(), String> {
+        let render_res = self.render_and_present();
+        if let Err(media_err) = self.dispatch_media(action) {
+            if !matches!(action, MediaAction::Stop) {
+                (self.screen, self.playback, self.volume, self.muted) = snap;
+                let _ = self.render_and_present();
+            }
+            return Err(media_err);
+        }
+        render_res
+    }
+
+    fn apply_key(&mut self, key: &str) -> Option<MediaAction> {
+        Some(match key {
+            "Up" | "Left" => { self.focus_index = self.focus_index.saturating_sub(1); MediaAction::None }
+            "Down" | "Right" => { self.focus_index = (self.focus_index + 1).min(MAX_FOCUS_INDEX); MediaAction::None }
             "Select" => match self.screen {
                 TvScreen::Home => {
-                    self.screen = match self.focus_index {
-                        0 => TvScreen::Catalog,
-                        1 => TvScreen::Search,
-                        2 => TvScreen::Settings,
-                        _ => TvScreen::Player,
-                    };
+                    self.screen = match self.focus_index { 0 => TvScreen::Catalog, 1 => TvScreen::Search, 2 => TvScreen::Settings, _ => TvScreen::Player };
                     self.focus_index = 0;
+                    MediaAction::None
                 }
-                TvScreen::Catalog
-                | TvScreen::Search
-                | TvScreen::Channels
-                | TvScreen::Movies
-                | TvScreen::Detail => {
+                TvScreen::Catalog | TvScreen::Search | TvScreen::Channels | TvScreen::Movies | TvScreen::Detail => {
                     self.screen = TvScreen::Player;
-                    self.playback = "playing";
+                    self.start_playback()
                 }
-                TvScreen::Settings => {}
-                TvScreen::Player | TvScreen::PlayerOsd => {
-                    self.playback = if self.playback == "playing" {
-                        "paused"
-                    } else {
-                        "playing"
-                    };
-                }
+                TvScreen::Settings => MediaAction::None,
+                TvScreen::Player | TvScreen::PlayerOsd => self.toggle_play_pause(),
             },
             "Back" => {
-                if self.screen != TvScreen::Home {
-                    self.screen = TvScreen::Home;
-                }
+                let in_player = matches!(self.screen, TvScreen::Player | TvScreen::PlayerOsd);
                 self.focus_index = 0;
+                if in_player { self.exit_to_home() } else { self.screen = TvScreen::Home; MediaAction::None }
             }
-            "Home" | "home" => {
-                self.screen = TvScreen::Home;
-                self.focus_index = 0;
-            }
-            "Play" => {
-                self.playback = "playing";
-                self.screen = TvScreen::Player;
-            }
-            "Pause" => self.playback = "paused",
-            "PlayPause" => {
-                if self.playback == "playing" {
-                    self.playback = "paused";
-                } else {
-                    self.playback = "playing";
-                    self.screen = TvScreen::Player;
-                }
-            }
-            "Stop" => {
-                self.playback = "stopped";
-                if self.screen == TvScreen::Player {
-                    self.screen = TvScreen::Home;
-                }
-            }
-            "VolUp" | "VolumeUp" => {
-                self.volume = self.volume.saturating_add(5).min(100);
-                self.muted = false;
-            }
-            "VolDown" | "VolumeDown" => self.volume = self.volume.saturating_sub(5),
-            "Mute" => self.muted = !self.muted,
-            _ => return false,
-        }
-        true
+            "Home" | "home" => { self.focus_index = 0; self.exit_to_home() }
+            "Play" => { self.screen = TvScreen::Player; self.start_playback() }
+            "Pause" => if self.playback == "playing" { self.playback = "paused"; MediaAction::SetPaused(true) } else { MediaAction::None },
+            "PlayPause" => { if self.playback == "stopped" { self.screen = TvScreen::Player; } self.toggle_play_pause() }
+            "Stop" => self.exit_to_home(),
+            "VolUp" | "VolumeUp" => self.apply_set_volume(self.volume.saturating_add(5).min(100)),
+            "VolDown" | "VolumeDown" => { self.volume = self.volume.saturating_sub(5); MediaAction::SetVolume(self.volume, false) }
+            "Mute" => { self.muted = !self.muted; MediaAction::SetMuted(self.muted) }
+            _ => return None,
+        })
     }
 
     fn state_json(&self, last_key: &str) -> String {
@@ -291,6 +324,7 @@ impl LiveRuntime {
                 target: "live",
                 reason,
             })?;
+        initial_state.on_present = on_present;
 
         let state = Arc::new(Mutex::new(initial_state));
         let handler_state = Arc::clone(&state);
@@ -300,19 +334,17 @@ impl LiveRuntime {
                 Err(msg) => return vec![error_json(msg)],
             };
             let mut guard = handler_state.lock().unwrap_or_else(|e| e.into_inner());
-            let last_key = match cmd {
+            let snap = guard.snapshot();
+            let (last_key, action) = match cmd {
                 WsCommand::Key(key) => {
-                    if !guard.apply_key(key) {
+                    let Some(action) = guard.apply_key(key) else {
                         return vec![r#"{"type":"error","message":"unknown key command"}"#.to_owned()];
-                    }
-                    key
+                    };
+                    (key, action)
                 }
-                WsCommand::SetVolume(level) => {
-                    guard.volume = level;
-                    "SetVolume"
-                }
+                WsCommand::SetVolume(level) => ("SetVolume", guard.apply_set_volume(level)),
             };
-            if let Err(err) = guard.render_and_present() {
+            if let Err(err) = guard.present_and_dispatch(snap, action) {
                 return vec![error_json(&err)];
             }
             vec![guard.state_json(last_key)]
@@ -353,7 +385,7 @@ impl LiveRuntime {
         })?;
 
         let hw_stop = Arc::new(AtomicBool::new(false));
-        let hw_thread = spawn_hw_input_thread(Arc::clone(&hw_stop), Arc::clone(&state), cec, evdev, on_present);
+        let hw_thread = spawn_hw_input_thread(Arc::clone(&hw_stop), Arc::clone(&state), cec, evdev);
         Ok(Self {
             server,
             state,
@@ -396,7 +428,6 @@ fn spawn_hw_input_thread(
     state: Arc<Mutex<LiveState>>,
     cec: Arc<dyn CecInputPort>,
     evdev: Arc<dyn EvdevInputPort>,
-    on_present: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("zephyr-hw-input".to_owned())
@@ -407,7 +438,7 @@ fn spawn_hw_input_thread(
                 if cec_enabled {
                     match cec.poll_key() {
                         Ok(Some(key)) => {
-                            dispatch_hw_key(&state, key, on_present.as_deref());
+                            dispatch_hw_key(&state, key);
                             active = true;
                         }
                         Ok(None) => {}
@@ -416,7 +447,7 @@ fn spawn_hw_input_thread(
                     }
                 }
                 if let Some(key) = evdev.next_key() {
-                    dispatch_hw_key(&state, key, on_present.as_deref());
+                    dispatch_hw_key(&state, key);
                     active = true;
                 }
                 if !active {
@@ -427,20 +458,12 @@ fn spawn_hw_input_thread(
         .expect("spawn zephyr-hw-input thread")
 }
 
-fn dispatch_hw_key(
-    state: &Mutex<LiveState>,
-    key: KeyCode,
-    on_present: Option<&(dyn Fn(&str, u64) + Send + Sync)>,
-) {
-    let presented = {
-        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.apply_key(key_code_name(key)) || guard.render_and_present().is_err() {
-            return;
-        }
-        (screen_slug(guard.screen), guard.presented_frames)
-    };
-    if let Some(cb) = on_present {
-        cb(presented.0, presented.1);
+fn dispatch_hw_key(state: &Mutex<LiveState>, key: KeyCode) {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let snap = guard.snapshot();
+    let Some(action) = guard.apply_key(key_code_name(key)) else { return; };
+    if let Err(err) = guard.present_and_dispatch(snap, action) {
+        eprintln!("zephyr hw input error ({key:?}): {err}");
     }
 }
 
