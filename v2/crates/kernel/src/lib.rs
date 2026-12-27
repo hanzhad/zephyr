@@ -5,6 +5,8 @@
 //! via constructor injection. Contains zero concrete HAL, SQLite, or HTTP
 //! dependencies.
 
+pub mod effect_executor;
+
 use contracts::kernel::ClientCommand;
 use kernel_catalog::CatalogBackend;
 use kernel_device::DevicePorts;

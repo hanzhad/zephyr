@@ -9,6 +9,7 @@ contracts = { path = "../contracts" }
 kernel-catalog = { path = "../kernel-catalog" }
 kernel-device = { path = "../kernel-device" }
 kernel-eventbus = { path = "../kernel-eventbus" }
+kernel-playback = { path = "../kernel-playback" }
 kernel-ports = { path = "../kernel-ports" }
 kernel-router = { path = "../kernel-router" }
 kernel-transport-inproc = { path = "../kernel-transport-inproc" }
@@ -26,7 +27,6 @@ display = { path = "../display" }
 hal-cec = { path = "../hal-cec" }
 hal-input = { path = "../hal-input" }
 hal-wifi = { path = "../hal-wifi" }
-kernel-playback = { path = "../kernel-playback" }
 os-runtime = { path = "../os-runtime" }
 player-mpv = { path = "../player-mpv" }
 search = { path = "../search" }
