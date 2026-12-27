@@ -19,7 +19,8 @@ use hal_drm_egl::{DrmDisplayBackend, LinuxDrmBackend, LinuxFbScanout};
 use hal_input::LinuxEvdevInput;
 use hal_wifi::{LinuxWifiStatus, WifiStatusPort};
 use kernel_transport_ws::{
-    decode_command_frame, CatalogHttpPort, FrameError, HttpResponse, WsServer, WsServerConfig,
+    decode_command_frame, extract_raw_query_param, CatalogHttpPort, FrameError, HttpResponse,
+    WsServer, WsServerConfig,
 };
 #[cfg(target_os = "linux")]
 use player_mpv::LinuxMpvDriver;
@@ -356,13 +357,9 @@ struct LiveCatalogHttpPort {
     store: Arc<SqliteCatalogStore>,
 }
 
-impl CatalogHttpPort for LiveCatalogHttpPort {
-    fn handle_catalog_get(&self, path: &str, query: &str) -> HttpResponse {
-        if path != "/api/v1/catalog/search" {
-            return HttpResponse::new(404, "application/json", br#"{"error":"not found"}"#.to_vec());
-        }
-        let q = extract_search_query(query);
-        match self.store.search(&q, DEFAULT_SEARCH_LIMIT) {
+impl LiveCatalogHttpPort {
+    fn search_response(&self, q: &str) -> HttpResponse {
+        match self.store.search(q, DEFAULT_SEARCH_LIMIT) {
             Ok(hits) => {
                 let mut json = String::from("[");
                 for (i, hit) in hits.iter().enumerate() {
@@ -386,6 +383,27 @@ impl CatalogHttpPort for LiveCatalogHttpPort {
                 "application/json",
                 error_json(&format!("{err:?}")).into_bytes(),
             ),
+        }
+    }
+}
+
+impl CatalogHttpPort for LiveCatalogHttpPort {
+    fn handle_catalog_get(&self, path: &str, query: &str) -> HttpResponse {
+        if path != "/api/v1/catalog/search" {
+            return HttpResponse::new(404, "application/json", br#"{"error":"not found"}"#.to_vec());
+        }
+        let q = extract_search_query(query);
+        self.search_response(&q)
+    }
+
+    fn handle_catalog_get_raw(&self, path: &str, raw_query: &str) -> HttpResponse {
+        if path != "/api/v1/catalog/search" {
+            return HttpResponse::new(404, "application/json", br#"{"error":"not found"}"#.to_vec());
+        }
+        match extract_raw_query_param(raw_query, "q") {
+            Ok(Some(q)) => self.search_response(&q),
+            Ok(None) => self.search_response(""),
+            Err(()) => HttpResponse::new(400, "text/plain", Vec::new()),
         }
     }
 }

@@ -51,6 +51,19 @@ impl HttpResponse {
 pub trait CatalogHttpPort: Send + Sync {
     /// Handles a catalog GET request with percent-decoded UTF-8 `query` (without leading `?`).
     fn handle_catalog_get(&self, path: &str, query: &str) -> HttpResponse;
+
+    /// Handles a catalog GET request with the raw (still percent-encoded) query string.
+    ///
+    /// Implementations that need to split on unencoded `&` before percent-decoding parameter
+    /// values (for example `q=AT%26T&limit=5`) can override this method. The default
+    /// implementation percent-decodes the entire query string and delegates to
+    /// [`Self::handle_catalog_get`], preserving existing behavior.
+    fn handle_catalog_get_raw(&self, path: &str, raw_query: &str) -> HttpResponse {
+        match percent_decode(raw_query) {
+            Ok(query) => self.handle_catalog_get(path, &query),
+            Err(()) => HttpResponse::new(400, "text/plain", Vec::new()),
+        }
+    }
 }
 
 /// Port serving cached binary assets for `GET /api/v1/assets/{id}`.
@@ -273,10 +286,7 @@ fn handle_connection(
 
     if path.starts_with("/api/v1/catalog/") {
         if let Some(ref catalog) = state.catalog {
-            let Ok(query) = percent_decode(raw_query) else {
-                return write_simple_response(&mut stream, "400 Bad Request", "");
-            };
-            let resp = catalog.handle_catalog_get(path, &query);
+            let resp = catalog.handle_catalog_get_raw(path, raw_query);
             return write_response_bytes(&mut stream, resp.status, &resp.content_type, &resp.body);
         }
         return write_simple_response(&mut stream, "404 Not Found", "");
@@ -358,6 +368,24 @@ fn http_status_reason(status: u16) -> &'static str {
         503 => "Service Unavailable",
         _ => "Status",
     }
+}
+
+/// Extracts the percent-decoded value of `name` from a raw (still percent-encoded) query string.
+///
+/// Splits `raw_query` on unencoded `&` before percent-decoding each key/value segment so `%26`
+/// stays intact inside the parameter value and extra or reordered parameters are ignored.
+/// Returns `Err(())` if any segment contains invalid percent-encoding or non-UTF-8 bytes.
+pub fn extract_raw_query_param(raw_query: &str, name: &str) -> Result<Option<String>, ()> {
+    let mut found = None;
+    for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
+        let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(raw_key)?;
+        let val = percent_decode(raw_val)?;
+        if key == name && found.is_none() {
+            found = Some(val);
+        }
+    }
+    Ok(found)
 }
 
 fn percent_decode(input: &str) -> Result<String, ()> {

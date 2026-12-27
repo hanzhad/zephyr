@@ -147,6 +147,10 @@ con.execute(
     "INSERT INTO titles (title_key, kind, title, duration, genres_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
     ("vod-cpp", "movie", "C++ Primer", 2400, '["Education"]', 1700000030),
 )
+con.execute(
+    "INSERT INTO titles (title_key, kind, title, duration, genres_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ("vod-dune", "movie", "Dune", 9000, '["Sci-Fi"]', 1700000040),
+)
 con.commit()
 con.close()
 "#;
@@ -246,6 +250,30 @@ fn catalog_search_preserves_percent_encoded_ampersand_plus_and_space() {
     assert!(
         body_space.contains("AT&T News"),
         "expected AT&T News for q=AT%26T%20News, got: {body_space}"
+    );
+
+    let (status_prefix, _, body_prefix_bytes) =
+        http_get(addr, "/api/v1/catalog/search?lang=uk&q=Dune");
+    let body_prefix = String::from_utf8(body_prefix_bytes).expect("utf-8 prefix response");
+    assert!(
+        status_prefix.starts_with("HTTP/1.1 200"),
+        "expected 200 OK for lang=uk&q=Dune, got {status_prefix:?}"
+    );
+    assert!(
+        body_prefix.contains("Dune"),
+        "expected Dune for lang=uk&q=Dune, got: {body_prefix}"
+    );
+
+    let (status_suffix, _, body_suffix_bytes) =
+        http_get(addr, "/api/v1/catalog/search?q=Dune&limit=5");
+    let body_suffix = String::from_utf8(body_suffix_bytes).expect("utf-8 suffix response");
+    assert!(
+        status_suffix.starts_with("HTTP/1.1 200"),
+        "expected 200 OK for q=Dune&limit=5, got {status_suffix:?}"
+    );
+    assert!(
+        body_suffix.contains("Dune"),
+        "expected Dune for q=Dune&limit=5, got: {body_suffix}"
     );
 
     runtime.shutdown();
