@@ -8,6 +8,7 @@ license.workspace = true
 audio = { path = "../audio" }
 bytes.workspace = true
 catalog = { path = "../catalog" }
+catalog-sqlite = { path = "../catalog-sqlite" }
 compositor = { path = "../compositor" }
 contracts = { path = "../contracts" }
 data-bundle = { path = "../data-bundle" }
@@ -37,4 +38,5 @@ provider-youtube = { path = "../provider-youtube" }
 search = { path = "../search" }
 ui-screen-tv = { path = "../ui-screen-tv" }
 userstate = { path = "../userstate" }
+userstate-sqlite = { path = "../userstate-sqlite" }
 vault = { path = "../vault" }

@@ -34,6 +34,7 @@ dependencies = [
  "audio",
  "bytes",
  "catalog",
+ "catalog-sqlite",
  "compositor",
  "contracts",
  "data-bundle",
@@ -44,6 +45,7 @@ dependencies = [
  "hal-drm-egl",
  "hal-input",
  "hal-wifi",
+ "http-port",
  "kernel",
  "kernel-catalog",
  "kernel-device",
@@ -57,9 +59,12 @@ dependencies = [
  "player-mpv",
  "provider-mock",
  "provider-registry",
+ "provider-sweettv",
+ "provider-youtube",
  "search",
  "ui-screen-tv",
  "userstate",
+ "userstate-sqlite",
  "vault",
 ]
 
