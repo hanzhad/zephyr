@@ -1,10 +1,12 @@
-﻿//! Constructor-injected OS runtime facade over port traits only.
+//! Constructor-injected OS runtime facade over port traits only.
 //!
 //! Concrete hardware backends (`audio-hdmi`, `audio-jack`, `display-hdmi`,
 //! `display-sim`, etc.) must be wired by the composition root, never depended
 //! on by this crate.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::sync::{Mutex, MutexGuard};
 
 use audio::AudioRouter;
 use compositor::{Compositor, CompositorMode};
@@ -15,7 +17,27 @@ use display::DisplayOutput;
 use hal_cec::CecInputPort;
 use hal_input::EvdevInputPort;
 use hal_wifi::{NetworkStatus, WifiStatusPort};
-use player_mpv::{MpvDriver, MpvError, MpvPlayer};
+use kernel_ports::{OsCommandPort, PlaySpec, PortError};
+use player_mpv::{DrmScheme, MpvDriver, MpvError, MpvPlayer, PlaybackState, StreamSpec};
+
+/// Maximum number of pending commands accepted by [`OsRuntime`]'s command queue.
+pub const MAX_QUEUED_COMMANDS: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QueuedCommand {
+    Play(PlaySpec),
+    Stop { expected_gen: u64 },
+    Pause { expected_gen: u64 },
+    Resume { expected_gen: u64 },
+    Seek { expected_gen: u64, position_sec: u64 },
+}
+
+#[derive(Debug, Default)]
+struct CommandQueueState {
+    commands: VecDeque<QueuedCommand>,
+    active_gen: Option<u64>,
+    max_seen_gen: Option<u64>,
+}
 
 /// Errors produced by coordinated [`OsRuntime`] operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +130,7 @@ where
     cec: C,
     input: I,
     wifi: W,
+    cmd_queue: Mutex<CommandQueueState>,
 }
 
 impl<D, P, C, I, W> OsRuntime<D, P, C, I, W>
@@ -134,7 +157,106 @@ where
             cec,
             input,
             wifi,
+            cmd_queue: Mutex::new(CommandQueueState::default()),
         }
+    }
+
+    fn lock_queue(&self) -> MutexGuard<'_, CommandQueueState> {
+        self.cmd_queue.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn enqueue_command(&self, cmd: QueuedCommand) -> Result<(), PortError> {
+        let mut state = self.lock_queue();
+        if state.commands.len() >= MAX_QUEUED_COMMANDS {
+            return Err(PortError::Full);
+        }
+        state.commands.push_back(cmd);
+        Ok(())
+    }
+
+    /// Returns the active playback generation fenced by the command queue.
+    pub fn active_gen(&self) -> Option<u64> {
+        self.lock_queue().active_gen
+    }
+
+    /// Drains all queued playback commands in causal FIFO order, validating
+    /// each control command against the player's current generation.
+    pub fn drain_commands(&mut self) -> Result<usize, OsRuntimeError> {
+        let commands = {
+            let mut state = self.lock_queue();
+            std::mem::take(&mut state.commands)
+        };
+
+        let mut applied = 0usize;
+        for cmd in commands {
+            match cmd {
+                QueuedCommand::Play(spec) => {
+                    let stream = StreamSpec::new(spec.url, DrmScheme::None);
+                    self.player.load_stream(&stream, spec.gen)?;
+                    if let Some(sec) = spec.start_position_sec {
+                        if sec > 0 {
+                            self.player.driver_mut().seek_ms(sec.saturating_mul(1000))?;
+                        }
+                    }
+                    applied += 1;
+                }
+                QueuedCommand::Pause { expected_gen } => match self.player.state() {
+                    PlaybackState::Loading { generation } if generation == expected_gen => {
+                        self.player.driver_mut().set_paused(true)?;
+                        applied += 1;
+                    }
+                    PlaybackState::Playing { generation } if generation == expected_gen => {
+                        self.player.pause()?;
+                        applied += 1;
+                    }
+                    _ => {}
+                },
+                QueuedCommand::Resume { expected_gen } => match self.player.state() {
+                    PlaybackState::Loading { generation } if generation == expected_gen => {
+                        self.player.driver_mut().set_paused(false)?;
+                        applied += 1;
+                    }
+                    PlaybackState::Paused { generation } if generation == expected_gen => {
+                        self.player.resume()?;
+                        applied += 1;
+                    }
+                    _ => {}
+                },
+                QueuedCommand::Seek {
+                    expected_gen,
+                    position_sec,
+                } => {
+                    let pos_ms = position_sec.saturating_mul(1000);
+                    match self.player.state() {
+                        PlaybackState::Loading { generation } if generation == expected_gen => {
+                            self.player.driver_mut().seek_ms(pos_ms)?;
+                            applied += 1;
+                        }
+                        PlaybackState::Playing { generation }
+                        | PlaybackState::Paused { generation }
+                            if generation == expected_gen =>
+                        {
+                            self.player.seek_ms(pos_ms)?;
+                            applied += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                QueuedCommand::Stop { expected_gen } => {
+                    let current_gen = match self.player.state() {
+                        PlaybackState::Loading { generation }
+                        | PlaybackState::Playing { generation }
+                        | PlaybackState::Paused { generation } => Some(generation),
+                        PlaybackState::Idle => None,
+                    };
+                    if current_gen == Some(expected_gen) {
+                        self.stop_playback(true)?;
+                        applied += 1;
+                    }
+                }
+            }
+        }
+        Ok(applied)
     }
 
     /// Returns a shared reference to the display compositor.
@@ -249,5 +371,59 @@ where
     /// Returns the current network status snapshot from the Wi-Fi port.
     pub fn network_status(&self) -> NetworkStatus {
         self.wifi.status()
+    }
+}
+
+impl<D, P, C, I, W> OsCommandPort for OsRuntime<D, P, C, I, W>
+where
+    D: DisplayOutput,
+    P: MpvDriver + Send + Sync,
+    C: CecInputPort,
+    I: EvdevInputPort,
+    W: WifiStatusPort,
+{
+    fn play(&self, spec: PlaySpec) -> Result<(), PortError> {
+        if !spec.headers.is_empty() {
+            return Err(PortError::Rejected {
+                reason: "custom HTTP headers are not supported by OsRuntime".to_string(),
+            });
+        }
+        let mut state = self.lock_queue();
+        if state.commands.len() >= MAX_QUEUED_COMMANDS {
+            return Err(PortError::Full);
+        }
+        if let Some(max_seen) = state.max_seen_gen {
+            if spec.gen <= max_seen {
+                return Err(PortError::Rejected {
+                    reason: format!(
+                        "stale playback generation {} (max seen {})",
+                        spec.gen, max_seen
+                    ),
+                });
+            }
+        }
+        state.max_seen_gen = Some(spec.gen);
+        state.active_gen = Some(spec.gen);
+        state.commands.push_back(QueuedCommand::Play(spec));
+        Ok(())
+    }
+
+    fn stop(&self, expected_gen: u64) -> Result<(), PortError> {
+        self.enqueue_command(QueuedCommand::Stop { expected_gen })
+    }
+
+    fn pause(&self, expected_gen: u64) -> Result<(), PortError> {
+        self.enqueue_command(QueuedCommand::Pause { expected_gen })
+    }
+
+    fn resume(&self, expected_gen: u64) -> Result<(), PortError> {
+        self.enqueue_command(QueuedCommand::Resume { expected_gen })
+    }
+
+    fn seek(&self, expected_gen: u64, position_sec: u64) -> Result<(), PortError> {
+        self.enqueue_command(QueuedCommand::Seek {
+            expected_gen,
+            position_sec,
+        })
     }
 }
