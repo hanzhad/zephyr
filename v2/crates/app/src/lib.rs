@@ -5,6 +5,8 @@
 //! dispatch.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use audio::{AudioOutput, AudioRouter};
@@ -15,13 +17,15 @@ use contracts::common::{AssetId, AssetVariant, DeviceId, RectU32};
 use contracts::data::{AssetLookupPort, DataError};
 use contracts::display::{SurfaceError, ViewportSpec};
 use contracts::os::{AudioError, AudioOutputKind, AudioRoute};
-use contracts::provider::{EpgEntry, ProviderId};
+use contracts::provider::{EpgEntry, ProviderError, ProviderId, ResolvedStream};
 use data_bundle::DataBundle;
 use display::{CompositorMode, DisplayOutput, VideoInteropToken};
 use display_sim::SimDisplayOutput;
 use hal_cec::FakeCecInput;
 use hal_input::FakeEvdevInput;
 use hal_wifi::{FakeWifiStatus, NetworkStatus};
+use http_port::{HostPolicy, HostScopedHttp, HttpError, HttpRequest, HttpResponse, HttpTransport};
+use kernel::effect_executor::{EffectExecutor, StreamResolver};
 use kernel::{Kernel, KernelBuilder};
 use kernel_catalog::{CatalogBackend, CatalogSection, CatalogService, SearchResult};
 use kernel_device::{
@@ -30,18 +34,20 @@ use kernel_device::{
 use kernel_eventbus::EventBus;
 use kernel_playback::PlaybackService;
 use kernel_ports::fake::FakeClock;
+use kernel_ports::{OsCommandPort, PlaySpec, PortError};
 use kernel_router::KernelRouter;
 use kernel_transport_inproc::InProcTransport;
 use os_runtime::OsRuntime;
 use player_mpv::{FakeMpvDriver, MpvPlayer};
 use provider_mock::MockProvider;
 use provider_registry::ProviderRegistry;
+use provider_sweettv::SweetTvProvider;
+use provider_youtube::YouTubeProvider;
 use ui_screen_tv::TvScreenHost;
 use userstate::MemUserState;
 use vault::MemVault;
 
 mod live;
-mod remote_html;
 
 pub use live::{
     run_audio_smoke_candidates, run_smoke, start_live_server, AppError, LiveRuntime, SmokeReport,
@@ -291,10 +297,65 @@ impl CatalogBackend for SimCatalogBackend {
 pub type SimKernel =
     Kernel<SimDevicePorts, SimCatalogBackend, FakeClock, SimOsRuntime, Arc<SimDataBundle>>;
 
-/// Composed offline simulator application owning the kernel, UI screen host,
-/// and shared headless RGBA8 display output.
+/// Offline HTTP transport returning a transport error for live requests in `--sim`.
+#[derive(Debug, Default)]
+pub struct OfflineHttpTransport;
+
+impl HttpTransport for OfflineHttpTransport {
+    fn send(&self, _request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        Err(HttpError::Transport {
+            message: "offline simulator has no HTTP transport".to_owned(),
+        })
+    }
+}
+
+/// No-op [`OsCommandPort`] used by [`EffectExecutor`] in offline simulator mode.
+#[derive(Debug, Default)]
+pub struct SimOsCommandPort;
+
+impl OsCommandPort for SimOsCommandPort {
+    fn play(&self, _spec: PlaySpec) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    fn stop(&self, _expected_gen: u64) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    fn pause(&self, _expected_gen: u64) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    fn resume(&self, _expected_gen: u64) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    fn seek(&self, _expected_gen: u64, _position_sec: u64) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+
+/// Offline [`StreamResolver`] returning `NotFound` for unresolved media IDs.
+#[derive(Debug, Default)]
+pub struct SimStreamResolver;
+
+impl StreamResolver for SimStreamResolver {
+    fn resolve(
+        &self,
+        media_id: &str,
+        _cancel: &AtomicBool,
+    ) -> Result<ResolvedStream, ProviderError> {
+        Err(ProviderError::NotFound {
+            resource: media_id.to_owned(),
+        })
+    }
+}
+
+/// Composed offline simulator application owning the kernel, playback effect
+/// executor, UI screen host, and shared headless RGBA8 display output.
 pub struct SimApp {
     kernel: SimKernel,
+    effects: EffectExecutor<SimOsCommandPort, SimStreamResolver>,
     screens: TvScreenHost,
     display: Arc<SimDisplayOutput>,
 }
@@ -308,6 +369,16 @@ impl SimApp {
     /// Returns a mutable reference to the assembled [`SimKernel`].
     pub fn kernel_mut(&mut self) -> &mut SimKernel {
         &mut self.kernel
+    }
+
+    /// Returns a shared reference to the playback [`EffectExecutor`].
+    pub fn effects(&self) -> &EffectExecutor<SimOsCommandPort, SimStreamResolver> {
+        &self.effects
+    }
+
+    /// Returns a mutable reference to the playback [`EffectExecutor`].
+    pub fn effects_mut(&mut self) -> &mut EffectExecutor<SimOsCommandPort, SimStreamResolver> {
+        &mut self.effects
     }
 
     /// Returns a reference to the [`TvScreenHost`].
@@ -345,11 +416,20 @@ pub fn build_sim_app() -> SimApp {
         MemUserState::new(),
         MemVault::new(),
         EmptyAssetLookup,
-        ["mock".to_owned()],
+        ["mock".to_owned(), "sweettv".to_owned(), "youtube".to_owned()],
     ));
 
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(MockProvider::default_fixture()));
+    let sweettv_http = HostScopedHttp::new(
+        OfflineHttpTransport,
+        HostPolicy::from_allowed_hosts(["api.sweet.tv", "*.sweet.tv"]),
+    );
+    providers.register(Arc::new(SweetTvProvider::new(
+        sweettv_http,
+        "https://api.sweet.tv",
+    )));
+    providers.register(Arc::new(YouTubeProvider::new(OfflineHttpTransport)));
 
     let initial_route = AudioRouteInfo {
         kind: AudioRouteKind::Hdmi,
@@ -370,8 +450,16 @@ pub fn build_sim_app() -> SimApp {
         .with_transport(InProcTransport::new())
         .build();
 
+    let (router_tx, _router_rx) = mpsc::channel();
+    let effects = EffectExecutor::new(
+        Arc::new(SimOsCommandPort),
+        Arc::new(SimStreamResolver),
+        router_tx,
+    );
+
     SimApp {
         kernel,
+        effects,
         screens,
         display,
     }

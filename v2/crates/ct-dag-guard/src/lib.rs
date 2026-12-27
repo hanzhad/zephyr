@@ -67,6 +67,7 @@ const PURE_CORE_CRATES: &[&str] = &[
 const PURE_CORE_IO_PATTERNS: &[&str] = &["std::fs", "std::net", "tokio::net", "tokio::fs"];
 
 const TV_BLUR_BANNED_PACKAGES: &[&str] = &[
+    "app",
     "ui-scene-ir",
     "ui-react-host",
     "ui-kit-tv",
