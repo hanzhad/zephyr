@@ -7,20 +7,20 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use contracts::common::{DeviceId, RectU32};
+use contracts::common::{DeviceId, KeyCode, RectU32};
 use contracts::display::{ColorRgba, DrawOp, UiFrame, ViewportSpec};
+use contracts::kernel::{AudioControlCmd, ClientCommand};
 use display_sim::SimDisplayOutput;
 use hal_alsa::{generate_sine_440hz_pcm, AlsaPcmPort, LinuxAlsaBackend};
 use hal_cec::LinuxCecInput;
 use hal_drm_egl::{DrmDisplayBackend, LinuxDrmBackend, LinuxFbScanout};
 use hal_input::LinuxEvdevInput;
 use hal_wifi::{LinuxWifiStatus, WifiStatusPort};
-use kernel_transport_ws::WsServer;
+use kernel_transport_ws::{decode_command_frame, FrameError, WsServer};
 #[cfg(target_os = "linux")]
 use player_mpv::LinuxMpvDriver;
 use ui_screen_tv::{TvScreen, TvScreenHost};
 
-use crate::remote_html::REMOTE_HTML;
 use crate::SmokeTarget;
 
 const DEFAULT_DRM_CARD: &str = "/dev/dri/card0";
@@ -151,12 +151,16 @@ impl LiveState {
                     };
                     self.focus_index = 0;
                 }
-                TvScreen::Catalog | TvScreen::Search => {
+                TvScreen::Catalog
+                | TvScreen::Search
+                | TvScreen::Channels
+                | TvScreen::Movies
+                | TvScreen::Detail => {
                     self.screen = TvScreen::Player;
                     self.playback = "playing";
                 }
                 TvScreen::Settings => {}
-                TvScreen::Player => {
+                TvScreen::Player | TvScreen::PlayerOsd => {
                     self.playback = if self.playback == "playing" {
                         "paused"
                     } else {
@@ -170,7 +174,7 @@ impl LiveState {
                 }
                 self.focus_index = 0;
             }
-            "Home" => {
+            "Home" | "home" => {
                 self.screen = TvScreen::Home;
                 self.focus_index = 0;
             }
@@ -179,17 +183,25 @@ impl LiveState {
                 self.screen = TvScreen::Player;
             }
             "Pause" => self.playback = "paused",
+            "PlayPause" => {
+                if self.playback == "playing" {
+                    self.playback = "paused";
+                } else {
+                    self.playback = "playing";
+                    self.screen = TvScreen::Player;
+                }
+            }
             "Stop" => {
                 self.playback = "stopped";
                 if self.screen == TvScreen::Player {
                     self.screen = TvScreen::Home;
                 }
             }
-            "VolUp" => {
+            "VolUp" | "VolumeUp" => {
                 self.volume = self.volume.saturating_add(5).min(100);
                 self.muted = false;
             }
-            "VolDown" => self.volume = self.volume.saturating_sub(5),
+            "VolDown" | "VolumeDown" => self.volume = self.volume.saturating_sub(5),
             "Mute" => self.muted = !self.muted,
             _ => return false,
         }
@@ -242,20 +254,31 @@ impl LiveRuntime {
         let state = Arc::new(Mutex::new(initial_state));
         let handler_state = Arc::clone(&state);
         let on_message: Arc<dyn Fn(&str) -> Vec<String> + Send + Sync> = Arc::new(move |raw| {
-            let Some(key) = extract_json_key(raw) else {
-                return vec![r#"{"type":"error","message":"missing key command"}"#.to_owned()];
+            let cmd = match extract_ws_command(raw) {
+                Ok(cmd) => cmd,
+                Err(msg) => return vec![error_json(msg)],
             };
             let mut guard = handler_state.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.apply_key(key) {
-                return vec![r#"{"type":"error","message":"unknown key command"}"#.to_owned()];
-            }
+            let last_key = match cmd {
+                WsCommand::Key(key) => {
+                    if !guard.apply_key(key) {
+                        return vec![r#"{"type":"error","message":"unknown key command"}"#.to_owned()];
+                    }
+                    key
+                }
+                WsCommand::SetVolume(level) => {
+                    guard.volume = level;
+                    "SetVolume"
+                }
+            };
             if let Err(err) = guard.render_and_present() {
                 return vec![error_json(&err)];
             }
-            vec![guard.state_json(key)]
+            vec![guard.state_json(last_key)]
         });
 
-        let server = WsServer::bind_with_handler(bind_addr, REMOTE_HTML.to_owned(), on_message)
+        let pwa_html = load_ui_remote_pwa_html()?;
+        let server = WsServer::bind_with_handler(bind_addr, pwa_html, on_message)
             .map_err(|err| AppError::Backend {
                 target: "live",
                 reason: format!("failed to bind websocket server on {bind_addr}: {err}"),
@@ -290,13 +313,49 @@ impl LiveRuntime {
     }
 }
 
+const EMBEDDED_UI_REMOTE_PWA_HTML: &str =
+    include_str!("../../../ui/packages/ui-remote-pwa/index.html");
+
+/// Resolves and reads the canonical `ui-remote-pwa` `index.html` asset.
+///
+/// Resolution order (independent of current working directory and build tree):
+/// 1. Explicit `ZEPHYR_REMOTE_PWA_DIR` environment variable -> `<dir>/index.html`.
+/// 2. Embedded canonical `v2/ui/packages/ui-remote-pwa/index.html` via `include_str!`.
+///
+/// Returns an [`AppError::Backend`] when `ZEPHYR_REMOTE_PWA_DIR` is explicitly set
+/// and the asset cannot be found or is empty.
+pub fn load_ui_remote_pwa_html() -> Result<String, AppError> {
+    if let Some(dir) = std::env::var_os("ZEPHYR_REMOTE_PWA_DIR").filter(|v| !v.is_empty()) {
+        let path = Path::new(&dir).join("index.html");
+        let html = fs::read_to_string(&path).map_err(|err| AppError::Backend {
+            target: "live",
+            reason: format!(
+                "failed to load ui-remote-pwa from ZEPHYR_REMOTE_PWA_DIR ({}): {err}",
+                path.display()
+            ),
+        })?;
+        if html.trim().is_empty() {
+            return Err(AppError::Backend {
+                target: "live",
+                reason: format!("ui-remote-pwa asset is empty: {}", path.display()),
+            });
+        }
+        return Ok(html);
+    }
+
+    Ok(EMBEDDED_UI_REMOTE_PWA_HTML.to_owned())
+}
+
 fn screen_slug(screen: TvScreen) -> &'static str {
     match screen {
         TvScreen::Home => "home",
+        TvScreen::Channels => "channels",
+        TvScreen::Movies => "movies",
+        TvScreen::Detail => "detail",
         TvScreen::Catalog => "catalog",
         TvScreen::Search => "search",
         TvScreen::Settings => "settings",
-        TvScreen::Player => "player",
+        TvScreen::Player | TvScreen::PlayerOsd => "player",
     }
 }
 
@@ -391,6 +450,56 @@ fn error_json(message: &str) -> String {
     format!(r#"{{"type":"error","message":"{}"}}"#, escape_json_string(message))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsCommand<'a> {
+    Key(&'a str),
+    SetVolume(u8),
+}
+
+fn key_code_name(key: KeyCode) -> &'static str {
+    match key {
+        KeyCode::Up => "Up",
+        KeyCode::Down => "Down",
+        KeyCode::Left => "Left",
+        KeyCode::Right => "Right",
+        KeyCode::Select => "Select",
+        KeyCode::Back => "Back",
+        KeyCode::Home => "Home",
+        KeyCode::PlayPause => "PlayPause",
+        KeyCode::VolumeUp => "VolumeUp",
+        KeyCode::VolumeDown => "VolumeDown",
+        KeyCode::Mute => "Mute",
+    }
+}
+
+/// Decodes a canonical v1 WebSocket command frame via [`decode_command_frame`],
+/// falling back to the legacy flat `{"key":"..."}` shim only for non-v1 JSON
+/// strings that omit `"protocol"`.
+fn extract_ws_command(raw: &str) -> Result<WsCommand<'_>, &'static str> {
+    match decode_command_frame(raw) {
+        Ok(ClientCommand::HardwareKey(key)) => Ok(WsCommand::Key(key_code_name(key))),
+        Ok(ClientCommand::AudioControl(AudioControlCmd::SetVolume { level_pct })) => {
+            if level_pct > 100 {
+                Err("volume level_pct out of range (0..=100)")
+            } else {
+                Ok(WsCommand::SetVolume(level_pct))
+            }
+        }
+        Ok(_) => Err("unsupported command"),
+        Err(FrameError::VersionMismatch { .. }) => Err("unsupported protocol version"),
+        Err(FrameError::PayloadTooLarge { .. }) => Err("frame payload too large"),
+        Err(FrameError::MalformedJson) => {
+            if raw.contains("\"protocol\"") {
+                Err("invalid command frame")
+            } else {
+                extract_json_key(raw)
+                    .map(WsCommand::Key)
+                    .ok_or("missing key command")
+            }
+        }
+    }
+}
+
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
         i += 1;
@@ -431,7 +540,7 @@ fn skip_json_primitive(bytes: &[u8], raw: &str, i: usize) -> Option<usize> {
         .then_some(end)
 }
 
-/// Strictly parses a top-level JSON object and extracts its `"key"` string field.
+/// Legacy flat `{"key":"..."}` extractor for non-v1 remote frames.
 fn extract_json_key(raw: &str) -> Option<&str> {
     let bytes = raw.as_bytes();
     let mut i = skip_ws(bytes, 0);
@@ -442,7 +551,7 @@ fn extract_json_key(raw: &str) -> Option<&str> {
     if bytes.get(i) == Some(&b'}') {
         return None;
     }
-    let mut found = None;
+    let mut legacy_key = None;
     loop {
         let (field, next) = parse_json_string(bytes, raw, i)?;
         i = skip_ws(bytes, next);
@@ -452,14 +561,18 @@ fn extract_json_key(raw: &str) -> Option<&str> {
         i = skip_ws(bytes, i + 1);
         if field == "key" {
             let (val, next) = parse_json_string(bytes, raw, i)?;
-            found = Some(val);
+            legacy_key = Some(val);
             i = skip_ws(bytes, next);
         } else {
             i = skip_ws(bytes, skip_json_primitive(bytes, raw, i)?);
         }
         match bytes.get(i) {
             Some(b',') => i = skip_ws(bytes, i + 1),
-            Some(b'}') => return (skip_ws(bytes, i + 1) == bytes.len()).then_some(found).flatten(),
+            Some(b'}') => {
+                return (skip_ws(bytes, i + 1) == bytes.len())
+                    .then_some(legacy_key)
+                    .flatten();
+            }
             _ => return None,
         }
     }
